@@ -324,6 +324,47 @@ The divergence is the documented bf16/quant rounding difference, not the
 prelude; the fallback failure is a defect in the backend, not in the model or
 the NPU path. See `integrations/llama.cpp/TODO.md`.
 
+### Spiral prefill
+
+Build: production xclbin and llama.cpp `build-spiral` (`b466-d26efdb`), model
+`gemma-4-E2B_q4_0-it.gguf`, `-fa on`, 2026-11-25. One process per row; the
+machine was not cooled to idle for these runs, so they are not thermal claims.
+
+Context sweep, one fallback thread, one token generated:
+
+| ctx tokens | prompt eval | rate |
+| --: | --: | --: |
+| 286 | 1.08 s | 265 t/s |
+| 514 | 1.95 s | 264 t/s |
+| 1022 | 4.36 s | 234 t/s |
+| 2036 | 10.23 s | 199 t/s |
+| 2972 | 13.33 s | 223 t/s |
+
+Per-token time is roughly flat, so prefill is weight-bandwidth-bound: the
+4-row mmul streams the per-layer weights once per four tokens. At 2972 tokens
+the split is 8.19 s NPU (kernel 7.88 s) and 8.06 s CPU fallback, of which
+7.31 s is `FLASH_ATTN_EXT`; `RMS_NORM` is 0.40 s and `ROPE` 0.12 s. Host pack,
+txn, input and unpack add ~0.5 s.
+
+Prefill thread policy (`SPIRAL_PREFILL_THREADS`, default `min(8, cores)`;
+decode stays at one thread), 2972-token prompt:
+
+| config | prompt eval | rate |
+| :-- | --: | --: |
+| 1 thread, `-fa auto` | 13.33 s | 223 t/s |
+| 1 thread, `-fa off` | 11.30 s | 263 t/s |
+| 4 threads, `-fa off` | 10.40 s | 286 t/s |
+| 8 threads, `-fa off` | 10.49 s | 283 t/s |
+| **8 threads, `-fa on`** | **10.09 s** | **295 t/s** |
+
+With the policy the CPU fallback drops to 1.57 s and the NPU's 8.1 s is 80% of
+prefill. Decode is unchanged (28 t/s on the short task with one thread).
+Two parallel 3k prompts improve from 80.5 s to 50.7 s, but 42.4 s of that is
+still NPU: the server evaluates each slot's prompt with its own copy of the
+matmul nodes (168 nodes + 34 chains in a ~2k-row graph versus 90 + 15 at one
+slot), so the weight pass is repeated instead of shared. That, plus the 4-row
+tile, is the remaining prefill lever.
+
 ## 3. Fixed program (`src/program`)
 
 Production build, device kernel time, twenty runs, measured after the bf16 tile

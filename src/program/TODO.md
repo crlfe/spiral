@@ -101,6 +101,19 @@ fusions. Correctness and data-flow stability still take priority.
    is closer to competitive, ideally at a 50/50 split on a much larger model.
    The per-call, per-tensor interface is kept for that.
 
+9. **Prefill weight reuse (measured 2026-11-25).** A ~3k-token prompt is 10.1 s
+   with the prefill thread policy (13.3 s at one thread), and 80% of that is
+   the NPU streaming one weight pass per four-row chunk; the per-token time is
+   flat across context, so it is bandwidth-bound, not attention-bound.
+   - A wider-row mmul or a worker that keeps a weight block resident across
+     several four-row groups would amortise the stream; estimate the row width
+     against L1/L2 capacity first.
+   - Production `.text` is 98.9% full, so this needs the overlay tail or a
+     split image before the kernel grows.
+   - llama-server also repeats the matmul set per slot during prompt
+     processing, so parallel prefill pays the weight pass twice; confirm
+     whether that is a server scheduling choice or a backend limitation.
+
 ## Chain length: TXN concatenation and overlays
 
 Launch consolidation is no longer an open design question.

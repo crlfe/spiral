@@ -1,4 +1,4 @@
-> Role: reference. Current as of 2026-11-24. History: `git log -- integrations/llama.cpp/DESIGN.md`.
+> Role: reference. Current as of 2026-11-25. History: `git log -- integrations/llama.cpp/DESIGN.md`.
 
 # `ggml-spiral` backend design
 
@@ -104,6 +104,10 @@ epilogue and logs the device-vs-host GELU error.
 
 ## Execution model
 
+- The internal CPU fallback runs decode graphs on one thread. Prefill graphs
+  (more than four activation rows) use `SPIRAL_PREFILL_THREADS`, because the
+  CPU attention pass dominates there: on a 3k-token prompt, one thread took
+  13.3 s and eight took 10.1 s. `SPIRAL_CPU_THREADS` forces one value for both.
 - Every multi-chunk node uses the `submit`/`finish` pipeline
   (`SPIRAL_PIPELINE_SLOTS`, default 2). The pipeline does not run calls
   concurrently — the array is fully occupied by one call — it removes the
@@ -151,7 +155,8 @@ epilogue and logs the device-vs-host GELU error.
 | `SPIRAL_NO_GEGLU_FUSE=1` | restore the CPU GLU |
 | `SPIRAL_GEGLU_CHECK=1` | log device-vs-host GELU error |
 | `SPIRAL_NO_PAIR=1` | disable parallel-column chaining (A/B) |
-| `SPIRAL_CPU_THREADS=N` | fallback thread count (default 1) |
+| `SPIRAL_CPU_THREADS=N` | fallback thread count for every graph (overrides the prefill policy) |
+| `SPIRAL_PREFILL_THREADS=N` | fallback threads for prefill graphs (default `min(8, cores)`); decode stays at one |
 | `SPIRAL_PIPELINE_SLOTS=N` | submit/finish depth (default 2) |
 | `SPIRAL_LOOKAHEAD=1` | experimental cross-node look-ahead |
 | `SPIRAL_DMA_LATENCY=1` | hold `/dev/cpu_dma_latency` at 0 |

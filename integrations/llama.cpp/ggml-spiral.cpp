@@ -15,6 +15,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -27,6 +28,23 @@ namespace {
 constexpr const char * kSpiralBackendName = "Spiral";
 constexpr int32_t kSpiralInputsVecs = 4;
 constexpr int32_t kSpiralBandCols = 512;
+
+// How many activation rows this graph carries.  Prefill graphs are much wider
+// than the four-row mmul tile, and their CPU attention pass is what makes the
+// fallback's thread count matter.
+int32_t spiral_graph_rows(const ggml_cgraph * cgraph) {
+    int32_t rows = 0;
+    for (int32_t i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (node->op != GGML_OP_MUL_MAT || node->src[1] == nullptr) {
+            continue;
+        }
+        const ggml_tensor * x = node->src[1];
+        const int64_t n = x->ne[1] * x->ne[2] * x->ne[3];
+        rows = std::max(rows, static_cast<int32_t>(n));
+    }
+    return rows;
+}
 
 struct ggml_backend_spiral_device;
 struct ggml_backend_spiral_buffer_type;
@@ -191,6 +209,13 @@ struct ggml_backend_spiral {
     bool profile_graph = false;
     bool profile_nodes = false;
     bool profile_cpu = false;
+    // The fallback's thread count is per graph: one thread for decode, more
+    // for prefill, where the CPU attention pass dominates.  A fixed
+    // SPIRAL_CPU_THREADS overrides both.
+    bool cpu_threads_fixed = false;
+    int32_t cpu_threads_decode = 1;
+    int32_t cpu_threads_prefill = 1;
+    int32_t cpu_threads_active = 0;
     uint64_t stats_graphs = 0;
     uint64_t stats_cpu_nodes = 0;
     uint64_t stats_cpu_batches = 0;
@@ -1998,6 +2023,18 @@ void spiral_build_prenorm_plan(const ggml_backend_spiral_device * dev,
 
 enum ggml_status spiral_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     auto * self = static_cast<ggml_backend_spiral *>(backend->context);
+    // Prefill graphs carry many more than four rows and their CPU attention
+    // pass is the expensive fallback; decode stays at one thread.
+    if (!self->cpu_threads_fixed && self->cpu != nullptr) {
+        const int32_t rows = spiral_graph_rows(cgraph);
+        const int32_t want = rows > kSpiralInputsVecs
+                                 ? self->cpu_threads_prefill
+                                 : self->cpu_threads_decode;
+        if (want != self->cpu_threads_active) {
+            ggml_backend_cpu_set_n_threads(self->cpu, want);
+            self->cpu_threads_active = want;
+        }
+    }
     const double graph_start = spiral_now_us();
     const uint64_t calls0 = self->stats_mul_mats;
     const uint64_t cpu_nodes0 = self->stats_cpu_nodes;
@@ -2513,6 +2550,7 @@ void spiral_backend_free(ggml_backend_t backend) {
             "  npu mulmat:   %.3f ms  calls=%llu chains=%llu fused_softcap=%llu fused_geglu=%llu ffn_chains=%llu prenorm=%llu prenorm_chains=%llu row_chunks=%llu col_chunks=%llu max_slots=%d\n"
             "  npu stages:   txn=%.3f input=%.3f kernel=%.3f unpack=%.3f ms\n"
             "  host:         pack=%.3f gather=%.3f ms\n"
+            "  cpu threads:  decode=%d prefill=%d fixed=%d\n"
             "  weight prep:  %.3f ms  tensors=%llu\n",
             (unsigned long long) self->stats_graphs,
             self->stats_wall_us / 1000.0,
@@ -2536,6 +2574,9 @@ void spiral_backend_free(ggml_backend_t backend) {
             self->stats_npu_unpack_us / 1000.0,
             self->stats_pack_us / 1000.0,
             self->stats_gather_us / 1000.0,
+            self->cpu_threads_decode,
+            self->cpu_threads_prefill,
+            self->cpu_threads_fixed ? 1 : 0,
             self->dev->prepare_us / 1000.0,
             (unsigned long long) self->dev->prepare_tensors);
     }
@@ -2617,16 +2658,33 @@ ggml_backend_t ggml_backend_spiral_init(int index) {
         return nullptr;
     }
     // The fallback runs many small graph views.  Without a persistent CPU
-    // threadpool, spawning several threads per view costs more than the work.
-    // One thread is fastest by default; SPIRAL_CPU_THREADS can override it.
-    int cpu_threads = 1;
+    // threadpool, spawning several threads per view costs more than the work,
+    // so decode stays at one thread.  Prefill is different: the CPU attention
+    // pass dominates and scales with threads, so it gets a wider count.
+    // SPIRAL_CPU_THREADS forces one value for every graph (A/B and tests);
+    // SPIRAL_PREFILL_THREADS tunes only the prefill count.
+    unsigned hw = std::thread::hardware_concurrency();
+    if (hw == 0) {
+        hw = 8;
+    }
+    backend->cpu_threads_decode = 1;
+    backend->cpu_threads_prefill = static_cast<int32_t>(std::min(8u, hw));
+    if (const char * env = std::getenv("SPIRAL_PREFILL_THREADS")) {
+        const int configured = std::atoi(env);
+        if (configured > 0) {
+            backend->cpu_threads_prefill = configured;
+        }
+    }
     if (const char * env = std::getenv("SPIRAL_CPU_THREADS")) {
         const int configured = std::atoi(env);
         if (configured > 0) {
-            cpu_threads = configured;
+            backend->cpu_threads_decode = configured;
+            backend->cpu_threads_prefill = configured;
+            backend->cpu_threads_fixed = true;
         }
     }
-    ggml_backend_cpu_set_n_threads(backend->cpu, cpu_threads);
+    backend->cpu_threads_active = backend->cpu_threads_decode;
+    ggml_backend_cpu_set_n_threads(backend->cpu, backend->cpu_threads_active);
     backend->base.iface = spiral_backend_i;
     return &backend->base;
 }

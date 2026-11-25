@@ -355,10 +355,13 @@ class SpiralServer(LlamaServer):
         binary = (os.environ.get("SPIRAL_SERVER")
                   or first_existing(LLAMA_CPP / "build-server/bin/llama-server",
                                     LLAMA_CPP / "build-spiral/bin/llama-server"))
-        env = {"SPIRAL_CPU_THREADS": "1"}
+        # Leave the fallback thread policy to the backend: one thread for
+        # decode, SPIRAL_PREFILL_THREADS (or 8) for prefill.  Setting
+        # SPIRAL_CPU_THREADS in the environment forces one value for both.
+        env = {}
         cwd = spiral_cwd()
         super().__init__(*args, binary=binary, device="Spiral0", env=env,
-                         cwd=cwd, **kwargs)
+                         cwd=cwd, fa="on", **kwargs)
 
 
 class RocmServer(LlamaServer):
@@ -579,8 +582,9 @@ def evaluate(results, baselines, codes, engine_name):
 
 
 def execute_cell(engine, workload, slots, tokens, reps, paths, timeout,
-                 baselines=None, quiet=False):
-    prompts = [build_prompt(i, WORKLOADS[workload]) for i in range(slots)]
+                 baselines=None, quiet=False, context=None):
+    ctx_tokens = context or WORKLOADS[workload]
+    prompts = [build_prompt(i, ctx_tokens) for i in range(slots)]
     codes = [p[1] for p in prompts]
 
     # Warm the weights with a short request, then baseline every prompt alone.
@@ -659,9 +663,9 @@ def execute_cell(engine, workload, slots, tokens, reps, paths, timeout,
 # CLI
 
 
-def build_engine(args):
+def build_engine(args, context=None):
     cls = ENGINES[args.engine]
-    per_slot_ctx = WORKLOADS[args.workload] + args.tokens + 256
+    per_slot_ctx = (context or WORKLOADS[args.workload]) + args.tokens + 256
     ctx = per_slot_ctx * args.slots
     kwargs = {}
     if args.engine == "flm":
@@ -684,6 +688,8 @@ def main(argv=None):
     parser.add_argument("--slots", type=int, default=1)
     parser.add_argument("--tokens", type=int, default=128,
                         help="answer budget, shared by the workloads")
+    parser.add_argument("--context", type=int, default=0,
+                        help="override the workload's document length")
     parser.add_argument("--reps", type=int, default=1)
     parser.add_argument("--port", type=int, default=None)
     parser.add_argument("--timeout", type=int, default=1800)
@@ -714,16 +720,17 @@ def main(argv=None):
     args.port = args.port or ports[args.engine]
     hostconfig.require(args.allow_drift)
 
+    context = args.context or WORKLOADS[args.workload]
     if args.attach:
-        engine = build_engine(args)
+        engine = build_engine(args, context)
         engine.url_override = args.attach.rstrip("/")
         identity = engine.identity()
         print(f"attached to {engine.base}: {identity}", flush=True)
         paths = hostconfig.sensor_paths()
         cells = execute_cell(engine, args.workload, args.slots, args.tokens,
-                             args.reps, paths, args.timeout)
+                             args.reps, paths, args.timeout, context=context)
     else:
-        engine = build_engine(args)
+        engine = build_engine(args, context)
         engine.check()
         print(f"starting {engine.name}: {engine.command()}", flush=True)
         engine.start()
@@ -733,7 +740,8 @@ def main(argv=None):
             print(f"identity: {identity}", flush=True)
             paths = hostconfig.sensor_paths()
             cells = execute_cell(engine, args.workload, args.slots,
-                                 args.tokens, args.reps, paths, args.timeout)
+                                 args.tokens, args.reps, paths, args.timeout,
+                                 context=context)
         finally:
             engine.stop()
 

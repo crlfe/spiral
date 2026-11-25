@@ -89,6 +89,7 @@ python3 tests/bench/soak/soak.py npu 3000
 python3 tests/bench/soak/headsoak.py
 python3 tests/bench/soak/device_ab.py cpu 300
 python3 tests/bench/soak/slots.py --engine spiral --workload short --slots 4
+python3 tests/bench/soak/slots.py --engine spiral --workload long --context 2048 --slots 1
 python3 tests/bench/soak/slotmatrix.py --engines spiral,rocm,flm --slots 1,4
 ```
 
@@ -110,7 +111,11 @@ adapter serves `$FLM_MODEL` (default `gemma4-it:e2b`) with `--pmode turbo` and
 answers before the model is loaded; `--pull` downloads a missing model. Both
 llama.cpp adapters always pass an explicit local GGUF (`$SPIRAL_MODEL`,
 resolved to an absolute path) with `-m`; they never rely on a server-side
-default.
+default. They also pin `-fa on`. The Spiral backend uses one fallback CPU
+thread for decode and `min(8, cores)` for prefill (`SPIRAL_CPU_THREADS` forces
+one value, `SPIRAL_PREFILL_THREADS` tunes the prefill count), which takes a
+3k-token prompt from 13.3 s to 10.1 s. `--context N` overrides the workload's
+document length for a prefill sweep.
 
 The llama.cpp adapters need a `llama-server` in the Spiral and ROCm build
 directories (`cmake --build <dir> --target llama-server`). The Spiral adapter
