@@ -1,4 +1,4 @@
-> Role: orientation. Current as of 2026-11-24. History: `git log -- tests/bench/README.md`.
+> Role: orientation. Current as of 2026-11-25. History: `git log -- tests/bench/README.md`.
 
 # Bench experiments
 
@@ -79,6 +79,8 @@ that configuration first and refuse to measure when it drifts.
 | `soak/headsoak.py` | NPU-only busy loop (`src/program ./test --head-soak`) with no CPU fallback |
 | `soak/device_ab.py` | one short generation per device with cooldown and temperature/fan sampling |
 | `soak/endpoint.py` | soak any local OpenAI-compatible endpoint, so servers can be compared on the same machine state |
+| `soak/slots.py` | N concurrent greedy tasks against one engine, with per-slot latency, concurrency and within-engine correctness checks |
+| `soak/slotmatrix.py` | the engine × slot-count × workload matrix, rotated and cooled back between engines |
 | `soak/xdna.py` | read NPU clocks and power mode through `DRM_IOCTL_AMDXDNA_GET_INFO` |
 
 ```sh
@@ -86,7 +88,36 @@ python3 tests/bench/soak/hostconfig.py
 python3 tests/bench/soak/soak.py npu 3000
 python3 tests/bench/soak/headsoak.py
 python3 tests/bench/soak/device_ab.py cpu 300
+python3 tests/bench/soak/slots.py --engine spiral --workload short --slots 4
+python3 tests/bench/soak/slotmatrix.py --engines spiral,rocm,flm --slots 1,4
 ```
+
+`slots.py` starts and stops the engine itself and verifies the machine
+configuration first. Workloads are information-retrieval documents of about
+128 (`short`) or 3000 (`long`) tokens with a per-slot access code; each slot
+gets a distinct document, so cross-slot state shows up as the wrong code.
+Correctness is within an engine: a slot must match its own single-slot
+baseline, and the answer must contain that slot's code. The answer stops
+naturally at EOS, so both engines do the same task; `--force-tokens` adds
+`ignore_eos` to the llama.cpp engines when a fixed decode length is wanted.
+The scripts print per-slot and aggregate throughput, TTFT, end-to-end time,
+TPOT, the peak `Tctl`/fans and a concurrency overlap factor. FLM is capped at
+one slot by default because it is expected to serialise; `--flm-queued`
+measures that explicitly instead of pretending it is batched decode, and the
+overlap column shows whether a run actually did run in parallel. The FLM
+adapter serves `$FLM_MODEL` (default `gemma4-it:e2b`) with `--pmode turbo` and
+`--ctx-len max(4096, context)`, and probes with one token because `/v1/models`
+answers before the model is loaded; `--pull` downloads a missing model. Both
+llama.cpp adapters always pass an explicit local GGUF (`$SPIRAL_MODEL`,
+resolved to an absolute path) with `-m`; they never rely on a server-side
+default.
+
+The llama.cpp adapters need a `llama-server` in the Spiral and ROCm build
+directories (`cmake --build <dir> --target llama-server`). The Spiral adapter
+runs the server from the directory that holds `aie.xclbin`
+(`$SPIRAL_PROGRAM_BUILD_DIR`). `--attach URL` points the client at a server
+someone else started; the harness then cannot verify that server's flags, so
+the identity line is the record.
 
 Paths are resolved from the repo and from hwmon names, not fixed indices. The
 harnesses take `LLAMA_CPP_DIR`, `SPIRAL_MODEL` and `SPIRAL_PROGRAM_BUILD_DIR`

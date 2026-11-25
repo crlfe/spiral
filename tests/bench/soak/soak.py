@@ -19,8 +19,9 @@ from xdna import Xdna
 
 HOME = os.path.expanduser("~")
 LLAMA_CPP = os.environ.get("LLAMA_CPP_DIR", f"{HOME}/Projects/llama.cpp")
-MODEL = os.environ.get("SPIRAL_MODEL",
-                       f"{HOME}/Projects/models/gemma-4-E2B_q4_0-it.gguf")
+# Always hand llama.cpp an explicit local GGUF; no server-side default.
+MODEL = os.path.abspath(os.environ.get(
+    "SPIRAL_MODEL", f"{HOME}/Projects/models/gemma-4-E2B_q4_0-it.gguf"))
 PROMPT = "Write a detailed guide to the history of the Roman Empire."
 BUILD_SPIRAL = f"{LLAMA_CPP}/build-spiral/bin"
 BUILD_ROCM = f"{LLAMA_CPP}/build-rocm/bin"

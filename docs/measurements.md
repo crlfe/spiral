@@ -46,6 +46,21 @@ is the one setting that drifts silently (a reboot or driver reload restores the
 - Short runs mislead: the iGPU and CPU look fanless until the task outlasts the
   thermal time constant.
 
+### Parallel tasks
+
+`tests/bench/soak/slots.py` and `slotmatrix.py` extend the same protocol to N
+concurrent greedy tasks. Each slot gets a distinct information-retrieval
+document (about 128 or 3000 tokens) with its own access code, so a slot that
+reads another slot's state returns the wrong code. Answers stop at EOS; prompt
+cache is disabled, and every slot's text must match the same prompt run alone.
+Report per-slot and aggregate throughput, TTFT, end-to-end time, the measured
+overlap (a run that serialises is flagged, not called batched), and the same
+thermal signals. FLM is measured at one slot unless `--flm-queued` is given; its
+weights and packing differ, so its rows compare engines rather than identical
+weights. The short (128-token document, short answer) cells are latency cells,
+not thermal evidence; only a cell that outlasts the thermal time constant
+reaches a plateau and can be quoted for `Tctl`/fans.
+
 ### Signals
 
 | signal | source |
