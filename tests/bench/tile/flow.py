@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Dataflow for the 256x16 tile: weights, inputs and outputs.
 
-This builds and runs the dataflow with a no-op kernel. It checks the resource
-picture: which tiles own which streams, how many DMA channels each compute tile
-needs, and how much of its 64 KiB L1 the buffers consume.
+This builds and runs the dataflow with a toy accumulate/reduce kernel. Each
+compute tile adds one unit per atomic tile to a float32 accumulator, so a
+reduction chain of `L` groups writes `L` times `row_bands`; the run checks the
+chain-end outputs and that non-writers are never drained. It also checks the
+resource picture: which tiles own which streams, how many DMA channels each
+compute tile needs, and how much of its 64 KiB L1 the buffers consume.
 
 The intended flow is:
 
@@ -15,17 +18,30 @@ The intended flow is:
   the compute tiles, `--input-l2-depth` the MemTile staging depth. One read
   shim channel per group, fanned out to the group's four compute tiles.
 - config: one input-sized object per group, sent at the start of each rep. Its
-  16-word header carries `row_bands`, `col_bands`, `col_tiles` and the mode.
+  4-word header carries `row_bands`, `col_bands`, `col_tiles` and the mode.
   `flow_begin` copies the header into a per-tile config buffer, and the worker
-  reads the counts at runtime. The host sequence stays static.
-- outputs: 32768 B of L1 per compute tile. `--output-l1-depth` sets the depth
-  at the compute tiles, `--output-l2-depth` the joined MemTile object. Each
-  group's four output streams join at its MemTile and drain to main memory.
+  reads the counts and the mode at runtime.
+- outputs: one float32 accumulator per compute tile (16 KiB by default, 4096
+  elements), then a single bf16 transport object per band (8 KiB). The compute
+  tile accumulates every row band into the accumulator, then rounds once and
+  writes the whole band; the MemTile joins the group's four bands and the host
+  drains them with one transfer. `--output-l1-depth` sets the transport depth,
+  `--output-l2-depth` the joined MemTile depth. Only chain ends drain; see
+  `--reduce-mask`.
 
 `--row-bands` is the number of input acquires per output, and therefore the
 accumulation depth. `--col-bands` is the number of output acquires per output;
 the inputs are re-read for each one. `--col-tiles` is the number of atomic
 16-column tiles inside one output band.
+
+The float32 accumulator exists so the chain rounds to bf16 once per col band
+instead of after every row band. It is a plain L1 buffer, not a FIFO: the
+compute tile zeroes it at the start of a band, accumulates every row band into
+it, then cascades or writes the whole band once. The band is the accumulator's
+element count; the bf16 transport carries the same band.
+
+The cascade payload is float32 (16 lanes per transfer), so a chain sums exactly
+and only the final store to the bf16 output transport rounds.
 
 The input fan-out cannot live on a shim tile: `aie.objectfifo.link` is rejected
 there. The closest legal static form keeps one shim read channel per group and
@@ -35,15 +51,31 @@ object.
 Each compute tile also declares an east cascade edge to the tile with the same
 index in the next group; the rightmost group has no right neighbor.
 
-With the default sizes and depths (2/2 for weights, 2/2 for inputs, 1/1 for
-outputs), each compute tile carries 56 KiB of L1 (16 KiB weights + 8 KiB inputs
-+ 32 KiB output) out of 64 KiB. It needs two input DMA channels (weights +
-inputs) and one output channel. The MemTile holds 200 KiB per group at the
-default output depth; each extra L2 output object adds 128 KiB.
+`--reduce-mask` is the 7-bit mask shared by the four indexes. Bit `g` means
+group `g` passes its partial sum east into group `g+1`; a group whose bit is
+clear is a chain end and writes. `chains = 8 - popcount(mask)`. The mask is a
+compile-time input here because it decides which groups the host drains; the
+kernel still reads the per-group mode from the config at runtime.
+
+With the defaults (16 KiB accumulator, 8 KiB output, 2/2/2 L1 depths for
+weights/inputs/output) each compute tile carries 16 KiB accumulator + 16 KiB
+weights + 8 KiB inputs + 16 KiB transport = 56 KiB of 64 KiB, leaving 8 KiB for
+the stack. It needs two input DMA channels (weights + inputs) and one output
+channel.
+
+`--rows` and `--cols` take a full matmul shape and derive `row_bands`,
+`col_bands` and `col_tiles` from the band geometry and the chain length, so the
+weights land at the same byte count as the real matrix. The band and the output
+object stay fixed across shapes, so only the chain length is free: when
+`--reduce-mask` is omitted the planner tries the four uniform chains and picks
+the one with the smallest padded weight matrix, breaking ties toward the
+shorter chain. The run prints the padded shape it actually covers.
 
 The default run repeats the sequence `--reps` times per call and reports timing
-over `--warmup` untimed and `--iters` timed calls, with the effective bandwidth
-of the weights, inputs and outputs moved per call.
+over `--warmup` untimed and `--iters` timed calls. It reports the total moved
+bytes per second, padding included, and separately the unpadded weight matrix
+bytes per second, since the weight stream is what a real matmul spends its time
+on.
 
 usage:
   python flow.py                   # run with test data
@@ -62,7 +94,7 @@ import numpy as np
 from aie import iron
 from aie.dialects._aie_enum_gen import AIETileType
 from aie.helpers.taplib import TensorAccessPattern
-from aie.iron.controlflow import range_
+from aie.iron.controlflow import range_, if_
 from aie.iron.device import NPU2, Tile
 from aie.utils.benchmark import run_iters
 from ml_dtypes import bfloat16
@@ -71,7 +103,10 @@ BF16 = np.dtype[bfloat16]  # ndarray type argument; use np.dtype(bfloat16) for v
 
 HERE = Path(__file__).resolve().parent
 KERNEL_BEGIN = HERE / "flow_begin.cc"
-KERNEL = HERE / "flow_kernel.cc"
+KERNEL_ZERO = HERE / "flow_zero.cc"
+KERNEL_ACCUM = HERE / "flow_accum.cc"
+KERNEL_REDUCE = HERE / "flow_reduce.cc"
+KERNEL_WRITE = HERE / "flow_write.cc"
 
 GROUPS = 8
 COMPUTES_PER_GROUP = 4
@@ -81,28 +116,103 @@ MEM_ROW = 1
 CORE_ROW0 = 2
 MEMTILE_BYTES = 512 * 1024  # regdb.py: data memory per MemTile
 
-# Per-group config header, copied out of the first input object.
-CONFIG_LEN = 16
-CFG_MAGIC = 0
-CFG_ROW_BANDS = 1
-CFG_COL_BANDS = 2
-CFG_COL_TILES = 3
-CFG_MODE = 4
-CFG_CHAIN_ID = 5
-CFG_CHAIN_POS = 6
-CFG_ROWS_OFF = 7
-CFG_ROWS_LEN = 8
-CFG_COLS_OFF = 9
-CFG_COLS_LEN = 10
-CFG_OUTPUT_OFF = 11
-CONFIG_MAGIC = 0x464C4F57  # "FLOW"
+# Per-group config header, copied out of the first input object. Only the
+# counts and the mode are read; the rest of the object is padding.
+CONFIG_LEN = 4
+CFG_ROW_BANDS = 0
+CFG_COL_BANDS = 1
+CFG_COL_TILES = 2
+CFG_MODE = 3
 MODE_REDUCE_FROM_LEFT = 1 << 0
 MODE_REDUCE_TO_RIGHT = 1 << 1
 MODE_WRITE = 1 << 2
 
 CONFIG_TY = np.ndarray[(CONFIG_LEN,), np.dtype[np.int32]]
 
-@iron.jit(source_files=[str(KERNEL_BEGIN), str(KERNEL)])
+
+def chain_plan(reduce_mask):
+    """Split the eight groups into chains for a shared reduce-right mask.
+
+    Bit `g` set means group `g` passes its partial sum east into group `g+1`.
+    A group whose bit is clear is a chain end and writes. Returns the writer
+    groups and each group's mode word.
+    """
+    writers = [g for g in range(GROUPS) if not (reduce_mask >> g) & 1]
+    modes = []
+    for g in range(GROUPS):
+        mode = 0
+        if g > 0 and (reduce_mask >> (g - 1)) & 1:
+            mode |= MODE_REDUCE_FROM_LEFT
+        if (reduce_mask >> g) & 1:
+            mode |= MODE_REDUCE_TO_RIGHT
+        if g in writers:
+            mode |= MODE_WRITE
+        modes.append(mode)
+    return writers, modes
+
+
+def chain_lengths(reduce_mask):
+    """Return the length of each reduction chain, left to right."""
+    lengths = []
+    g = 0
+    while g < GROUPS:
+        start = g
+        while g < GROUPS - 1 and (reduce_mask >> g) & 1:
+            g += 1
+        lengths.append(g - start + 1)
+        g += 1
+    return lengths
+
+
+UNIFORM_CHAINS = (1, 2, 4, 8)
+UNIFORM_MASKS = {1: 0x00, 2: 0x55, 4: 0x77, 8: 0x7F}
+
+
+def band_cols(band_elems, tokens, chain):
+    """Cols the whole array covers in one band for a uniform chain."""
+    return (
+        (GROUPS // chain) * COMPUTES_PER_GROUP * (band_elems // tokens)
+    )
+
+
+def plan_shape(rows, cols, band_elems, tokens):
+    """Pick the uniform chain with the smallest padded weight matrix.
+
+    The band and the output object stay fixed across shapes, so only the chain
+    length is free. Padded rows are a multiple of `256 * chain` and padded cols
+    a multiple of `band_cols`; minimize their product, breaking ties toward the
+    shorter chain.
+    """
+    best = None
+    for chain in UNIFORM_CHAINS:
+        rows_per_group = 256 * chain
+        row_bands = -(-rows // rows_per_group)
+        cols_per_band = band_cols(band_elems, tokens, chain)
+        col_bands = -(-cols // cols_per_band)
+        padded_rows = row_bands * rows_per_group
+        padded_cols = col_bands * cols_per_band
+        padded = padded_rows * padded_cols
+        if best is None or padded < best[0]:
+            best = (
+                padded, chain, row_bands, col_bands,
+                padded_rows, padded_cols,
+            )
+    _, chain, row_bands, col_bands, padded_rows, padded_cols = best
+    return (
+        UNIFORM_MASKS[chain], chain, row_bands, col_bands,
+        padded_rows, padded_cols,
+    )
+
+
+@iron.jit(
+    source_files=[
+        str(KERNEL_BEGIN),
+        str(KERNEL_ZERO),
+        str(KERNEL_ACCUM),
+        str(KERNEL_REDUCE),
+        str(KERNEL_WRITE),
+    ]
+)
 def program(
     weights: iron.In,
     inputs: iron.In,
@@ -117,11 +227,12 @@ def program(
     output_l2_depth: iron.CompileTime[np.int32],
     weight_bytes: iron.CompileTime[np.int32],
     input_bytes: iron.CompileTime[np.int32],
-    output_bytes: iron.CompileTime[np.int32],
+    accum_bytes: iron.CompileTime[np.int32],
     reps: iron.CompileTime[np.int32],
     row_bands: iron.CompileTime[np.int32],
     col_bands: iron.CompileTime[np.int32],
     col_tiles: iron.CompileTime[np.int32],
+    reduce_mask: iron.CompileTime[np.int32],
 ):
     """Build the dataflow."""
     weight_l1_depth = int(weight_l1_depth)
@@ -132,11 +243,12 @@ def program(
     output_l2_depth = int(output_l2_depth)
     weight_bytes = int(weight_bytes)
     input_bytes = int(input_bytes)
-    output_bytes = int(output_bytes)
+    accum_bytes = int(accum_bytes)
     reps = int(reps)
     row_bands = int(row_bands)
     col_bands = int(col_bands)
     col_tiles = int(col_tiles)
+    reduce_mask = int(reduce_mask)
     if reps < 1:
         raise ValueError(f"reps must be >= 1, got {reps}")
     if row_bands < 1:
@@ -145,6 +257,12 @@ def program(
         raise ValueError(f"col_bands must be >= 1, got {col_bands}")
     if col_tiles < 1:
         raise ValueError(f"col_tiles must be >= 1, got {col_tiles}")
+    if not 0 <= reduce_mask < 1 << (GROUPS - 1):
+        raise ValueError(
+            f"reduce_mask must fit {GROUPS - 1} bits, got {reduce_mask}"
+        )
+    # Bit g clear means group g is a chain end and writes its output.
+    writers, modes = chain_plan(reduce_mask)
     for name, value in (
         ("weight_l1_depth", weight_l1_depth),
         ("weight_l2_depth", weight_l2_depth),
@@ -160,7 +278,7 @@ def program(
     for name, size in (
         ("weight_bytes", weight_bytes),
         ("input_bytes", input_bytes),
-        ("output_bytes", output_bytes),
+        ("accum_bytes", accum_bytes),
     ):
         if size % element_bytes:
             raise ValueError(
@@ -171,20 +289,27 @@ def program(
             f"weight_bytes {weight_bytes} does not split across {COMPUTES_PER_GROUP}"
         )
 
+    # The accumulator is float32 and the band is its element count; the output
+    # transport carries the same band as bf16.
+    if accum_bytes % 4:
+        raise ValueError(f"accum_bytes {accum_bytes} is not a whole float32")
+    band_elems = accum_bytes // 4
+    output_elems = band_elems
+
     weight_elems = weight_bytes // element_bytes
     input_elems = input_bytes // element_bytes
-    output_elems = output_bytes // element_bytes
-    if output_elems % col_tiles:
+    if band_elems % col_tiles:
         raise ValueError(
-            f"output_elems {output_elems} does not split across {col_tiles}"
+            f"band {band_elems} does not split across {col_tiles} col tiles"
         )
-    output_slice_elems = output_elems // col_tiles
+    slice_elems = band_elems // col_tiles
     group_weight_elems = COMPUTES_PER_GROUP * weight_elems
     group_output_elems = COMPUTES_PER_GROUP * output_elems
 
     weight_ty = np.ndarray[(weight_elems,), BF16]
     group_weight_ty = np.ndarray[(group_weight_elems,), BF16]
     input_ty = np.ndarray[(input_elems,), BF16]
+    accum_ty = np.ndarray[(band_elems,), np.dtype[np.float32]]
     output_ty = np.ndarray[(output_elems,), BF16]
     group_output_ty = np.ndarray[(group_output_elems,), BF16]
 
@@ -238,7 +363,8 @@ def program(
         for g in range(GROUPS)
     ]
 
-    # Outputs
+    # Outputs. Each compute tile produces a whole band object; the group's
+    # MemTile joins them index-major, and the host drains one object per band.
     output_l2 = [
         iron.ObjectFifo(
             group_output_ty, name=f"y{g}", depth=output_l2_depth
@@ -264,13 +390,35 @@ def program(
         source_file=str(KERNEL_BEGIN),
         compile_flags=[f"-DFLOW_CONFIG_LEN={CONFIG_LEN}"],
     )
-    kernel = iron.ExternalFunction(
-        "flow_kernel",
-        arg_types=[weight_ty, input_ty, output_ty, np.int32, CONFIG_TY],
-        source_file=str(KERNEL),
+    zero = iron.ExternalFunction(
+        "flow_zero",
+        arg_types=[accum_ty],
+        source_file=str(KERNEL_ZERO),
+        compile_flags=[f"-DFLOW_BAND_ELEMS={band_elems}"],
+    )
+    accum_kernel = iron.ExternalFunction(
+        "flow_accum",
+        arg_types=[weight_ty, input_ty, accum_ty, np.int32, CONFIG_TY],
+        source_file=str(KERNEL_ACCUM),
         compile_flags=[
-            f"-DFLOW_OUTPUT_SLICE_ELEMS={output_slice_elems}",
-            f"-DFLOW_CONFIG_LEN={CONFIG_LEN}",
+            f"-DFLOW_SLICE_ELEMS={slice_elems}",
+        ],
+    )
+    reduce = iron.ExternalFunction(
+        "flow_reduce",
+        arg_types=[accum_ty, CONFIG_TY],
+        source_file=str(KERNEL_REDUCE),
+        compile_flags=[
+            f"-DFLOW_BAND_ELEMS={band_elems}",
+            f"-DFLOW_CFG_MODE={CFG_MODE}",
+        ],
+    )
+    write = iron.ExternalFunction(
+        "flow_write",
+        arg_types=[accum_ty, output_ty, CONFIG_TY],
+        source_file=str(KERNEL_WRITE),
+        compile_flags=[
+            f"-DFLOW_BAND_ELEMS={band_elems}",
         ],
     )
 
@@ -281,8 +429,18 @@ def program(
         ]
         for g in range(GROUPS)
     ]
+    accum_buffers = [
+        [
+            iron.Buffer(accum_ty, name=f"acc_{g}_{i}")
+            for i in range(COMPUTES_PER_GROUP)
+        ]
+        for g in range(GROUPS)
+    ]
 
-    def compute(weight_cons, input_cons, output_prod, config_buf, begin, kern):
+    def compute(
+        weight_cons, input_cons, output_prod, config_buf, accum_buf,
+        begin, zero, accum, reduce, write,
+    ):
         for _ in range_(reps):
             config_in = input_cons.acquire(1)
             begin(config_in, config_buf)
@@ -290,19 +448,26 @@ def program(
             n_col_bands = config_buf[CFG_COL_BANDS]
             n_row_bands = config_buf[CFG_ROW_BANDS]
             n_col_tiles = config_buf[CFG_COL_TILES]
+            mode = config_buf[CFG_MODE]
             for _ in range_(n_col_bands):
-                output = output_prod.acquire(1)
+                zero(accum_buf)
                 for _ in range_(n_row_bands):
-                    activation = input_cons.acquire(1)
+                    input = input_cons.acquire(1)
                     for col_tile in range_(n_col_tiles):
                         weight = weight_cons.acquire(1)
-                        kern(
-                            weight, activation, output, col_tile,
+                        accum(
+                            weight, input, accum_buf, col_tile,
                             config_buf,
                         )
                         weight_cons.release(1)
                     input_cons.release(1)
-                output_prod.release(1)
+                # One f32 cascade pass for the whole band: read the west
+                # partial sum, then forward the total east or write it.
+                reduce(accum_buf, config_buf)
+                with if_((mode & MODE_WRITE) != 0):
+                    output = output_prod.acquire(1)
+                    write(accum_buf, output, config_buf)
+                    output_prod.release(1)
 
     workers = []
     for g in range(GROUPS):
@@ -315,8 +480,12 @@ def program(
                         input_l1[g].cons(depth=input_l1_depth),
                         output_l1[g][i].prod(),
                         config_buffers[g][i],
+                        accum_buffers[g][i],
                         begin,
-                        kernel,
+                        zero,
+                        accum_kernel,
+                        reduce,
+                        write,
                     ],
                     tile=comps[g][i],
                 )
@@ -399,7 +568,7 @@ def program(
                         weight_src, tap=weight_taps[c][g], group=tg,
                         wait=True,
                     )
-                for g in range(GROUPS):
+                for g in writers:
                     output_cons[g].drain(
                         output_dst, tap=output_taps[c][g], group=tg,
                         wait=True,
@@ -436,20 +605,26 @@ def report(
     output_l2_depth,
     weight_bytes,
     input_bytes,
-    output_bytes,
+    accum_bytes,
     reps,
     row_bands,
     col_bands,
     col_tiles,
+    reduce_mask,
 ):
     """Print the static budget this design assumes."""
     device = NPU2()
+    writers, _ = chain_plan(reduce_mask)
+    chains = len(chain_lengths(reduce_mask))
+    band_elems = accum_bytes // 4
+    output_bytes = band_elems * 2
     group_weight_bytes = COMPUTES_PER_GROUP * weight_bytes
     group_output_bytes = COMPUTES_PER_GROUP * output_bytes
     l1 = (
         weight_l1_depth * weight_bytes
         + input_l1_depth * input_bytes
         + output_l1_depth * output_bytes
+        + accum_bytes
         + CONFIG_LEN * 4
     )
     # MemTile memory estimate; DMA buffer descriptors are a separate budget.
@@ -466,6 +641,16 @@ def report(
     )
     print(
         f"row/col bands      : {row_bands}/{col_bands}; col tiles {col_tiles}",
+        file=sys.stderr,
+    )
+    print(
+        f"band               : {band_elems} elems f32 ({accum_bytes} B); "
+        f"output {output_bytes} B",
+        file=sys.stderr,
+    )
+    print(
+        f"reduce mask        : {reduce_mask:#09b}; chains {chains}; "
+        f"writers {writers}",
         file=sys.stderr,
     )
     print(
@@ -530,16 +715,20 @@ def main(argv=None):
         help="MemTile input staging depth (default: 2)",
     )
     parser.add_argument(
-        "--output-l1-depth", type=int, default=1,
-        help="compute-tile output depth (default: 1)",
+        "--output-l1-depth", type=int, default=2,
+        help="compute-tile output depth (default: 2)",
     )
     parser.add_argument(
         "--output-l2-depth", type=int, default=1,
-        help="joined MemTile output depth (default: 1)",
+        help="joined MemTile output depth; raised to one band if smaller "
+        "(default: 1)",
     )
     parser.add_argument("--weight-bytes", type=int, default=8192)
     parser.add_argument("--input-bytes", type=int, default=4096)
-    parser.add_argument("--output-bytes", type=int, default=32768)
+    parser.add_argument(
+        "--accum-bytes", type=int, default=16384,
+        help="float32 accumulator bytes per compute tile (default: 16384)",
+    )
     parser.add_argument(
         "--reps", type=int, default=64,
         help="sequence repeats per call (default: 64)",
@@ -557,6 +746,21 @@ def main(argv=None):
         help="col tiles per output band (default: 1)",
     )
     parser.add_argument(
+        "--rows", type=int, default=None,
+        help="full matmul rows; with --cols, derive row/col bands and "
+        "col tiles from the band and the chain length",
+    )
+    parser.add_argument(
+        "--cols", type=int, default=None,
+        help="full matmul cols; see --rows",
+    )
+    parser.add_argument(
+        "--reduce-mask", type=lambda s: int(s, 0), default=None,
+        help="7-bit shared reduce-right mask, bit g passes group g east; with "
+        "--rows/--cols the planner picks the uniform mask that minimizes "
+        "weight padding; otherwise default 0",
+    )
+    parser.add_argument(
         "--warmup", type=int, default=5,
         help="untimed calls before measuring (default: 5)",
     )
@@ -569,6 +773,54 @@ def main(argv=None):
     )
     args = parser.parse_args(argv)
 
+    element_bytes = np.dtype(bfloat16).itemsize
+    band_elems = args.accum_bytes // 4
+    tokens = args.input_bytes // (256 * element_bytes)
+    if args.input_bytes != tokens * 256 * element_bytes:
+        parser.error("--input-bytes must be tokens * 256 * row elements")
+    if band_elems % (tokens * 16):
+        parser.error(
+            "--accum-bytes must hold whole 16-col tiles of the token rows"
+        )
+    band_col_tiles = band_elems // (tokens * 16)
+
+    row_bands, col_bands = args.row_bands, args.col_bands
+    col_tiles = args.col_tiles
+    reduce_mask = args.reduce_mask
+    effective = None
+    if args.rows is not None or args.cols is not None:
+        if args.rows is None or args.cols is None:
+            parser.error("--rows and --cols must be given together")
+        if reduce_mask is None:
+            (
+                reduce_mask, chain, row_bands, col_bands,
+                padded_rows, padded_cols,
+            ) = plan_shape(args.rows, args.cols, band_elems, tokens)
+        else:
+            lengths = chain_lengths(reduce_mask)
+            if len(set(lengths)) != 1:
+                parser.error(
+                    "--rows/--cols need equal chain lengths; mask "
+                    f"{reduce_mask:#09b} gives {lengths}"
+                )
+            chain = lengths[0]
+            rows_per_group = 256 * chain
+            row_bands = -(-args.rows // rows_per_group)
+            cols_per_band = band_cols(band_elems, tokens, chain)
+            col_bands = -(-args.cols // cols_per_band)
+            padded_rows = row_bands * rows_per_group
+            padded_cols = col_bands * cols_per_band
+        col_tiles = band_col_tiles
+        effective = (
+            args.rows,
+            args.cols,
+            padded_rows,
+            padded_cols,
+            chain,
+        )
+    elif reduce_mask is None:
+        reduce_mask = 0
+
     config = {
         "weight_l1_depth": args.weight_l1_depth,
         "weight_l2_depth": args.weight_l2_depth,
@@ -578,11 +830,12 @@ def main(argv=None):
         "output_l2_depth": args.output_l2_depth,
         "weight_bytes": args.weight_bytes,
         "input_bytes": args.input_bytes,
-        "output_bytes": args.output_bytes,
+        "accum_bytes": args.accum_bytes,
         "reps": args.reps,
-        "row_bands": args.row_bands,
-        "col_bands": args.col_bands,
-        "col_tiles": args.col_tiles,
+        "row_bands": row_bands,
+        "col_bands": col_bands,
+        "col_tiles": col_tiles,
+        "reduce_mask": reduce_mask,
     }
 
     report(**config)
@@ -603,51 +856,53 @@ def main(argv=None):
         print(f"insts : {insts}")
         return 0
 
-    element_bytes = np.dtype(bfloat16).itemsize
     weight_elems = args.weight_bytes // element_bytes
     input_elems = args.input_bytes // element_bytes
-    output_elems = args.output_bytes // element_bytes
+    output_elems = band_elems
     group_weight_elems = COMPUTES_PER_GROUP * weight_elems
     group_output_elems = COMPUTES_PER_GROUP * output_elems
+    writers, modes = chain_plan(reduce_mask)
 
     weights = iron.rand(
         (
-            GROUPS * args.col_bands * args.row_bands * args.col_tiles
+            GROUPS * col_bands * row_bands * col_tiles
             * group_weight_elems,
         ),
         dtype=bfloat16,
     )
     inputs = iron.rand(
-        (GROUPS * args.row_bands * input_elems,), dtype=bfloat16
+        (GROUPS * row_bands * input_elems,), dtype=bfloat16
     )
     config_np = np.zeros(GROUPS * input_elems, dtype=bfloat16)
     config_words = config_np.view(np.int32)
     words_per_group = input_elems // 2
     for g in range(GROUPS):
         base = g * words_per_group
-        config_words[base + CFG_MAGIC] = CONFIG_MAGIC
-        config_words[base + CFG_ROW_BANDS] = args.row_bands
-        config_words[base + CFG_COL_BANDS] = args.col_bands
-        config_words[base + CFG_COL_TILES] = args.col_tiles
-        config_words[base + CFG_MODE] = MODE_WRITE
-        config_words[base + CFG_CHAIN_ID] = g
-        config_words[base + CFG_CHAIN_POS] = 0
-        config_words[base + CFG_ROWS_OFF] = 0
-        config_words[base + CFG_ROWS_LEN] = args.row_bands
-        config_words[base + CFG_COLS_OFF] = 0
-        config_words[base + CFG_COLS_LEN] = args.col_bands
-        config_words[base + CFG_OUTPUT_OFF] = g
+        config_words[base + CFG_ROW_BANDS] = row_bands
+        config_words[base + CFG_COL_BANDS] = col_bands
+        config_words[base + CFG_COL_TILES] = col_tiles
+        config_words[base + CFG_MODE] = modes[g]
     configs = iron.tensor(config_np, dtype=bfloat16)
     outputs = iron.zeros(
-        (GROUPS * args.col_bands * group_output_elems,), dtype=bfloat16
+        (GROUPS * col_bands * group_output_elems,), dtype=bfloat16
     )
-    total_bytes = args.reps * element_bytes * (
-        GROUPS * args.col_bands * args.row_bands * args.col_tiles
-        * group_weight_elems
-        + args.col_bands * GROUPS * args.row_bands * input_elems
+    weight_bytes = args.reps * element_bytes * (
+        GROUPS * col_bands * row_bands * col_tiles * group_weight_elems
+    )
+    input_bytes_total = args.reps * element_bytes * (
+        col_bands * GROUPS * row_bands * input_elems
         + GROUPS * input_elems
-        + args.col_bands * GROUPS * group_output_elems
     )
+    output_bytes_total = args.reps * element_bytes * (
+        col_bands * len(writers) * group_output_elems
+    )
+    total_bytes = weight_bytes + input_bytes_total + output_bytes_total
+    # The weight bandwidth counts the matrix, not its padding to the tile grid.
+    useful_weight_bytes = weight_bytes
+    if effective is not None:
+        useful_weight_bytes = args.reps * element_bytes * (
+            effective[0] * effective[1]
+        )
 
     bench = run_iters(
         program,
@@ -661,20 +916,81 @@ def main(argv=None):
     )
     stats = bench.npu or bench.dispatch or bench.e2e
     source = "npu" if bench.npu else "dispatch" if bench.dispatch else "e2e"
+    if effective is not None:
+        rows, cols, eff_rows, eff_cols, chain = effective
+        print(
+            f"shape: rows {rows} cols {cols}; chain {chain}; "
+            f"effective rows {eff_rows} cols {eff_cols}"
+        )
     print(
         f"ran: weights {weights.shape}, inputs {inputs.shape}, "
         f"outputs {outputs.shape}; reps {args.reps}; "
-        f"row/col bands {args.row_bands}/{args.col_bands}; "
-        f"col tiles {args.col_tiles}"
+        f"row/col bands {row_bands}/{col_bands}; "
+        f"col tiles {col_tiles}; reduce mask {reduce_mask:#09b}; "
+        f"band {band_elems} elems"
     )
     print(
         f"{source}: avg {stats.avg_us:.1f} us "
         f"(min {stats.min_us:.1f}, max {stats.max_us:.1f})"
     )
     print(
-        f"bandwidth (est): avg {total_bytes / (stats.avg_us * 1e3):.1f} GB/s "
+        f"bytes/call: weights {weight_bytes / 1e6:.2f} MB moved "
+        f"({useful_weight_bytes / 1e6:.2f} MB useful), "
+        f"inputs {input_bytes_total / 1e6:.2f} MB, "
+        f"outputs {output_bytes_total / 1e6:.2f} MB, "
+        f"total {total_bytes / 1e6:.2f} MB"
+    )
+    print(
+        f"total bandwidth : avg {total_bytes / (stats.avg_us * 1e3):.1f} GB/s "
         f"(min {total_bytes / (stats.max_us * 1e3):.1f}, "
-        f"max {total_bytes / (stats.min_us * 1e3):.1f})"
+        f"max {total_bytes / (stats.min_us * 1e3):.1f}); all moved bytes"
+    )
+    print(
+        f"weight bandwidth: avg "
+        f"{useful_weight_bytes / (stats.avg_us * 1e3):.1f} GB/s "
+        f"(min {useful_weight_bytes / (stats.max_us * 1e3):.1f}, "
+        f"max {useful_weight_bytes / (stats.min_us * 1e3):.1f}); "
+        f"unpadded matrix"
+    )
+
+    # Each tile adds one unit per row band; a chain of L writes L * row_bands.
+    lengths = chain_lengths(reduce_mask)
+    expected = {}
+    start = 0
+    for length in lengths:
+        expected[start + length - 1] = length * row_bands
+        start += length
+
+    out = np.asarray(outputs.numpy())
+    mismatches = []
+    for c in range(col_bands):
+        for g in range(GROUPS):
+            base = (c * GROUPS + g) * group_output_elems
+            block = out[base : base + group_output_elems]
+            if g in writers:
+                want = expected[g]
+                for i in range(COMPUTES_PER_GROUP):
+                    off = i * output_elems
+                    if block[off] != want:
+                        mismatches.append(
+                            f"band {c} group {g} index {i}: "
+                            f"{block[off]} != {want}"
+                        )
+                    elif block[off + output_elems - 1] != want:
+                        mismatches.append(
+                            f"band {c} group {g} index {i} tail: "
+                            f"{block[off + output_elems - 1]} != {want}"
+                        )
+            elif block.any():
+                mismatches.append(f"band {c} group {g}: drained while not a writer")
+    if mismatches:
+        print(f"verify: {len(mismatches)} mismatch(es)")
+        for line in mismatches[:8]:
+            print(f"  {line}")
+        return 1
+    print(
+        f"verify: ok; writers {writers} wrote "
+        f"{ {g: expected[g] for g in writers} }"
     )
     return 0
 

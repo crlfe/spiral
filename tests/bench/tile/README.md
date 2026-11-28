@@ -1,0 +1,320 @@
+> Role: orientation. What the tile dataflow probe builds and how to run it.
+
+# Tile dataflow (256x16)
+
+`flow.py` builds an 8-group x 4-index dataflow for the 256x16 atomic tile and
+runs it with a toy kernel. Each compute tile adds one unit per atomic tile into
+a float32 accumulator, so a reduction chain can be checked end to end. It is a
+transport and scheduling probe: the kernel does no dequant or mmul, so its
+numbers are dataflow ceilings, not matmul times.
+
+Target dimensions and quantization blocks are in [`sizes.md`](sizes.md).
+Measured bandwidth is in
+[`docs/measurements.md`](../../../docs/measurements.md).
+
+## Files
+
+| file             | role                                            |
+| :--------------- | :---------------------------------------------- |
+| `flow.py`        | driver, dataflow, shape planner, verification   |
+| `flow_begin.cc`  | copy the config header into the per-tile buffer |
+| `flow_zero.cc`   | clear the float32 accumulator                   |
+| `flow_accum.cc`  | toy accumulate step                             |
+| `flow_reduce.cc` | float32 cascade pass                            |
+| `flow_write.cc`  | round the band and store bf16                   |
+| `sizes.md`       | artifact and format reference                   |
+
+Each external function lives in its own `.cc`: aiecc compiles the whole source
+once per function, so two in one file collide at link time.
+
+## Layout
+
+Eight groups, one per hardware column. Each group is a shim tile (row 0), a
+MemTile (row 1) and four compute tiles (rows 2-5). The four compute tiles are
+the group's *indexes*; each owns a distinct slice of the output columns. At a
+fixed index the eight groups form a left-to-right chain, and a compute tile
+declares an east cascade edge to the same index in the next group. The
+rightmost group has no right neighbor.
+
+## Buffers
+
+| buffer      | bytes | composition                                     |
+| :---------- | ----: | :---------------------------------------------- |
+| weights     |  8192 | 256 rows x 16 cols bf16, one atomic weight tile |
+| inputs      |  4096 | 8 tokens x 256 rows bf16                        |
+| accumulator | 16384 | 4096 output elements, float32                   |
+| outputs     |  8192 | 4096 output elements bf16, 32 8x16 output tiles |
+| config      |    16 | 4 int32 words                                   |
+
+One compute tile owns one accumulator and one output band of 4096 elements. At
+8 tokens that band is 512 cols, so the fixed ratio is **2:1:2** (weights 8192,
+inputs 4096, output 8192). The output object is written once per band; it is
+not an accumulation buffer.
+
+At the atomic tile the picture is different: one 256x16 weight tile against one
+8-token input object and one 8-token output tile is 32:16:1 at bf16 and 9:16:1
+at `q4_0`, so one tile is input-heavy. The band is what makes the configured
+ratio output-heavy.
+
+The compute tile has 64 KiB of L1. The four data buffers and their depths must
+fit:
+
+```text
+L1 = weight_l1_depth * weight_bytes
+   + input_l1_depth  * input_bytes
+   + output_l1_depth * output_bytes
+   + accum_bytes
+```
+
+The defaults use L1 depths 2/2/2, which is:
+
+```text
+2 * 8192 + 2 * 4096 + 2 * 8192 + 16384 = 57344 B (56 KiB)
+```
+
+plus the 16 B config buffer, leaving 8 KiB for the stack. The accumulator is a
+single buffer: unlike the FIFOs it is never double-buffered, because it is
+scratch, not a transport.
+
+Depth options: `--weight-l1-depth`, `--weight-l2-depth`, `--input-l1-depth`,
+`--input-l2-depth`, `--output-l1-depth`, `--output-l2-depth`.
+
+Size options: `--weight-bytes` (8192), `--input-bytes` (4096) and
+`--accum-bytes` (16384). The accumulator holds `accum_bytes / 4` float32
+elements, and the output band is the same element count in bf16
+(`accum_bytes / 2` bytes).
+
+## Dataflow
+
+- **Weights.** One read shim channel per group. The group's MemTile splits the
+  stream across its four indexes.
+- **Inputs.** One read shim channel per group, forwarded to the group's
+  MemTile, whose four consumers each receive the same object. The fan-out
+  cannot live on a shim tile: `aie.objectfifo.link` is rejected there.
+- **Config.** One input-sized object per group, sent at the start of each rep.
+  `flow_begin` copies its header into a per-tile buffer.
+- **Outputs.** The group's four output streams join at its MemTile and drain to
+  main memory. Only chain ends drain; a group that only forwards never acquires
+  the output object.
+
+## Accumulator and cascade
+
+Each band runs four kernels:
+
+| kernel        | called            | work                                    |
+| :------------ | :---------------- | :-------------------------------------- |
+| `flow_zero`   | once per band     | clear the float32 accumulator           |
+| `flow_accum`  | per row band/tile | add this atomic tile's result           |
+| `flow_reduce` | once per band     | read west, then forward east or nothing |
+| `flow_write`  | once per band     | round the band to bf16, store           |
+
+Deferring the rounding is the point of the accumulator: every row band adds in
+float32, the chain cascades float32 (16 lanes per `get_scd_v16float`/`put_mcd`
+transfer), and only `flow_write` rounds once per band. In the toy kernel each
+atomic tile adds one unit per row band, so a chain of `L` groups writes
+`L * row_bands`; the run checks every chain end and every non-writer's untouched
+region.
+
+## Right-reduction mask
+
+`--reduce-mask` is a 7-bit mask shared by the four indexes. Bit `g` means group
+`g` passes its partial sum east into group `g+1`; a group whose bit is clear
+ends the chain and writes. The eight groups form `8 - popcount(mask)` chains,
+and the host drains exactly the chain ends. Sharing one mask across the
+indexes keeps every chain ending on the same groups, which is the MemTile's
+all-four-or-none drain requirement.
+
+The mode word per group follows from the mask:
+
+| group position | mode                                  |
+| :------------- | :------------------------------------ |
+| chain start    | `WRITE`                               |
+| chain middle   | `REDUCE_FROM_LEFT \| REDUCE_TO_RIGHT` |
+| chain end      | `REDUCE_FROM_LEFT \| WRITE`           |
+| chain of one   | `WRITE`                               |
+
+The kernel reads the mode at runtime. The mask itself is compile-time because
+it decides the host drain set. The four uniform masks are `0x00` (L=1, no
+reduction), `0x55` (L=2), `0x77` (L=4) and `0x7F` (L=8).
+
+## Per-group config
+
+The first input object of each rep is the group config, a 4-word `int32`
+header:
+
+| word | field       |
+| ---: | :---------- |
+|    0 | `row_bands` |
+|    1 | `col_bands` |
+|    2 | `col_tiles` |
+|    3 | mode        |
+
+The worker loads all four at runtime. The host sequence uses the same
+compile-time values for its fills. The config object is input-sized, so the
+header costs 16 B and the rest is padding. The reduce mask is not in the
+header; it is compile-time only.
+
+## Loop counts and shape planner
+
+`--row-bands` is the number of input acquires per output, and therefore the
+accumulation depth. `--col-bands` is the number of output acquires per output;
+the inputs are re-read for each one. `--col-tiles` is the number of atomic
+16-column tiles inside one output band.
+
+```text
+W/I = col_tiles * weight_bytes / input_bytes
+O/I = output_bytes / (row_bands * input_bytes)
+```
+
+`col_bands` cancels out of both ratios. It repeats the input and output
+traffic, so it is a cost, not a ratio control.
+
+With the defaults (`W/I = 2 * col_tiles`, `O/I = 2 / row_bands`):
+
+| row_bands |   O/I |
+| --------: | ----: |
+|         1 |  2.00 |
+|         2 |  1.00 |
+|         8 |  0.25 |
+|        16 | 0.125 |
+|        32 | 0.063 |
+|        64 | 0.031 |
+
+| col_tiles |   W/I |
+| --------: | ----: |
+|         1 |   2.0 |
+|         4 |   8.0 |
+|         8 |  16.0 |
+|        16 |  32.0 |
+|        32 |  64.0 |
+
+`col_tiles` must divide the band element count, so with 4096 elements the valid
+counts are powers of two and 32 is the full band at 8 tokens. The target
+dimensions are in [`sizes.md`](sizes.md).
+
+For a whole `rows x cols` matmul at 8 tokens, `W/I = cols * b / 16` and
+`O/I = cols / rows`, where `b` is bytes per weight (`q4_0` 0.5625, `q6_k`
+0.8203125, bf16 2.0). The spread is large:
+
+| case            |   rows |   cols |     W/I |    O/I |
+| :-------------- | -----: | -----: | ------: | -----: |
+| E2B FFN up      |   1536 |  12288 |   432.0 |   8.00 |
+| E2B FFN down    |  12288 |   1536 |    54.0 |   0.12 |
+| 26B expert down |    704 |   2816 |    99.0 |   4.00 |
+| E2B tied head   |   1536 | 262144 | 13440.0 | 170.67 |
+
+The flow's fixed buffers count one 8 KiB weight tile against one 4 KiB input
+object, so its per-band `W/I` is far lower than the whole-matrix figure.
+
+`--rows`/`--cols` take a full matmul shape and derive the band counts. With
+equal chains of length `L`, each group owns `rows/L` rows and the array covers
+`16384/L` cols per band:
+
+```text
+row_bands = ceil(rows / (256 L))
+col_bands = ceil(cols / (16384 / L))
+col_tiles = band_elems / (tokens * 16)
+```
+
+The band and output object are fixed across shapes, so only `L` is free. When
+`--reduce-mask` is omitted, the planner tries `L = 1, 2, 4, 8` and picks the
+one with the smallest padded weight matrix, breaking ties toward the shorter
+chain. Padded rows are a multiple of `256 L`, padded cols a multiple of
+`16384 / L`; a shape that misses either quantum pays for it in weight traffic.
+The run prints the padded shape it covers, and `--reduce-mask` overrides the
+plan.
+
+Column padding therefore comes from the `16384/L` quantum, and row padding
+from `256 L`. The planner trades one against the other.
+
+## Bandwidth estimate
+
+The run reports the bytes moved per call and two rates:
+
+- **total bandwidth**: all moved bytes, padded traffic included.
+- **weight bandwidth**: only the unpadded `rows * cols` matrix bytes.
+
+The difference is the padding. Weights are the stream a real matmul spends its
+time on; inputs and outputs are small in the shapes in `sizes.md`. The total
+rate includes the fixed per-call cost, so small shapes read a little lower than
+large ones.
+
+## Tradeoffs
+
+- **Weight format.** `q4_0` is 2304 B per 256x16 tile and bf16 is 8192 B. A
+  larger object takes L1 from inputs, outputs and depths.
+- **Input and output size.** `input_bytes` fixes `tokens * rows_per_band`;
+  `output_bytes` fixes `tokens * cols_per_band`. More tokens means a narrower
+  band and more `col_bands` at a fixed cols.
+- **Depths.** Each extra copy is one object size.
+- **`col_bands`.** No L1 cost, but it repeats the input traffic.
+- **Mask length `L`.** It splits rows across groups and shrinks the column
+  quantum, but it pads rows to a multiple of `256 L`.
+
+## 64x16 tiles with the current buffers
+
+A 64x16 bf16 tile is 2048 B. The current 8192 B weight transport buffer holds
+four of them, and the 4096 B input buffer holds 8 tokens x 256 rows, which is
+four 64-row bands. All L1 and L2 sizes and depths stay the same.
+
+Formats with a 256-element superblock (`QK = 256`) cannot be tiled at 64 rows,
+because their block spans the whole tile height. The 32- and 64-element formats
+(`q4_0`, `q8_0`, `iq4_nl`, `q2_0`) can. See [`sizes.md`](sizes.md).
+
+With four tiles packed per object, the transport object still covers 256 rows
+x 16 cols, so the DMA object size and rate do not change. What changes is the
+kernel: one 256-row call becomes four 64-row calls per object, so the per-call
+setup is paid four times.
+
+The padding effect depends on whether a fill may move fewer than four tiles:
+
+- If every fill moves a whole 8192 B object, the transport row quantum stays
+  256 rows. Row padding, column padding and the planner's result are unchanged;
+  the 64x16 tile buys only the finer kernel, at four times the call overhead.
+- If a fill may move any whole number of 2048 B tiles into the 8192 B buffer,
+  the row quantum becomes 64 rows and the row side of the padding shrinks:
+
+| shape      | 256x16: `L`, padded | 64x16: `L`, padded | weight MB/pass |
+| :--------- | :------------------ | :----------------- | -------------: |
+| 512x2048   | 2, 512x8192         | 8, 512x2048        |     8.4 -> 2.1 |
+| 704x2816   | 4, 1024x4096        | 4, 768x4096        |     8.4 -> 6.3 |
+| 1536x12288 | 1, 1536x16384       | 4, 1536x12288      |   50.3 -> 37.8 |
+| 12288x1536 | 8, 12288x2048       | 8, 12288x2048      |   50.3 -> 50.3 |
+
+The second case never makes the weight object smaller than one 64x16 tile
+(2048 B), so the DMA rate does not collapse the way a per-tile 2 KiB transport
+would. The costs are more fills per band, a per-group tile count in the config,
+a 64-row repack variant for the formats that allow it, and the four-times
+kernel-call overhead.
+
+## Usage
+
+```sh
+source tools/env.sh
+
+python tests/bench/tile/flow.py                 # smoke run with defaults
+python tests/bench/tile/flow.py --compile       # build only
+python tests/bench/tile/flow.py --mlir out.mlir # emit the design MLIR
+python tests/bench/tile/flow.py --rows 1536 --cols 12288 --reps 4
+python tests/bench/tile/flow.py --rows 704 --cols 2816 --reduce-mask 0x7F
+```
+
+`--warmup` and `--iters` control the timed calls, `--reps` the sequence repeats
+per call. `--no-cache` bypasses the aiecc build cache. The default has
+`--col-tiles 1`, so the smoke run treats the whole band as one toy tile;
+`--rows`/`--cols` sets the real 32 16-col tiles.
+
+## Limits
+
+The current flow implements the simple configuration:
+
+- **Uniform `col_bands`.** Every group takes the same number of output bands;
+  per-chain band counts are not implemented.
+- **All 32 tiles.** All eight groups and four indexes are active; no group is
+  idled to shrink the column quantum.
+- **Whole objects.** Fills and drains move whole objects; there is no chunked
+  transport.
+- **Fixed band.** The accumulator, output object and 4096-element band are the
+  same for every shape; only the chain length is planned.
+- **Compile-time mask.** The mask decides which groups the host drains, so a new
+  mask is a rebuild.

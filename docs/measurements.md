@@ -649,6 +649,33 @@ kernel and the dequant dominates. The bfp16 path is therefore not a prefill
 lever, and the useful direction is to reuse the dequantized weight tile across
 more row groups.
 
+### Tile flow bandwidth (`tests/bench/tile/flow.py`)
+
+Dataflow only: the toy kernel accumulates and cascades but does no dequant or
+mmul, so these are ceilings for the transport, not matmul times. bf16 weights,
+4096-element band, 16 KiB float32 accumulator, 8 KiB output, 2/2/2 depths;
+measured 2026-11-28. `--rows/--cols` derive the band counts and plan the chain
+length. The band and output object are fixed, so only `L` is free; the planner
+picks the uniform chain with the smallest padded weight matrix (ties toward the
+shorter chain). Padded rows are a multiple of `256 L`, padded cols a multiple of
+`16384 / L`.
+
+| shape (rows x cols) | chain `L` | effective rows x cols | weight MB/pass | total GB/s |  useful weight GB/s |
+| :------------------ | --------: | :-------------------- | -------------: | ---------: | ------------------: |
+| 512 x 2048          |         2 | 512 x 8192            |            8.4 |       48.4 |                11.8 |
+| 704 x 2816          |         4 | 1024 x 4096           |            8.4 |       48.7 |                22.7 |
+| 1536 x 12288        |         1 | 1536 x 16384          |           50.3 |       59.7 |                44.3 |
+| 12288 x 1536        |         8 | 12288 x 2048          |           50.3 |       59.2 |                44.2 |
+
+The total includes padded traffic; the weight figure counts only the unpadded
+matrix. Weights are 98.5-99.5% of the moved bytes, so the total tracks the
+weight stream. The two 50 MB passes reach ~59 GB/s, in line with the 62 GB/s
+estimate for 28 KiB weight objects. Planning halves the 704 x 2816 padding
+(4.23x to 2.12x) and takes its useful weight rate from 12.5 to 22.7 GB/s;
+512 x 2048 stays at 4x because the band covers 8192 cols at `L=2` and the shape
+is only 1M elements. Tctl ran 42.0 to 81.5 C over the four runs, fans 0 RPM
+throughout.
+
 ## 6. float16 scale probes (`tests/bench`)
 
 One core, 32 iterations. `vals/iter` differs between probes; compare per-value

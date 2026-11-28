@@ -14,13 +14,14 @@ test suite:
 
 ## Experiments
 
-| file | question |
-| :-- | :-- |
-| `float16_support.py` | Which float16 operations does the compiler and XDNA2 accept? |
-| `float16_convert.py` | How fast is raw float16 to f32? |
-| `float16_scale.py` | How do we split and apply float16-derived scales with two or three bf16 terms? |
-| `mmul_support.py` | Which bf16 mmul shapes does AIE2P accelerate, exact and relaxed, and how many accumulator chains hide the latency? |
-| `mmul_q4_0.py` | How do Q4_0 dequant + emulated mmul formulations compare when operands start in L1, and does reusing a dequantized tile across row groups pay? |
+| file                 | question                                                                                                                                        |
+| :------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `float16_support.py` | Which float16 operations does the compiler and XDNA2 accept?                                                                                    |
+| `float16_convert.py` | How fast is raw float16 to f32?                                                                                                                 |
+| `float16_scale.py`   | How do we split and apply float16-derived scales with two or three bf16 terms?                                                                  |
+| `mmul_support.py`    | Which bf16 mmul shapes does AIE2P accelerate, exact and relaxed, and how many accumulator chains hide the latency?                              |
+| `mmul_q4_0.py`       | How do Q4_0 dequant + emulated mmul formulations compare when operands start in L1, and does reusing a dequantized tile across row groups pay?  |
+| `tile/flow.py`       | How does an 8-group x 4-index 256x16 dataflow budget L1, schedule the reduce-right cascade, and what weight bandwidth does the transport reach? |
 
 Each experiment is a Python driver plus a `.aie.cc` kernel shim. Shared
 compile/run/trace code is in `bench_common.py`; shared device helpers are in
