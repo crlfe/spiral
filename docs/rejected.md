@@ -12,6 +12,12 @@ original change. Numbers, where they matter, are in
 
 ## Kernel loops and Peano
 
+- **bfp16 relaxed mmul for prefill.** `AIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16=1`
+  compiles the existing Q4_0 kernel unchanged and is 1.21x faster at four
+  shapes, but its ~0.8% error fails the exact tolerance and it is nowhere near
+  the 8x the raw recurrence shows. The fused kernel is dequant-bound (the mmul
+  is about a quarter of the cycles), so the lever is reusing the dequantized
+  weight tile across row groups, not the mmul mode.
 - **Pointer increments in the q4_0 dequant+mmul loops.** Regressed 2-4%: the
   loop is recurrence-bound, not address-bound, and loop-carried pointer state
   disturbs the existing schedule. Measure both forms for every new

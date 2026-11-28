@@ -286,10 +286,14 @@ Checked against the mlir-aie docs, the programming guide, the installed
 - `mmul<8, 8, 8, bfloat16, bfp16ebs8>` lets bf16 A consume block-float8 B. It
   is a relaxed path, not exact. `mx4`/`mx6`/`mx9` block vectors are AIE-MLv2
   only.
-- The current `4x8x8` bf16 mmul is emulated from `mul_elem_32`/`mac_elem_32`;
-  the manual bf16 scale splits sit on top.
+- All bf16 x bf16 shapes on AIE2P (`4x8x8`, `8x8x4`, `8x8x8`, ...) are
+  emulated from vector multiply-adds; shape alone does not change the
+  instruction count per MAC, and two accumulator chains already reach ~21
+  MACs/cycle. `tests/bench/mmul_support.py` has the numbers. The manual bf16
+  scale splits sit on top.
 - `AIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16=1` switches to bfp16 hardware:
-  faster but not exact. A named relaxed mode only.
+  faster but not exact; on the fused Q4_0 kernel it is only 1.21x because
+  dequant dominates (see `docs/rejected.md`). A named relaxed mode only.
 - Element-wise float `aie::mul` is emulated via `__AIE_API_FP32_EMULATION__`
   and is much slower than the manual bf16 splits. Exact, but not a shortcut.
   `AIE2_FP32_EMULATION_ACCURACY_*` does not change the 32/64-lane paths.

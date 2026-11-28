@@ -98,3 +98,7 @@ the toolchain, it goes through `tools/env.sh` or `$SPIRAL_PY`.
   history; do not add changelogs or "Done" lists.
 - Link a number, never restate it.
 - Keep the role line at the top of each document current.
+- Format Markdown tables with `python tools/mdtable.py FILE`. It aligns columns,
+  trims separator dashes and cell whitespace, preserves alignment markers, and
+  warns about lines over 80 columns. Use `--check` before an in-place write, and
+  `--at LINE` or `--table N` to format a single table.

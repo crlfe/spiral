@@ -598,6 +598,57 @@ and was slower on large shapes. A fixed-shape 256x16 Q4_0 experiment reached
 2316 cycles against 2204 for the existing schedule. The full list of neutral
 `aie-*` flags is in `rejected.md`.
 
+### bf16 mmul shapes (`tests/bench/mmul_support.py`)
+
+One compute tile, operands held in registers, 256 `mac` iterations; measured
+2026-11-25. `chains` is the number of independent accumulators; the fused Q4_0
+kernel uses two, for two adjacent column tiles.
+
+| shape | chains | cycles/call | MACs/cycle |
+| :-- | --: | --: | --: |
+| `4x8x8` | 1 | 24.0 | 10.7 |
+| `4x8x8` | 2 | 24.0 | 21.3 |
+| `8x8x4` | 1 | 24.0 | 10.7 |
+| `8x8x4` | 2 | 24.0 | 21.3 |
+| `4x8x4` | 1 | 24.0 | 5.3 |
+| `8x8x8` | 1 | 24.0 | 21.3 |
+| `8x8x8` | 2 | 41.1 | 24.9 |
+| `8x8x8` bfp16 | 1 | 3.0 | 169.8 |
+| `4x8x8` bfp16 | 1 | 3.0 | 84.9 |
+| `8x8x8` bfp16 | 2 | 3.0 | 339.6 |
+
+Every exact bf16 shape on AIE2P is emulated from vector multiply-adds: the
+`4x8x8` and `8x8x4` specializations in `aie2p/emulated_mmul_intrinsics.hpp`
+both expand to eight `vmac`-style operations per call, so shape alone does not
+change throughput. The current Q4_0 kernel already runs two chains and is at
+the 21.3 MACs/cycle rate; `8x8x8` with four chains only adds 17%. The bfp16 rows
+use `mac_8x8_8x8T` and are ~8x faster, but they are the relaxed path: relative
+error against the exact shape is 7.0e-3 (`8x8x8`), 8.6e-3 (`4x8x8`) and
+8.9e-3 (`8x8x8`, two chains) on full-mantissa operands. Because the operands
+stay in registers, the bfp16 rows exclude the per-tile conversion a fused
+kernel would pay; treat them as an upper bound.
+
+The exact ceiling for a 2972-token E2B prompt (~6.7T MACs) is ~5.5 s at
+21.3 MACs/cycle across 32 tiles; measured NPU prefill is 8.1 s, so the remaining
+exact-kernel headroom is roughly 1.5x.
+
+The same flag also compiles the existing fused Q4_0 kernel unchanged
+(`QUANTS_KERNEL_FLAGS=-DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16=1`), which
+answers the practical question. Measured 2026-11-25:
+
+| shape | exact cycles | bfp16 cycles | ratio | bfp16 error |
+| :-- | --: | --: | --: | --: |
+| 256x64 | 7883 | 6523 | 1.21x | max abs 4.1 |
+| 512x64 | 16052 | 13278 | 1.21x | max abs 7.5 |
+| 1024x64 | 31733 | 26236 | 1.21x | max abs 8.6 |
+| 256x128 | 15922 | 13149 | 1.21x | max abs 5.9 |
+
+All four fail the exact tolerance by ~0.8% relative. The fused kernel gains only
+1.2x, not the 8x of the raw recurrence: the mmul is roughly a quarter of the
+kernel and the dequant dominates. The bfp16 path is therefore not a prefill
+lever, and the useful direction is to reuse the dequantized weight tile across
+more row groups.
+
 ## 6. float16 scale probes (`tests/bench`)
 
 One core, 32 iterations. `vals/iter` differs between probes; compare per-value
