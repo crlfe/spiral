@@ -124,33 +124,23 @@ clear the stale kernel objects in the JIT cache (for example, remove the
 
 ## Program-Memory Overlays
 
-Three scripts show that a loaded xclbin can replace compute-tile program memory
-without a PDI reload, and how far that can be taken while the tiles keep
-running.
-
 - `overlay.py` - the cost baseline. It swaps two real kernels by writing their
-  program memory from the command processor, and compares that with loading a
-  different xclbin. It resets the cores around the write, so it is the
-  reference, not the running case.
+  program memory from the command processor and compares that with a PDI
+  reload. It resets the cores around the write, so it is the reference, not the
+  running case.
 - `overlay_blocks.py` - the link side. It checks that the format blocks can move
   into a reloadable tail while the resident code keeps the same addresses and
   entry point, so a tail can be swapped without relinking or reloading the
   xclbin.
-- `overlay_packets.py` - the runtime experiment. It streams control packets
-  over the NoC into program memory while the core runs, with three modes:
-  - `slot` writes a second kernel into a spare region of one tile's program
-    memory and reads it back to verify.
-  - `broadcast` sends one write stream to every compute tile at once and has
-    the command processor verify it in place, so no read-back traffic is
-    needed.
-  - `switch` keeps the tile running on one stage while the next stage is
-    streamed into the spare region, then transfers execution to the new stage
-    and proves it ran. A/B rounds can repeat, either one dispatch per round or
-    all unrolled into a single dispatch.
+- `overlay_packets.py` - the diagnostic. It streams control packets into
+  program memory, exercises the 32-tile broadcast, and reproduces the
+  concurrent-write hang together with the instruction-line threshold that hid
+  it. It is a diagnostic, not the current design.
 
-Commands, measurements, the packet and link-layout findings, limits, and the
-next steps (real quant block images at fixed slots, whole-array format
-switching) are in [`overlay.md`](overlay.md).
+The transport bench is
+[`../bench/overlay/README.md`](../bench/overlay/README.md); the real-tail slot
+demo is [`../bench/slots/README.md`](../bench/slots/README.md). Commands and
+findings for the PoC scripts are in [`overlay.md`](overlay.md).
 
 ## Call Overheads
 

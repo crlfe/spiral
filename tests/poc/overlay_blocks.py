@@ -12,7 +12,7 @@ This shows the build/linker shape needed by ``src/program``:
 
 The script uses the real Q4_0 and Q6_K block sources, not synthetic kernels.
 It builds a minimal core around them because the point here is the layout; the
-runtime block-write side is demonstrated separately by ``overlay.py``.
+runtime transport side is now the ``tests/bench/overlay`` experiment.
 
 Run with the mlir-aie environment:
 

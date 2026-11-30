@@ -118,10 +118,10 @@ fusions. Correctness and data-flow stability still take priority.
 
 Launch consolidation is no longer an open design question.
 `tests/poc/txn_concat` builds multiple fixed-program matmuls into one TXN and
-chains each output into the next input; `tests/poc/overlay.md` shows the
-program-memory tail can be swapped or broadcast while the cores run. The
-optimization metric is **ops per TXN and host boundaries per token**, not
-launches per token.
+chains each output into the next input; `tests/bench/overlay/README.md` measures
+the broadcast transport cost. The tail is swapped at a lock wait, not while the
+cores execute; a concurrent real-tail write hangs. The optimization metric is
+**ops per TXN and host boundaries per token**, not launches per token.
 
 - **Dispatch floor:** an empty TXN is ~44 us on XRT; N matmuls in one TXN pay it
   once.
@@ -131,21 +131,32 @@ launches per token.
   patch-policy change: op0 uses the epilogue mode, op1 uses `input_from_output`.
 - **Program memory:** the GEGLU epilogue brings production `.text` to 12544 B.
   Later stages belong in the overlay tail or a split image.
+- **Per-mmul format switching:** `tests/bench/MEASUREMENTS.md` records the
+  broadcast and blockwrite transport costs. The broadcast is cheap enough to
+  use at a lock boundary. Do not
+  write the inactive slot while the tile executes: the real tail crosses
+  instruction lines and the concurrent write hangs. Write it while the worker
+  is blocked on its config/go lock; no core disable/reset is needed. This
+  removes the 16 KiB format ceiling and allows an arbitrary number of
+  quantizations in one graph; the same slot mechanism swaps a prologue or
+  epilogue. The split tails exist in `tests/bench/slots` and fit the 4 KiB
+  slot; the raw `overlay_blocks.py` tails do not. What remains is production
+  wiring and a lock point where the weight/input DMA is idle for the write.
 
 ### What still breaks a token chain
 
 A measured Gemma 4 E2B Q4_0 decode graph is 268 dispatches, 234 host spans and
 1202 CPU nodes between them. The host ops that force a boundary:
 
-| host op | count | status |
-| :-- | --: | :-- |
-| `GLU` (GEGLU) | 34 | now an epilogue link |
-| `RMS_NORM` + `MUL` | 235 | feeds the next matmul |
-| `FLASH_ATTN_EXT` | 34 | the remaining real compute island |
-| `ROPE` | 48 | between Q/K norm and attention |
-| `VIEW`/`PERMUTE`/`RESHAPE` | 367 | attention layout; needs a layout decision |
-| `SET_ROWS`/`GET_ROWS` | 28/24 | KV append and per-layer embedding rows |
-| Q6_K head | 11 links | already in-stream; throughput only |
+| host op                    |    count | status                                    |
+| :------------------------- | -------: | :---------------------------------------- |
+| `GLU` (GEGLU)              |       34 | now an epilogue link                      |
+| `RMS_NORM` + `MUL`         |      235 | feeds the next matmul                     |
+| `FLASH_ATTN_EXT`           |       34 | the remaining real compute island         |
+| `ROPE`                     |       48 | between Q/K norm and attention            |
+| `VIEW`/`PERMUTE`/`RESHAPE` |      367 | attention layout; needs a layout decision |
+| `SET_ROWS`/`GET_ROWS`      |    28/24 | KV append and per-layer embedding rows    |
+| Q6_K head                  | 11 links | already in-stream; throughput only        |
 
 Reproduce with `SPIRAL_PROFILE_CPU=1 SPIRAL_PROFILE_NODES=1` and `-v` on
 `llama-completion`; the backend logs at INFO, which the default level hides.
@@ -442,13 +453,13 @@ partially. Recommendation:
 
 ### Milestones
 
-| state | NPU commands/token | host boundaries | needs |
-| :-- | --: | --: | :-- |
-| today (per-call) | 268 | 234 | - |
-| concat probe (measured) | 1 | 1 | concat, real weights, no glue |
-| FFN block (gate+up+down) | ~233 | ~199 | GEGLU link (done), chain API |
-| whole layer | ~35 | ~35 | norms, RoPE, attention |
-| whole token | 1 | prologue + sampling | all links, gathers hoisted |
+| state                    | NPU commands/token |     host boundaries | needs                         |
+| :----------------------- | -----------------: | ------------------: | :---------------------------- |
+| today (per-call)         |                268 |                 234 | -                             |
+| concat probe (measured)  |                  1 |                   1 | concat, real weights, no glue |
+| FFN block (gate+up+down) |               ~233 |                ~199 | GEGLU link (done), chain API  |
+| whole layer              |                ~35 |                 ~35 | norms, RoPE, attention        |
+| whole token              |                  1 | prologue + sampling | all links, gathers hoisted    |
 
 Record commands/token, ops per command, host boundaries, wall, kernel time,
 instruction bytes and the per-stage numeric policy for every milestone, with

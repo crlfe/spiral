@@ -8,7 +8,9 @@ isolation.
 
 Each line names the mechanism, so `git log -S '<mechanism>'` reaches the
 original change. Numbers, where they matter, are in
-[measurements.md](measurements.md) or were left in the commit.
+[measurements.md](measurements.md),
+[../tests/bench/MEASUREMENTS.md](../tests/bench/MEASUREMENTS.md), or were left
+in the commit.
 
 ## Kernel loops and Peano
 
@@ -80,6 +82,13 @@ original change. Numbers, where they matter, are in
   zero, so there is no shift to remove.
 - **`MEMORY_STALL` trace event** never fires for any current probe; revisit
   only for an unexplained cycle gap that looks like bank contention.
+
+## Program memory
+
+- **Writing a program-memory slot while its tile executes.** The write is only
+  safe while the tile is blocked on a lock. A loop that fits one 64-byte
+  instruction line can hide the write; the first expansion across a second line
+  hangs the tile. The lock-wait form needs no core disable or reset.
 
 ## Formats and variants
 

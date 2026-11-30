@@ -1,4 +1,4 @@
-> Role: orientation. Current as of 2026-11-25. History: `git log -- tests/bench/README.md`.
+> Role: orientation. Current as of 2026-11-30. History: `git log -- tests/bench/README.md`.
 
 # Bench experiments
 
@@ -9,19 +9,47 @@ test suite:
 - nothing under `src/` imports these files;
 - nothing here is gated by CI;
 - a proven helper moves to `src/quants/common/`;
-- a confirmed finding is recorded in `docs/measurements.md` and, if it is a
-  technique, in `src/quants/DESIGN.md`.
+- a confirmed finding is recorded in
+  [`MEASUREMENTS.md`](MEASUREMENTS.md) and, if it is a production technique, in
+  `src/quants/DESIGN.md`.
 
 ## Experiments
 
-| file                 | question                                                                                                                                        |
-| :------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `float16_support.py` | Which float16 operations does the compiler and XDNA2 accept?                                                                                    |
-| `float16_convert.py` | How fast is raw float16 to f32?                                                                                                                 |
-| `float16_scale.py`   | How do we split and apply float16-derived scales with two or three bf16 terms?                                                                  |
-| `mmul_support.py`    | Which bf16 mmul shapes does AIE2P accelerate, exact and relaxed, and how many accumulator chains hide the latency?                              |
-| `mmul_q4_0.py`       | How do Q4_0 dequant + emulated mmul formulations compare when operands start in L1, and does reusing a dequantized tile across row groups pay?  |
-| `tile/flow.py`       | How does an 8-group x 4-index 256x16 dataflow budget L1, schedule the reduce-right cascade, and what weight bandwidth does the transport reach? |
+| file                 | question                                                                                                                                                                            |
+| :------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `float16_support.py` | Which float16 operations does the compiler and XDNA2 accept?                                                                                                                        |
+| `float16_convert.py` | How fast is raw float16 to f32?                                                                                                                                                     |
+| `float16_scale.py`   | How do we split and apply float16-derived scales with two or three bf16 terms?                                                                                                      |
+| `mmul_support.py`    | Which bf16 mmul shapes does AIE2P accelerate, exact and relaxed, and how many accumulator chains hide the latency?                                                                  |
+| `mmul_q4_0.py`       | How do Q4_0 dequant + emulated mmul formulations compare when operands start in L1, and does reusing a dequantized tile across row groups pay?                                      |
+| `tile/flow.py`       | How does an 8-group x 4-index 256x16 dataflow budget L1, schedule the reduce-right cascade, and what weight bandwidth does the transport reach?                                     |
+| `overlay/`           | Can one packetized 32-tile write replace 32 blockwrites for a 4 KiB program-memory slot? The synthetic overlap is a transport measurement; the real tail is written at a lock wait. |
+| `packets/`           | Can one shim MM2S carry weights while the other carries packetized inputs/config and one broadcast slot-control rule, and where does the channel map stop working?                  |
+| `slots/`             | Do our own resident and the real Q4_0/Q6_K dequant-mmul tails fit the 8 KiB + 2 x 4 KiB program-memory split?                                                                       |
+
+Numbers for all of these experiments are in [`MEASUREMENTS.md`](MEASUREMENTS.md).
+Each experiment's README explains the method, layout and caveats; production
+numbers stay in [`../../docs/measurements.md`](../../docs/measurements.md).
+
+The overlay experiment is a directory with a driver, host harness and device
+sources; its layout and transactions are in
+[`overlay/README.md`](overlay/README.md).
+
+The `packets/` probe is the one-column channel map for the next-gen flow:
+weights circuit, inputs/config packet-switched, and one broadcast slot-control
+rule sharing the input channel. The generic per-row control overlay hits the
+four-packet-rule limit; the broadcast rule compiles and passes its maskpolls on
+device. A copy-kernel run verifies that the packetized input reaches all four
+compute tiles, and a real Q4_0 mmul consumer verifies through the same path. See
+[`packets/README.md`](packets/README.md).
+
+The `slots/` demo keeps our own resident and real `src/quants` tails inside the
+2 x 4 KiB slots. The kept array demo streams a single-format weight object per
+stage, builds both formats for both slot bases, and alternates Q4_0/Q6_K across
+the two slots on all 32 tiles. A slot write is safe only while the tile is
+blocked on a lock; a concurrent write during execution is not safe. No core
+disable is needed for the lock-wait form. See
+[`slots/README.md`](slots/README.md).
 
 Each experiment is a Python driver plus a `.aie.cc` kernel shim. Shared
 compile/run/trace code is in `bench_common.py`; shared device helpers are in
@@ -52,20 +80,20 @@ closing `event1()`; the driver retries that run up to three times.
 
 ## Best choices
 
-| condition | choice |
-| :-- | :-- |
-| Canonical two-byte float16 scales, exact, denorms required | exponent-add denorm, 32-wide: `float16_expadd_split_bf16_denorm` |
-| Canonical two-byte float16 scales, exact, denorms can be flushed or host pre-biased | exponent-add flush, 32-wide: `float16_expadd_split_bf16_flush` |
-| Host may re-encode the scale bytes, ~0.1% scale error is acceptable | packed 16-bit encoding, 32-wide: `float16_packed16_split_bf16` |
-| Exact host-precomputed pair, and two extra bytes per scale is affordable | host bf16 hi/lo planes, as used by `q4_0_hilo` |
-| Three-term Q6_K scale preparation | rounded hardware split with the 32-lane `q6k_3term_prep` |
-| Two-term int8 scale application | `int8_scale_bf16_2term` |
+| condition                                                                           | choice                                                           |
+| :---------------------------------------------------------------------------------- | :--------------------------------------------------------------- |
+| Canonical two-byte float16 scales, exact, denorms required                          | exponent-add denorm, 32-wide: `float16_expadd_split_bf16_denorm` |
+| Canonical two-byte float16 scales, exact, denorms can be flushed or host pre-biased | exponent-add flush, 32-wide: `float16_expadd_split_bf16_flush`   |
+| Host may re-encode the scale bytes, ~0.1% scale error is acceptable                 | packed 16-bit encoding, 32-wide: `float16_packed16_split_bf16`   |
+| Exact host-precomputed pair, and two extra bytes per scale is affordable            | host bf16 hi/lo planes, as used by `q4_0_hilo`                   |
+| Three-term Q6_K scale preparation                                                   | rounded hardware split with the 32-lane `q6k_3term_prep`         |
+| Two-term int8 scale application                                                     | `int8_scale_bf16_2term`                                          |
 
 The default probes are 32-wide because 32 bf16 lanes is the native 512-bit
 width; `_x8` and `_x16` names remain for history and format-shaped cases. The
 packed 16-bit format is the fastest two-term path and handles denormals without
 a device branch, but it is not bit-exact. Cycles and error numbers are in
-[`../../docs/measurements.md`](../../docs/measurements.md).
+[`MEASUREMENTS.md`](MEASUREMENTS.md).
 
 ## Device and soak harnesses
 
@@ -75,16 +103,16 @@ configuration, procedure and acceptance bar are in
 [`../../docs/measurements.md`](../../docs/measurements.md); the harnesses verify
 that configuration first and refuse to measure when it drifts.
 
-| file | purpose |
-| :-- | :-- |
+| file                 | purpose                                                                                                                   |
+| :------------------- | :------------------------------------------------------------------------------------------------------------------------ |
 | `soak/hostconfig.py` | read and verify the measurement configuration; prints restore commands and exits 2 on drift (`--allow-drift` to override) |
-| `soak/soak.py` | long generation per device (`cpu`, `npu`, `igpu`) until temperatures and fan RPM plateau, then cool back to idle |
-| `soak/headsoak.py` | NPU-only busy loop (`src/program ./test --head-soak`) with no CPU fallback |
-| `soak/device_ab.py` | one short generation per device with cooldown and temperature/fan sampling |
-| `soak/endpoint.py` | soak any local OpenAI-compatible endpoint, so servers can be compared on the same machine state |
-| `soak/slots.py` | N concurrent greedy tasks against one engine, with per-slot latency, concurrency and within-engine correctness checks |
-| `soak/slotmatrix.py` | the engine × slot-count × workload matrix, rotated and cooled back between engines |
-| `soak/xdna.py` | read NPU clocks and power mode through `DRM_IOCTL_AMDXDNA_GET_INFO` |
+| `soak/soak.py`       | long generation per device (`cpu`, `npu`, `igpu`) until temperatures and fan RPM plateau, then cool back to idle          |
+| `soak/headsoak.py`   | NPU-only busy loop (`src/program ./test --head-soak`) with no CPU fallback                                                |
+| `soak/device_ab.py`  | one short generation per device with cooldown and temperature/fan sampling                                                |
+| `soak/endpoint.py`   | soak any local OpenAI-compatible endpoint, so servers can be compared on the same machine state                           |
+| `soak/slots.py`      | N concurrent greedy tasks against one engine, with per-slot latency, concurrency and within-engine correctness checks     |
+| `soak/slotmatrix.py` | the engine × slot-count × workload matrix, rotated and cooled back between engines                                        |
+| `soak/xdna.py`       | read NPU clocks and power mode through `DRM_IOCTL_AMDXDNA_GET_INFO`                                                       |
 
 ```sh
 python3 tests/bench/soak/hostconfig.py

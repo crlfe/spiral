@@ -1,26 +1,38 @@
-> Role: record (frozen). Written 2026-11; numbers are historical evidence and
-> are not updated. Current numbers: [`../../docs/measurements.md`](../../docs/measurements.md).
+> Role: reference. Program-memory overlay transport, the streamed slot, and the
+> concurrent-write diagnostic. Numbers: this file and
+> [`../bench/MEASUREMENTS.md`](../bench/MEASUREMENTS.md); production numbers:
+> [`../../docs/measurements.md`](../../docs/measurements.md). History:
+> `git log -- tests/poc/overlay.md`.
 
 # Program-memory overlays
+
+**Correction (2026-11-30):** a concurrent program-memory write is not safe for a
+real tail. The `slot` mode's counter loop fits one 64-byte instruction line; the
+first expanded loop crosses two lines and the concurrent write hangs. The safe
+form is to write while the tile is blocked on a lock; no core disable or reset
+is needed. The "while running" result below is limited to the I-cache-resident
+PoC loop.
 
 Can a loaded xclbin swap compute-tile program memory quickly, without a PDI
 reconfiguration, while the tiles keep running? And can one host stream do it
 for every tile at once?
 
-Current answer: yes. A 12 KiB slot is rewritten in one BD while the core keeps
-running, one broadcast stream updates all 32 tiles (verified by CP polls), and a
-streamed slot executes; A/B rounds repeat either one dispatch per round or
-unrolled into a single dispatch. The production shape (real Q4_0/Q6_K tails at
-two fixed slots, a format dispatcher, whole-array switch) is not wired yet; see
-[Next](#next).
+Current answer for the lock-wait form: yes. The concurrent real-tail form is
+not safe; see the correction above. For the PoC counter loop, a 12 KiB slot is
+rewritten in one BD while the loop runs, one broadcast stream updates all 32
+tiles (verified by CP polls), and a streamed slot executes; A/B rounds repeat
+either one dispatch per round or unrolled into a single dispatch. The real tail
+must be written while the worker is blocked on a lock. The production shape
+(real Q4_0/Q6_K tails at two fixed slots, a format dispatcher, whole-array
+switch) is not wired yet; see [Next](#next).
 
 Three scripts cover the pieces:
 
-| script | phase | proves | status |
-|---|---|---|---|
-| `overlay.py` | cost baseline | blockwrite reload cost vs PDI; A/B images with two real kernels | keep for now; retire once its variant builder moves |
-| `overlay_blocks.py` | link layout | real Q4_0/Q6_K tails, stable `overlay_entry`, identical resident symbols | keep |
-| `overlay_packets.py` | transport + switch | one BD carries a whole control-packet stream; slot write while running; 32-tile broadcast; executing a streamed slot | keep |
+| script               | phase              | proves                                                                                                                                  | status                                              |
+| :------------------- | :----------------- | :-------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------- |
+| `overlay.py`         | cost baseline      | blockwrite reload cost vs PDI; A/B images with two real kernels                                                                         | keep for now; retire once its variant builder moves |
+| `overlay_blocks.py`  | link layout        | real Q4_0/Q6_K tails, stable `overlay_entry`, identical resident symbols                                                                | keep                                                |
+| `overlay_packets.py` | transport + switch | one BD carries a whole control-packet stream; slot write while a small in-cache loop runs; 32-tile broadcast; executing a streamed slot | keep                                                |
 
 ## Cost baseline
 
@@ -28,11 +40,11 @@ Measured on the Ryzen AI 9 HX 475 (blockwrite and PDI from `overlay.py`;
 control packets from the earlier per-tile experiment, which included the
 overlay load per configuration):
 
-| path | cost |
-|---|---|
-| full PDI reload | ~2.6 ms |
-| blockwrite, per tile | ~1.3-1.5 us/KiB |
-| blockwrite, 32 tiles x ~11 KiB | ~0.45-0.5 ms |
+| path                                  | cost                                             |
+| :------------------------------------ | :----------------------------------------------- |
+| full PDI reload                       | ~2.6 ms                                          |
+| blockwrite, per tile                  | ~1.3-1.5 us/KiB                                  |
+| blockwrite, 32 tiles x ~11 KiB        | ~0.45-0.5 ms                                     |
 | control packets, per tile (1/4 cores) | 68.8 / 138.6 us vs 50.7 / 96.3 us for blockwrite |
 
 The cost is the command processor's block-write throughput, not host
@@ -64,7 +76,7 @@ program memory (16 KiB)
 It checks the property the host loader depends on: the resident object is
 identical across variants, so every symbol below `overlay_entry` has the same
 address, and the host can replace the bytes from `overlay_entry` on. Current
-tails: Q4_0 4848 B, Q6_K 5648 B; with the shared block loop the payload is the
+tails: Q4_0 4848 B, Q6_K 5488 B; with the shared block loop the payload is the
 `unpack_mmul` instantiation, 3200 B and 4000 B.
 
 AIE2 calls are absolute (`j #0x3000`), so a second fixed slot needs either a
@@ -76,16 +88,18 @@ pair behind a per-call dispatcher.
 ### Runtime load
 
 The production worker blocks on its config FIFO between calls, which is the
-quiescent point to replace its tail: it is executing only resident code then.
-The load must happen after the previous call has drained and before the next
-config object is released.  Relying on the output drain alone is racy (the core
-releases the output before it reaches the loop tail), so the robust sequence
-adds a worker-to-host "ready for next config" lock.
+safe point to replace its tail: it is executing only resident code then. No
+core disable or reset is needed. The load must happen after the previous call
+has drained and before the next config object is released. Relying on the
+output drain alone is racy (the core releases the output before it reaches the
+loop tail), so the robust sequence adds a worker-to-host "ready for next
+config" lock.
 
-`overlay_packets.py --design slot` is the non-destructive form: it writes a
-*different* PM region (`0x21000`) while the core runs from `0x20000`, so no
-quiescent point is needed.  Replacing the slot the core is executing still
-requires the dispatcher and the switch.
+`overlay_packets.py --design slot` writes a *different* PM region (`0x21000`)
+while the core runs from `0x20000`. This was the false positive: the counter
+loop is I-cache-resident. The real tail needs the quiescent lock point; no core
+disable is needed. Replacing the slot the core is executing still requires the
+dispatcher and the switch.
 
 ### Bundles
 
@@ -159,14 +173,16 @@ two, so the per-packet form tops out at 14. `--batch` sends the whole stream in
 one BD, so `--packets` is limited only by the host buffer and the BD length;
 `--verify-all` forces it. `broadcast` and `switch` always use one BD.
 
-## Single tile: write while running, then read back
+## Single tile: write while a small in-cache loop runs, then read back
 
-`--design slot` free-runs a core in slot A (`0x20000`) writing a counter, and
-streams a second kernel's `.text` into slot B (`0x21000`) with no reset. By
-default the image comes from `overlay.py`'s two-variant builder (`--image
-variant`), so it is a genuinely different kernel; `--image resident` repeats the
-resident core's `.text`. Control-packet reads return the words; `--verify-all`
-reads every 4-word chunk.
+`--design slot` free-runs a small counter core in slot A (`0x20000`) and
+streams a second kernel's `.text` into slot B (`0x21000`) with no reset. The
+counter loop is I-cache-resident; this does not generalize to a real tail. The
+first expanded loop crosses an instruction line and the concurrent write
+hangs. By default the image comes from `overlay.py`'s two-variant builder
+(`--image variant`), so it is a genuinely different kernel; `--image resident`
+repeats the resident core's `.text`. Control-packet reads return the words;
+`--verify-all` reads every 4-word chunk.
 
 ```text
 12288 bytes into slot B in 304.5 us        # first dispatch
@@ -235,22 +251,25 @@ A1,B1,A2,B2,A1,B1... with the slot image rewritten between every round: B1
 writes `0xB000..`, B2 writes `0xB100..`. The first round pays the setup; later
 rounds are ~50-80 us each with one dispatch per round.
 
-All rounds can also run in **one dispatch**:
+All rounds can also run in **one dispatch**. That path now issues the slot write
+with a completion token and waits for it before releasing the go-lock, then
+`maskpoll`s the first word of the expected image. Without the wait an earlier
+version released the lock before the write landed and reported a false pass.
 
 ```text
 $ ... --design switch --count 32 --one-run
   round 31: A 0xa100 B 0xb100  ok
-  32 rounds in one dispatch: 404.5 us (12.6 us/round)
+  32 rounds in one dispatch: 519.5 us (16.2 us/round)
 ok: one xrt::run executed 32 A,B rounds
 ```
 
 The runtime sequence is unrolled at build time: both slot images are staged in
 the packet buffer (`[B1][B2][lock]`), each round gets its own 8-word drain
-offsets in one host buffer, and the CP walks the rounds itself. Per round this
-is ~13-50 us instead of ~55-95 us, because the host launch is paid once; the
-laptop's clock state moves both numbers, so compare within a run. The trade is
-that the round count and both images are compile-time fixed; the per-round mode
-is still the one to use when the image is chosen at runtime.
+offsets in one host buffer, and the CP walks the rounds itself. The write wait
+and poll put the switch on the critical path, so this is the diagnostic form,
+not the old pipelined number (12.6 us/round before the wait). The trade is that
+the round count and both images are compile-time fixed; the per-round mode is
+still the one to use when the image is chosen at runtime.
 
 How the pieces fit:
 
@@ -274,6 +293,28 @@ Negative control: corrupting one word of round 3's streamed code leaves rounds
 0-2 and 4-5 passing and fails only round 3 (`B 0xa107` instead of `0xb107`), so
 each round executes the image streamed for that round and the loop keeps
 running across replacements.
+
+## Concurrent-write diagnostic
+
+Three opt-in knobs isolate why a write during execution hangs. They are zero
+by default, so a default run adds no extra work.
+
+- `--work N` (switch) adds a vector make-work chain to `stage_a` and
+  `stage_b`. With `--one-run --work 256`, `B` stays `b1` and the first-word
+  `maskpoll` fails with a dispatch timeout: the write is not in effect.
+  `--work 1` still passes, and `--work 1024` times out outright.
+- `--preload` (switch, one dispatch per round) writes the slot only in round 0;
+  later rounds just release the go-lock. Long later stages then pass with no
+  write. In one-run the poll expects alternating images, so the same flag fails
+  by construction and does not test the overlap.
+- `--busy-ops N` (slot) adds N scalar operations to the running counter loop.
+  The baseline loop runs `0x40`-`0x7e` and fits one 64-byte instruction line.
+  `--busy-ops 1` runs `0x50`-`0x9c`, crossing `0x80`, and the concurrent write
+  hangs (`pass 0: command did not complete (8)`). That instruction-line
+  threshold is why the old `slot` read-back was a false positive.
+
+The safe form is a write while the worker is blocked on a lock; no core disable
+or reset is needed.
 
 ## Limits
 
@@ -307,6 +348,12 @@ python tests/poc/overlay_packets.py --design switch --count 6
 # the same rounds unrolled into one dispatch
 python tests/poc/overlay_packets.py --design switch --count 32 --one-run
 
+# concurrent-write diagnostic (expected to hang or fail)
+python tests/poc/overlay_packets.py --design slot --batch --packets 768 --busy-ops 1
+python tests/poc/overlay_packets.py --design switch --count 4 --one-run --work 256
+# long later stages with no write: passes
+python tests/poc/overlay_packets.py --design switch --count 4 --work 256 --preload
+
 # cost baseline / A/B images; still used by slot --image variant
 python tests/poc/overlay.py
 ```
@@ -315,7 +362,7 @@ python tests/poc/overlay.py
 (4-word packets; 16 bytes each), `--batch` (slot), `--verify-all --read-batch N`
 (slot), `--image variant|resident` (slot), `--count N` (broadcast/slot
 dispatches, switch rounds; default 1, or 4 for switch), `--one-run` (switch),
-`--no-run`. Artifacts land in
+`--work N`, `--preload`, `--busy-ops N`, `--no-run`. Artifacts land in
 `tests/poc/build/overlay_packets/{broadcast,slot,switch}`.
 
 ## Rejected experiments

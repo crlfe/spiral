@@ -9,8 +9,7 @@ transport and scheduling probe: the kernel does no dequant or mmul, so its
 numbers are dataflow ceilings, not matmul times.
 
 Target dimensions and quantization blocks are in [`sizes.md`](sizes.md).
-Measured bandwidth is in
-[`docs/measurements.md`](../../../docs/measurements.md).
+Measured bandwidth is in [`../MEASUREMENTS.md`](../MEASUREMENTS.md).
 
 ## Files
 

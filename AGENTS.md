@@ -25,7 +25,8 @@ measured; `Tctl` and fan RPM are the proxy.
 4. **Program memory.** A compute tile has 16 KiB. Production is ~12.5 KiB
    (77%). Check `.text` and stack frame for every kernel change.
 5. **Measurement provenance.** A number without a build, a shape and a date is
-   not evidence. Tables live in `docs/measurements.md`.
+   not evidence. Production and engine tables live in `docs/measurements.md`;
+   standalone bench tables live in `tests/bench/MEASUREMENTS.md`.
 
 ## Traps
 
@@ -63,23 +64,26 @@ Read these before optimising; each has cost someone a day.
 4. Inspect the disassembly before hand-writing assembly; the compiler often
    wins when the source shape is right.
 5. Report cycles, `weights/cycle`, bytes/weight, `.text`, and stack frame.
-   Update `docs/measurements.md`, not ten other files.
+   Update the matching measurements reference (`docs/measurements.md` for
+   production, `tests/bench/MEASUREMENTS.md` for a bench probe), not ten other
+   files.
 6. If it lost, add one line to `docs/rejected.md` with the reason.
 
 ## Navigation
 
-| task | read |
-| :-- | :-- |
-| any session | this file, then `docs/index.md` if you need orientation |
-| quant format, kernel loop, tile/API contract | `src/quants/DESIGN.md` |
-| build/run/call the fixed program | `src/program/README.md` |
-| worker, data flow, config, epilogues | `src/program/DESIGN.md` |
-| attach/build the ggml backend | `integrations/llama.cpp/README.md` |
-| matchers, fallback, preparation | `integrations/llama.cpp/DESIGN.md` |
-| any performance figure | `docs/measurements.md` |
-| which model, tensor shapes, format allocation | `docs/targets.md` |
-| before retrying an idea | `docs/rejected.md` |
-| mlir-aie/llvm-aie sources, env setup | `docs/upstream.md` |
+| task                                          | read                                                    |
+| :-------------------------------------------- | :------------------------------------------------------ |
+| any session                                   | this file, then `docs/index.md` if you need orientation |
+| quant format, kernel loop, tile/API contract  | `src/quants/DESIGN.md`                                  |
+| build/run/call the fixed program              | `src/program/README.md`                                 |
+| worker, data flow, config, epilogues          | `src/program/DESIGN.md`                                 |
+| attach/build the ggml backend                 | `integrations/llama.cpp/README.md`                      |
+| matchers, fallback, preparation               | `integrations/llama.cpp/DESIGN.md`                      |
+| production or engine performance figure       | `docs/measurements.md`                                  |
+| bench probe figure                            | `tests/bench/MEASUREMENTS.md`                           |
+| which model, tensor shapes, format allocation | `docs/targets.md`                                       |
+| before retrying an idea                       | `docs/rejected.md`                                      |
+| mlir-aie/llvm-aie sources, env setup          | `docs/upstream.md`                                      |
 
 ## Environment
 

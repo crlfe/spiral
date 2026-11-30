@@ -54,7 +54,7 @@ tests/                  host repack shims, NPU harnesses, NumPy references
 
 This playbook applies to every format. It comes from a standalone copy
 microbenchmark and a fixed-shape Q4_0 experiment; the measured tables are in
-`docs/measurements.md` under "Loop and compiler experiments".
+`tests/bench/MEASUREMENTS.md`.
 
 ### General playbook
 

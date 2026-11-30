@@ -15,9 +15,11 @@ Three modes:
                        every tile.  No read-back packets.
 
   slot                 one tile: write a real core .text into PM slot B
-                       (0x21000) while the core runs in slot A (0x20000), and
-                       read it back with control packets.  --verify-all checks
-                       every word; this is the mode that shows the data.
+                       (0x21000) while a small in-cache loop runs in slot A
+                       (0x20000), and read it back with control packets.
+                       --verify-all checks every word.  The in-cache loop is a
+                       false positive: --busy-ops 1 grows it across an
+                       instruction line and the concurrent write hangs.
 
   switch               one tile: run A,B rounds; each round streams a slot_entry
                        function into slot B, releases a lock, and executes it.
@@ -128,6 +130,7 @@ def mlir_slot(
     batch: bool,
     verify_all: bool = False,
     read_batch: int = 15,
+    busy_ops: int = 0,
 ) -> str:
     # A read request must be its own BD (upstream AIECtrlPacketToDma only
     # batches opcode 0), so a full-slot verification uses one read BD per
@@ -148,6 +151,7 @@ def mlir_slot(
         '    %out_lock5 = aie.lock(%tile_0_2, 5) {init = 1 : i32, sym_name = "out_lock5"}'
     )
     add('    %buf_out = aie.buffer(%tile_0_2) {sym_name = "buf_out"} : memref<8xi32>')
+
     add("")
     add(f"    aie.packet_flow({hex(pkt_id)}) {{")
     add("      aie.packet_source<%tile_0_0, DMA : 0>")
@@ -164,15 +168,26 @@ def mlir_slot(
     add("      %c8 = arith.constant 8 : index")
     add("      %c0i = arith.constant 0 : i32")
     add("      %c1i = arith.constant 1 : i32")
+    if busy_ops:
+        add("      %c166 = arith.constant 1664525 : i32")
+        add("      %c101 = arith.constant 1013904223 : i32")
     add("      %cmax = arith.constant 9223372036854775807 : index")
     add(
         "      %r = scf.for %k = %c0 to %cmax step %c1 iter_args(%ctr = %c0i) -> (i32) {"
     )
     add("        %next = arith.addi %ctr, %c1i : i32")
+    prev = "%next"
+    for i in range(busy_ops):
+        op = "muli" if i % 2 == 0 else "addi"
+        c = "%c166" if op == "muli" else "%c101"
+        add(f"        %bp{i} = arith.{op} {prev}, {c} : i32")
+        prev = f"%bp{i}"
     add("        aie.use_lock(%out_lock5, AcquireGreaterEqual, %c1i)")
     add("        scf.for %j = %c0 to %c8 step %c1 {")
     add("          memref.store %next, %buf_out[%j] : memref<8xi32>")
     add("        }")
+    if busy_ops:
+        add(f"        memref.store {prev}, %buf_out[%c1] : memref<8xi32>")
     add("        aie.use_lock(%out_lock4, Release, %c1i)")
     add("        scf.yield %next : i32")
     add("      }")
@@ -250,6 +265,11 @@ def mlir_slot(
                 f" {{id = {k} : i64, issue_token = true, metadata = @ctrlin0}}"
                 f" : memref<{pkt_words}xi32>"
             )
+
+    add("      %mpa = arith.constant 0x221000 : i32")
+    add("      %mpv = arith.constant 0x50000104 : i32")
+    add("      %mpm = arith.constant -1 : i32")
+    add("      aiex.npu.maskpoll(%mpa, %mpv, %mpm) : i32, i32, i32")
 
     def read_dma(index: int, offset: int, length: int) -> None:
         rid = 1 + index if batch else nwrite + index
@@ -380,13 +400,45 @@ SWITCH_SLOT = PM_SLOT_B
 
 SWITCH_RESIDENT = r"""
 #include <stdint.h>
+#include <aie_api/aie.hpp>
+
+#ifndef MAKE_WORK_ROUNDS
+#define MAKE_WORK_ROUNDS 256
+#endif
+
+// Make-work vector chain.  The volatile sink keeps the work alive after the
+// output store overwrites the buffer.
+#define MAKE_WORK(seed, rounds) do {                                      \
+  using WorkVec = aie::vector<int32_t, 8>;                                \
+  WorkVec wa = aie::broadcast<int32_t, 8>((seed));                        \
+  WorkVec wb = aie::broadcast<int32_t, 8>((seed) ^ 0x55);                 \
+  WorkVec wone = aie::broadcast<int32_t, 8>(1);                           \
+  for (int wr = 0; wr < (rounds); ++wr) {                                 \
+    _Pragma("unroll")                                                     \
+    for (int wi = 0; wi < 16; ++wi) {                                     \
+      wa = aie::add(wa, wb);                                              \
+      wb = aie::sub(wb, wone);                                            \
+    }                                                                     \
+  }                                                                       \
+  for (int wi = 0; wi < 8; ++wi) {                                        \
+    volatile int32_t wsink = wa[wi];                                      \
+    (void)wsink;                                                          \
+  }                                                                       \
+} while (0)
 
 extern "C" void stage_a(int32_t *out, int32_t round) {
   int32_t base = 0xA000 + (round & 1) * 0x100;
+#ifdef SWITCH_PRELOAD
+  int work = (round == 0) ? 1 : MAKE_WORK_ROUNDS;
+#else
+  int work = MAKE_WORK_ROUNDS;
+#endif
+  MAKE_WORK(base, work);
   for (int i = 0; i < 8; i++) out[i] = base + i;
 }
 
 extern "C" void stage_b(int32_t *out) {
+  MAKE_WORK(0xB000, MAKE_WORK_ROUNDS);
   ((void (*)(int32_t *))0x21000)(out);
 }
 """
@@ -472,12 +524,19 @@ def build_slot_entry(work: Path, tag: str, base: int) -> list[int]:
     raise RuntimeError(f"slot_entry_{tag}.elf has no segment at 0x21000")
 
 
-def build_resident_object(work: Path) -> None:
+def build_resident_object(work: Path, work_rounds: int = 0,
+                          preload: bool = False) -> None:
     (work / "switch_resident.cc").write_text(SWITCH_RESIDENT)
+    site = Path(sysconfig.get_paths()["purelib"])
     _aie_tool(
         "clang++",
         "--target=aie2p-none-unknown-elf",
+        "-std=c++20",
         "-O2",
+        "-D__AIE_API_AIE_ADF_HPP__",
+        f"-DMAKE_WORK_ROUNDS={work_rounds}",
+        *(["-DSWITCH_PRELOAD=1"] if preload else []),
+        f"-I{site / 'mlir_aie' / 'include'}",
         "-c",
         "switch_resident.cc",
         "-o",
@@ -486,7 +545,9 @@ def build_resident_object(work: Path) -> None:
     )
 
 
-def mlir_switch(npackets: int, rounds: int, one_run: bool) -> str:
+def mlir_switch(npackets: int, rounds: int, one_run: bool,
+                write_slot: bool = True,
+                image_words: list[int] | None = None) -> str:
     codes = npackets * PACKET_WORDS
     pkt_words = 2 * codes + 3 if one_run else codes + 3
     lines: list[str] = []
@@ -503,6 +564,7 @@ def mlir_switch(npackets: int, rounds: int, one_run: bool) -> str:
         '    %out_lock5 = aie.lock(%tile_0_2, 5) {init = 1 : i32, sym_name = "out_lock5"}'
     )
     add('    %buf_out = aie.buffer(%tile_0_2) {sym_name = "buf_out"} : memref<8xi32>')
+
     add("    func.func private @stage_a(memref<8xi32>, i32)")
     add('        attributes {link_with = "switch_resident.o"}')
     add("    func.func private @stage_b(memref<8xi32>)")
@@ -575,12 +637,14 @@ def mlir_switch(npackets: int, rounds: int, one_run: bool) -> str:
                 " {id = 1 : i64, issue_token = true, metadata = @out0}"
                 f" : memref<{16 * rounds}xi32>"
             )
-            add(
-                f"      aiex.npu.dma_memcpy_nd(%pkts[%c0, %c0, %c0, %cd{r}]"
-                " [%c1, %c1, %c1, %cc] [%c0, %c0, %c0, %c1])"
-                " {id = 0 : i64, issue_token = false, metadata = @ctrlin0}"
-                f" : memref<{pkt_words}xi32>"
-            )
+            if write_slot:
+                add(
+                    f"      aiex.npu.dma_memcpy_nd(%pkts[%c0, %c0, %c0, %cd{r}]"
+                    " [%c1, %c1, %c1, %cc] [%c0, %c0, %c0, %c1])"
+                    " {id = 0 : i64, issue_token = true, metadata = @ctrlin0}"
+                    f" : memref<{pkt_words}xi32>"
+                )
+                add("      aiex.npu.dma_wait {symbol = @ctrlin0}")
             add(
                 "      aiex.npu.dma_memcpy_nd(%pkts[%c0, %c0, %c0, %cl]"
                 " [%c1, %c1, %c1, %c3] [%c0, %c0, %c0, %c1])"
@@ -595,6 +659,13 @@ def mlir_switch(npackets: int, rounds: int, one_run: bool) -> str:
             )
             add("      aiex.npu.dma_wait {symbol = @out0}")
             add("      aiex.npu.dma_wait {symbol = @out0}")
+            if image_words is not None:
+                add(f"      %mpa{r} = arith.constant {0x221000} : i32")
+                add(f"      %mpv{r} = arith.constant "
+                    f"{image_words[r % 2]} : i32")
+                add(f"      %mpm{r} = arith.constant -1 : i32")
+                add(f"      aiex.npu.maskpoll(%mpa{r}, %mpv{r}, %mpm{r}) "
+                    ": i32, i32, i32")
     else:
         add(
             "      aiex.npu.dma_memcpy_nd(%out_a[%c0, %c0, %c0, %c0]"
@@ -602,12 +673,13 @@ def mlir_switch(npackets: int, rounds: int, one_run: bool) -> str:
             " {id = 1 : i64, issue_token = true, metadata = @out0}"
             " : memref<8xi32>"
         )
-        add(
-            "      aiex.npu.dma_memcpy_nd(%pkts[%c0, %c0, %c0, %c0]"
-            " [%c1, %c1, %c1, %cc] [%c0, %c0, %c0, %c1])"
-            " {id = 0 : i64, issue_token = false, metadata = @ctrlin0}"
-            f" : memref<{pkt_words}xi32>"
-        )
+        if write_slot:
+            add(
+                "      aiex.npu.dma_memcpy_nd(%pkts[%c0, %c0, %c0, %c0]"
+                " [%c1, %c1, %c1, %cc] [%c0, %c0, %c0, %c1])"
+                " {id = 0 : i64, issue_token = false, metadata = @ctrlin0}"
+                f" : memref<{pkt_words}xi32>"
+            )
         add(
             "      aiex.npu.dma_memcpy_nd(%pkts[%c0, %c0, %c0, %cc]"
             " [%c1, %c1, %c1, %c3] [%c0, %c0, %c0, %c1])"
@@ -767,6 +839,7 @@ CC_SWITCH = r"""
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -784,11 +857,14 @@ static std::vector<uint32_t> read_words(const std::string& path) {
 int main(int argc, char** argv) {
   int rounds = argc > 1 ? std::stoi(argv[1]) : @ROUNDS@;
   std::string dir = argc > 2 ? argv[2] : ".";
+  int preload = argc > 3 ? std::atoi(argv[3]) : 0;
 
   constexpr int kCodes = @CODES@;
   auto instr = read_words(dir + "/insts.bin");
   auto pkts = read_words(dir + "/pkts.bin");
   auto codes = read_words(dir + "/codes.bin");
+  std::vector<uint32_t> instr_lock;
+  if (preload) instr_lock = read_words(dir + "/insts_lock.bin");
 
   auto device = xrt::device(0);
   auto xclbin = xrt::xclbin(dir + "/aie.xclbin");
@@ -799,6 +875,15 @@ int main(int argc, char** argv) {
 
   auto bo_instr = xrt::bo(device, instr.size() * sizeof(uint32_t),
                           XCL_BO_FLAGS_CACHEABLE, kernel.group_id(1));
+  std::unique_ptr<xrt::bo> bo_instr_lock;
+  if (preload) {
+    bo_instr_lock = std::make_unique<xrt::bo>(
+        device, instr_lock.size() * sizeof(uint32_t),
+        XCL_BO_FLAGS_CACHEABLE, kernel.group_id(1));
+    memcpy(bo_instr_lock->map<void*>(), instr_lock.data(),
+           instr_lock.size() * sizeof(uint32_t));
+    bo_instr_lock->sync(XCL_BO_SYNC_BO_TO_DEVICE);
+  }
   auto bo_pkts = xrt::bo(device, pkts.size() * sizeof(uint32_t),
                          XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(3));
   auto bo_out_a = xrt::bo(device, 8 * sizeof(uint32_t), XRT_BO_FLAGS_HOST_ONLY,
@@ -825,8 +910,13 @@ int main(int argc, char** argv) {
 
     auto run = xrt::run(kernel);
     run.set_arg(0, (uint32_t)3);
-    run.set_arg(1, bo_instr);
-    run.set_arg(2, (uint32_t)instr.size());
+    if (preload && r > 0) {
+      run.set_arg(1, *bo_instr_lock);
+      run.set_arg(2, (uint32_t)instr_lock.size());
+    } else {
+      run.set_arg(1, bo_instr);
+      run.set_arg(2, (uint32_t)instr.size());
+    }
     run.set_arg(3, bo_pkts);
     run.set_arg(4, bo_out_a);
     run.set_arg(5, bo_out_b);
@@ -845,7 +935,8 @@ int main(int argc, char** argv) {
 
     int round_errors = 0;
     uint32_t abase = 0xA000u + (uint32_t)(r & 1) * 0x100u;
-    uint32_t bbase = 0xB000u + (uint32_t)(r & 1) * 0x100u;
+    uint32_t bbase = 0xB000u +
+        (uint32_t)((preload && r > 0) ? 0 : (r & 1) * 0x100);
     for (int i = 0; i < 8; i++) {
       if (a[i] != abase + (uint32_t)i) round_errors++;
       if (b[i] != bbase + (uint32_t)i) round_errors++;
@@ -874,6 +965,7 @@ CC_SWITCH_ONE = r"""
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -890,10 +982,13 @@ static std::vector<uint32_t> read_words(const std::string& path) {
 
 int main(int argc, char** argv) {
   std::string dir = argc > 2 ? argv[2] : ".";
+  int preload = argc > 3 ? std::atoi(argv[3]) : 0;
 
   constexpr int kRounds = @ROUNDS@;
   auto instr = read_words(dir + "/insts.bin");
   auto pkts = read_words(dir + "/pkts.bin");
+  std::vector<uint32_t> instr_lock;
+  if (preload) instr_lock = read_words(dir + "/insts_lock.bin");
 
   auto device = xrt::device(0);
   auto xclbin = xrt::xclbin(dir + "/aie.xclbin");
@@ -904,6 +999,15 @@ int main(int argc, char** argv) {
 
   auto bo_instr = xrt::bo(device, instr.size() * sizeof(uint32_t),
                           XCL_BO_FLAGS_CACHEABLE, kernel.group_id(1));
+  std::unique_ptr<xrt::bo> bo_instr_lock;
+  if (preload) {
+    bo_instr_lock = std::make_unique<xrt::bo>(
+        device, instr_lock.size() * sizeof(uint32_t),
+        XCL_BO_FLAGS_CACHEABLE, kernel.group_id(1));
+    memcpy(bo_instr_lock->map<void*>(), instr_lock.data(),
+           instr_lock.size() * sizeof(uint32_t));
+    bo_instr_lock->sync(XCL_BO_SYNC_BO_TO_DEVICE);
+  }
   auto bo_pkts = xrt::bo(device, pkts.size() * sizeof(uint32_t),
                          XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(3));
   auto bo_out = xrt::bo(device, 16 * kRounds * sizeof(uint32_t),
@@ -938,7 +1042,8 @@ int main(int argc, char** argv) {
     const uint32_t* a = o + r * 16;
     const uint32_t* b = o + r * 16 + 8;
     uint32_t abase = 0xA000u + (uint32_t)(r & 1) * 0x100u;
-    uint32_t bbase = 0xB000u + (uint32_t)(r & 1) * 0x100u;
+    uint32_t bbase = 0xB000u +
+        (uint32_t)((preload && r > 0) ? 0 : (r & 1) * 0x100);
     int round_errors = 0;
     for (int i = 0; i < 8; i++) {
       if (a[i] != abase + (uint32_t)i) round_errors++;
@@ -1194,6 +1299,9 @@ def build(
     image: str = "variant",
     count: int = 1,
     one_run: bool = False,
+    work_rounds: int = 0,
+    preload: bool = False,
+    busy_ops: int = 0,
 ) -> Path:
     pkt_id = CTRL_PKT_ID
     npackets = 0
@@ -1205,7 +1313,8 @@ def build(
     elif design == "slot":
         nwrite = SLOT_DEFAULT_PACKETS if packets is None else packets
         work = WORK_ROOT / "slot"
-        mlir = mlir_slot(pkt_id, nwrite, batch or verify_all, verify_all, read_batch)
+        mlir = mlir_slot(pkt_id, nwrite, batch or verify_all, verify_all,
+                         read_batch, busy_ops)
     else:
         nwrite = 0
         work = WORK_ROOT / "switch"
@@ -1216,7 +1325,7 @@ def build(
     work.mkdir(parents=True)
 
     if design == "switch":
-        build_resident_object(work)
+        build_resident_object(work, work_rounds, preload)
         images = [
             build_slot_entry(work, "b1", 0xB000),
             build_slot_entry(work, "b2", 0xB100),
@@ -1231,7 +1340,10 @@ def build(
         images = [
             fill_words(img, npackets * PM_WORDS_PER_PACKET) or [] for img in images
         ]
-        mlir = mlir_switch(npackets, count, one_run)
+        mlir = mlir_switch(
+            npackets, count, one_run,
+            image_words=([img[0] for img in images] if one_run else None),
+        )
 
     (work / "aie.mlir").write_text(mlir)
 
@@ -1251,6 +1363,25 @@ def build(
             capture_output=True,
             text=True,
         )
+        if design == "switch" and preload:
+            lock_mlir = mlir_switch(npackets, count, one_run,
+                                    write_slot=False)
+            (work / "aie_lock.mlir").write_text(lock_mlir)
+            subprocess.run(
+                [
+                    "aiecc",
+                    "--get-xclbin",
+                    "--get-npu-insts",
+                    "--xclbin-name=aie_lock.xclbin",
+                    "--npu-insts-name=insts_lock.bin",
+                    "aie_lock.mlir",
+                ],
+                check=True,
+                cwd=work,
+                env=_env(),
+                capture_output=True,
+                text=True,
+            )
     except subprocess.CalledProcessError as err:
         sys.stderr.write(err.stdout or "")
         sys.stderr.write(err.stderr or "")
@@ -1403,6 +1534,26 @@ def main() -> int:
         action="store_true",
         help="switch: run all rounds in one dispatch instead of one per round",
     )
+    parser.add_argument(
+        "--work",
+        type=int,
+        default=0,
+        help="switch: make-work vector rounds in stage_a/stage_b "
+        "(0 = baseline, 256 = long-stage diagnostic)",
+    )
+    parser.add_argument(
+        "--preload",
+        action="store_true",
+        help="switch: round 0 writes the slot, later rounds only release the "
+        "go-lock (no slot write)",
+    )
+    parser.add_argument(
+        "--busy-ops",
+        type=int,
+        default=0,
+        help="slot: extra scalar ops in the running loop (0 = baseline; "
+        "1+ crosses an instruction line and the concurrent write hangs)",
+    )
     parser.add_argument("--no-run", action="store_true")
     args = parser.parse_args()
     if args.count is None:
@@ -1424,9 +1575,12 @@ def main() -> int:
         )
     if args.count < 1:
         raise SystemExit("--count must be positive")
+    if args.work < 0:
+        raise SystemExit("--work must be non-negative")
 
     print(
-        f"building design={args.design} count={args.count} " f"packets={args.packets}",
+        f"building design={args.design} count={args.count} "
+        f"packets={args.packets} work={args.work}",
         flush=True,
     )
     work = build(
@@ -1438,12 +1592,16 @@ def main() -> int:
         args.image,
         args.count,
         args.one_run,
+        args.work,
+        args.preload,
+        args.busy_ops,
     )
     print(f"artifacts in {work}", flush=True)
     if args.no_run:
         return 0
     return subprocess.run(
-        [str(work / "overlay_packets"), str(args.count), str(work)]
+        [str(work / "overlay_packets"), str(args.count), str(work),
+         "1" if args.preload else "0"]
     ).returncode
 
 
