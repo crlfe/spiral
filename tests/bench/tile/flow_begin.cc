@@ -1,7 +1,7 @@
 #include <aie_api/aie.hpp>
 
 #ifndef FLOW_CONFIG_LEN
-#define FLOW_CONFIG_LEN 4
+#define FLOW_CONFIG_LEN 8
 #endif
 
 extern "C" void flow_begin(

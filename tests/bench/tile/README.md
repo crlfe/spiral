@@ -5,8 +5,10 @@
 `flow.py` builds an 8-group x 4-index dataflow for the 256x16 atomic tile and
 runs it with a toy kernel. Each compute tile adds one unit per atomic tile into
 a float32 accumulator, so a reduction chain can be checked end to end. It is a
-transport and scheduling probe: the kernel does no dequant or mmul, so its
-numbers are dataflow ceilings, not matmul times.
+transport and scheduling probe: the tiled kernel does no dequant or mmul, so
+its numbers are dataflow ceilings, not matmul times. `--weight-stream` keeps
+the same dataflow but runs the real Q4_0 dequant and mmul from `src/quants`
+against the streamed 256x16 tiles.
 
 Target dimensions and quantization blocks are in [`sizes.md`](sizes.md).
 Measured bandwidth is in [`../MEASUREMENTS.md`](../MEASUREMENTS.md).
@@ -19,6 +21,7 @@ Measured bandwidth is in [`../MEASUREMENTS.md`](../MEASUREMENTS.md).
 | `flow_begin.cc`  | copy the config header into the per-tile buffer |
 | `flow_zero.cc`   | clear the float32 accumulator                   |
 | `flow_accum.cc`  | toy accumulate step                             |
+| `flow_stream.cc` | stream block drain, carry, real Q4_0 mmul       |
 | `flow_reduce.cc` | float32 cascade pass                            |
 | `flow_write.cc`  | round the band and store bf16                   |
 | `sizes.md`       | artifact and format reference                   |
@@ -43,7 +46,7 @@ rightmost group has no right neighbor.
 | inputs      |  4096 | 8 tokens x 256 rows bf16                        |
 | accumulator | 16384 | 4096 output elements, float32                   |
 | outputs     |  8192 | 4096 output elements bf16, 32 8x16 output tiles |
-| config      |    16 | 4 int32 words                                   |
+| config      |    32 | 8 int32 words                                   |
 
 One compute tile owns one accumulator and one output band of 4096 elements. At
 8 tokens that band is 512 cols, so the fixed ratio is **2:1:2** (weights 8192,
@@ -71,7 +74,7 @@ The defaults use L1 depths 2/2/2, which is:
 2 * 8192 + 2 * 4096 + 2 * 8192 + 16384 = 57344 B (56 KiB)
 ```
 
-plus the 16 B config buffer, leaving 8 KiB for the stack. The accumulator is a
+plus the 32 B config buffer, leaving 8 KiB for the stack. The accumulator is a
 single buffer: unlike the FIFOs it is never double-buffered, because it is
 scratch, not a transport.
 
@@ -242,13 +245,65 @@ large ones.
 
 - **Weight format.** `q4_0` is 2304 B per 256x16 tile and bf16 is 8192 B. A
   larger object takes L1 from inputs, outputs and depths.
-- **Input and output size.** `input_bytes` fixes `tokens * rows_per_band`;
-  `output_bytes` fixes `tokens * cols_per_band`. More tokens means a narrower
-  band and more `col_bands` at a fixed cols.
+- **Input and output size.** `input_bytes` fixes `row_tiles * tokens *
+  rows_per_band`; `output_bytes` fixes `tokens * cols_per_band`. More tokens
+  means a narrower band and more `col_bands` at a fixed cols.
 - **Depths.** Each extra copy is one object size.
 - **`col_bands`.** No L1 cost, but it repeats the input traffic.
 - **Mask length `L`.** It splits rows across groups and shrinks the column
   quantum, but it pads rows to a multiple of `256 L`.
+
+## Streamed weights (`--weight-stream`)
+
+The stream path keeps the same inputs, accumulator, cascade and output objects
+but replaces the 8192 B bf16 weight object with a byte stream:
+
+- The host packs `[group][col band][row band][block][compute][block]`, one
+  2048 B block per (row band, block, compute). A 2304 B Q4_0 tile sits at
+  `col_tile * 2304` inside the compute's row-band stream. When the group's tile
+  count is a multiple of 8 the stream is a whole number of blocks; otherwise
+  the last block is partly padded, and that padding is only at the end of the
+  group's columns.
+- The compute tile takes a tile in place when it fits in the block and
+  assembles a straddling tile in the 2304 B carry. Two state words
+  (`carry_len`, `tile`) carry across blocks and reset when the row band's first
+  block arrives.
+- The config header has eight words: the six above plus `full_groups` and
+  `row_tail`. The counts are runtime data, so one program serves every shape.
+  `col_tiles` is per group: with `--cols`, groups past the active columns get
+  `col_tiles = 0` and no weight fill.
+- Weights run the real `spiral::quants::q4_0::unpack_mmul<256, 16>` from
+  `src/quants`. Four tokens is one mmul group, so each stream tile makes one
+  call. `flow_stream` adds 768 B of `.text` (the `unpack_mmul` body is 3200 B)
+  and a 2752 B stack frame; the whole compute-tile program is 6432 B (39.3% of
+  the 16 KiB program memory).
+- `--row-tiles` (default 2 for the stream, 1 for the tiled toy) sets how many
+  256-row row bands one input acquire covers. At four tokens and two row tiles
+  the object is `2 * 4 * 256 * 2 = 4096 B`, the same input buffer and L1 as the
+  earlier 8-token/one-row-tile probe. The dataflow acquires the object once and
+  calls the kernel once per row tile, passing the row-tile index. `row_tiles`
+  changes only the row grouping. The group column span is `band_elems /
+  tokens`, so it is the token count, not `row_tiles`, that moved the span from
+  2048 to 4096. Because `--input-bytes` is the object size, changing
+  `--row-tiles` at a fixed `--input-bytes` also changes the derived token
+  count; set `--input-bytes = row_tiles * tokens * 512` to hold tokens fixed.
+- The last group is a tail. `row_bands // row_tiles` full input acquires are
+  followed by one guarded `range_(row_tail)` acquire, so `row_bands` need not
+  be a multiple of `row_tiles`. The weight stream keeps the exact
+  `ceil(rows / 256)` row bands; only the tail input object is padded with the
+  unused row tiles. That keeps 704 x 2816 at 768 rows rather than 1024.
+
+Because four tokens over the fixed 4096-element band makes `col_tiles = 64`,
+a group now covers 4096 columns rather than 2048. A matrix narrower than that
+uses one partial group, and 1536 x 12288 uses three full groups instead of six.
+A partial group leaves the tail of its 4096-element band zero, and that tail is
+still drained with the band. `--rows/--cols` with the stream uses `L = 1`;
+12288 x 1536 still has one active group and is compute-starved. See the kernel
+table in [`../MEASUREMENTS.md`](../MEASUREMENTS.md).
+
+The run checks the band against a NumPy Q4_0 reference built from the same
+repack. The output is bf16, so the comparison uses a 1% relative tolerance;
+the measured worst case is about 0.5% of the peak.
 
 ## 64x16 tiles with the current buffers
 
@@ -301,7 +356,8 @@ python tests/bench/tile/flow.py --rows 704 --cols 2816 --reduce-mask 0x7F
 `--warmup` and `--iters` control the timed calls, `--reps` the sequence repeats
 per call. `--no-cache` bypasses the aiecc build cache. The default has
 `--col-tiles 1`, so the smoke run treats the whole band as one toy tile;
-`--rows`/`--cols` sets the real 32 16-col tiles.
+`--rows`/`--cols` sets the real 16-col tiles: 32 for the tiled path's eight
+tokens, 64 for the stream's four tokens.
 
 ## Limits
 
@@ -309,11 +365,16 @@ The current flow implements the simple configuration:
 
 - **Uniform `col_bands`.** Every group takes the same number of output bands;
   per-chain band counts are not implemented.
-- **All 32 tiles.** All eight groups and four indexes are active; no group is
-  idled to shrink the column quantum.
+- **Idle groups only with the stream.** The tiled path runs all eight groups.
+  `--weight-stream` sets past-the-end groups to `col_tiles = 0`, but a partial
+  group still drains the zero tail of its 4096-element band.
 - **Whole objects.** Fills and drains move whole objects; there is no chunked
   transport.
 - **Fixed band.** The accumulator, output object and 4096-element band are the
-  same for every shape; only the chain length is planned.
+  same for every shape; only the chain length is planned. Four tokens make
+  that band 64 col tiles, so 32 col tiles (the tiled path's eight-token span)
+  is half a band.
 - **Compile-time mask.** The mask decides which groups the host drains, so a new
   mask is a rebuild.
+- **Tail input object.** The `row_tail` object is a full `row_tiles` wide, so
+  the last partial group pads input traffic only, not weights.

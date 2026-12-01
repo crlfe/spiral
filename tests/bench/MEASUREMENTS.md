@@ -111,6 +111,70 @@ estimate for 28 KiB weight objects. Planning halves the 704 x 2816 padding
 is only 1M elements. Tctl ran 42.0 to 81.5 C over the four runs, fans 0 RPM
 throughout.
 
+## Streamed weight path (`tile/flow.py --weight-stream`)
+
+Same dataflow and toy kernel as the table above, but weights move as 2048 B L1
+blocks through depth-2 staging; a tile that straddles a block boundary is
+assembled in a 2304 B carry, and the group's MemTile splits one 8192 B object
+into the four compute blocks. Idle groups get `col_tiles = 0`, so a matrix
+smaller than the group span does not pad columns. These transport-only numbers
+were measured 2026-11-30 with the toy marker kernel, before the real mmul
+replaced it, under the earlier 8-token/32-col-tile geometry, `--reps 8`,
+warmup 5, 20 iterations. Tctl 32.5 to 73.6 C, fans 0 RPM.
+
+| shape (rows x cols) | active groups | weight MB/pass | total GB/s | useful weight GB/s |
+| :------------------ | ------------: | -------------: | ---------: | -----------------: |
+| 512 x 2048          |             1 |           0.59 |       17.5 |               10.9 |
+| 704 x 2816          |             2 |           1.23 |       19.9 |               13.7 |
+| 1536 x 12288        |             6 |          10.62 |       50.6 |               48.4 |
+| 12288 x 1536        |             1 |          10.62 |       17.1 |               14.5 |
+
+The 2304 B tile is the exact q4_0 size for 256 rows x 16 cols, so 1536 x 12288
+moves its unpadded 10.62 MB. The rate follows the number of groups filling in
+parallel: six groups reached 50.6 GB/s, close to the tiled 59.7 GB/s, while
+12288 x 1536 had one active group and 48 row bands and pushed the same 10.62 MB
+through a single MemTile path at 17.1 GB/s.
+
+### Real Q4_0 kernel, four tokens
+
+The stream now uses four tokens, the mmul's M width, so `flow_stream.cc` makes
+one `unpack_mmul<256, 16>` call per assembled tile. Because the 4096-element
+band is unchanged, halving tokens doubles the columns each compute covers
+(`band_elems / tokens`), so a group spans 4096 columns instead of 2048 and
+fewer groups are active. `--row-tiles 2` is separate: it puts two 256-row bands
+in one 4 KiB input object, the same input buffer and L1 as the earlier 8-token
+probe, and does not change the column span. The config carries `full_groups`
+and `row_tail`, so a shape whose row bands are not a multiple of `row_tiles`
+runs whole groups plus a tail loop: the weight stream keeps the exact
+`ceil(rows / 256)` row bands and only the tail input object is padded. That
+keeps 704 x 2816 at 768 rows instead of 1024. Measured 2026-11-30, `--reps 8`,
+warmup 5, 20 iterations; Tctl 42.9 to 85.5 C, fans reached 2619 RPM. Time is
+the device average divided by `reps`.
+
+| shape (rows x cols) | active groups | us/pass | cycles/tile | weights/cycle |
+| :------------------ | ------------: | ------: | ----------: | ------------: |
+| 512 x 2048          |             1 |    94.4 |        2656 |          6.17 |
+| 704 x 2816          |             1 |   173.1 |        2360 |          6.94 |
+| 1536 x 12288        |             3 |   469.5 |        2201 |         22.34 |
+| 12288 x 1536        |             1 |  1382.2 |        2160 |          7.59 |
+
+`cycles/tile` is one 256x16 tile against one row tile of four tokens;
+`weights/cycle` counts all active compute tiles (4 per active group), so per
+compute it is 1.54, 1.74, 1.86 and 1.90. Against the production 2.078 that is
+much closer than the 0.6-1.0 of the 8-token double-unpack version. The single
+call roughly halves the small shapes: 512 x 2048 171.4 to 94.4 us, and
+12288 x 1536 2540.6 to 1382.2 us. 1536 x 12288 is flat (458.0 to 469.5 us)
+because the wider group span cuts it from six active groups to three, trading
+the second unpack for half the compute tiles. 704 x 2816 is 173.1 us and moves
+1.23 MB for 1.12 MB of weights (1.10x); the tail loop removed the earlier
+768-to-1024 row padding. 12288 x 1536 still has one active group, so it remains
+compute-starved. The 512 x 2048 and 704 x 2816 runs are below a quarter of the
+peak, where the per-call floor dominates.
+
+The stream kernel adds 768 B of `.text`; the `unpack_mmul` body is 3200 B. The
+tail loop and config grow the whole compute-tile program to 6432 B (39.3% of
+the 16 KiB program memory). The stack frame is 2752 B.
+
 ## Program-memory slots
 
 Two experiments answer one question in two halves. `overlay/` measures the
