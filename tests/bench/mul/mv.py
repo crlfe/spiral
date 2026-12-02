@@ -1,24 +1,17 @@
 #!/usr/bin/env python3
-"""Question: which bf16 mmul shapes does AIE2P actually accelerate?
+"""Question: how fast is a dedicated single-vector bf16 matvec?
 
-Every bf16 `aie::mmul` shape on AIE2P is emulated from vector multiply-adds,
-so the interesting numbers are the recurrence cost per MAC and how many
-independent accumulator chains it takes to hide the latency.  This probe runs
-one shape in registers, with one or two accumulator chains, and reports
-cycles per `mac`, MACs per cycle and a linearity check.
-
-The shape named by the API is `<M, K, N>` (the code calls it `4x8x8`, not
-`4x8x8` in the matrix sense).  A second chain mirrors the fused Q4_0 kernel,
-which keeps two adjacent column tiles in flight.
-
-`bfp16` probes define `AIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16`, the relaxed
-hardware path; they report their error against the exact shape rather than
-against the linearity check.
+One input vector against an MV_ROWS x MV_K weight tile, outside `aie::mmul`:
+the tile is held column-major in registers and `aie::accumulate` folds the K
+reduction into a 32-lane accumulator. Rows past MV_ROWS and columns past MV_K
+are zero; only the first MV_ROWS lanes are useful. The four-vector `aie::mmul`
+baseline is in `mmul_support.py`, and the numbers are in
+`../MEASUREMENTS.md`.
 
 usage:
-  python mmul_support.py --list
-  python mmul_support.py
-  python mmul_support.py --probe 8x8x8_p1 --probe 4x8x8_p1 --iters 512
+  python tests/bench/mul/mv.py --list
+  python tests/bench/mul/mv.py
+  python tests/bench/mul/mv.py --probe mv8x8 --probe mv8x4 --iters 512
 """
 
 import argparse
@@ -31,63 +24,34 @@ import numpy as np
 from ml_dtypes import bfloat16
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent))
 
 import bench_common  # noqa: E402
 
-KERNEL = HERE / "mmul_support.aie.cc"
+KERNEL = HERE / "mv.aie.cc"
 DEFAULT_ITERS = 256
+OUT_LANES = 32
 
 
 @dataclass(frozen=True)
 class Probe:
-    m: int
+    rows: int
     k: int
-    n: int
-    chains: int = 1
-    bfp16: bool = False
-    manual: bool = False
 
     @property
     def name(self):
-        tag = f"{self.m}x{self.k}x{self.n}_p{self.chains}"
-        if self.manual:
-            tag += "_manual"
-        return tag + ("_bfp16" if self.bfp16 else "")
+        return f"mv{self.rows}x{self.k}"
 
     @property
     def macs(self):
-        return self.m * self.k * self.n * self.chains
+        return self.rows * self.k
 
 
 PROBES = [
-    Probe(4, 8, 8, 1),
-    Probe(4, 8, 8, 2),
-    Probe(4, 8, 8, 1, manual=True),
-    Probe(4, 8, 8, 2, manual=True),
-    Probe(8, 8, 4, 1),
-    Probe(8, 8, 4, 2),
-    Probe(4, 8, 4, 1),
-    Probe(8, 8, 8, 1),
-    Probe(8, 8, 8, 2),
-    Probe(8, 1, 8, 1),
-    Probe(8, 8, 8, 1, bfp16=True),
-    Probe(4, 8, 8, 1, bfp16=True),
-    Probe(8, 8, 8, 2, bfp16=True),
+    Probe(8, 8),
+    Probe(4, 8),
+    Probe(8, 4),
 ]
-
-
-def exact_probe(probe):
-    if not probe.bfp16:
-        return probe
-    return Probe(
-        probe.m,
-        probe.k,
-        probe.n,
-        probe.chains,
-        bfp16=False,
-        manual=probe.manual,
-    )
 
 
 def build(probe, iters):
@@ -104,29 +68,20 @@ def build(probe, iters):
     from aie.iron.device import NPU2
 
     flags = [
-        f"-DMMUL_M={probe.m}",
-        f"-DMMUL_K={probe.k}",
-        f"-DMMUL_N={probe.n}",
-        f"-DMMUL_CHAINS={probe.chains}",
-        f"-DMMUL_ITERS={iters}",
+        f"-DMV_ROWS={probe.rows}",
+        f"-DMV_K={probe.k}",
+        f"-DMV_ITERS={iters}",
     ]
-    if probe.manual:
-        flags.append("-DMMUL_MANUAL=1")
-    if probe.bfp16:
-        flags.append("-DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16=1")
-
-    a_ty = np.ndarray[(probe.m * probe.k,), np.dtype[bfloat16]]
-    b_ty = np.ndarray[(probe.chains * probe.k * probe.n,),
-                      np.dtype[bfloat16]]
-    c_ty = np.ndarray[(probe.chains * probe.m * probe.n,),
-                      np.dtype[np.float32]]
+    a_ty = np.ndarray[(probe.rows * probe.k,), np.dtype[bfloat16]]
+    b_ty = np.ndarray[(probe.k,), np.dtype[bfloat16]]
+    c_ty = np.ndarray[(OUT_LANES,), np.dtype[np.float32]]
 
     def build_program(a: In, b: In, c: Out, *,
                       trace_size: iron.CompileTime[np.int32] = 0,
                       trace_config: iron.CompileTime[object] = None):
         kernel = ExternalFunction(
-            "mmul_support",
-            object_file_name=f"mmul_support_{probe.name}_{iters}.o",
+            "mv_kernel",
+            object_file_name=f"mv_{probe.name}_{iters}.o",
             source_file=str(KERNEL),
             arg_types=[a_ty, b_ty, c_ty],
             compile_flags=flags,
@@ -169,27 +124,14 @@ def build(probe, iters):
         build_program)
 
 
-def make_inputs(probe, seed, random_inputs):
-    if random_inputs:
-        rng = np.random.default_rng(seed)
-        # Full-mantissa values so the relaxed path's block-float rounding is
-        # visible; small integers convert to bfp16 losslessly.
-        a = rng.uniform(-1.0, 1.0, probe.m * probe.k).astype(np.float32)
-        b = rng.uniform(-1.0, 1.0,
-                        probe.chains * probe.k * probe.n).astype(np.float32)
-    else:
-        a = np.ones(probe.m * probe.k, dtype=np.float32)
-        b = np.ones(probe.chains * probe.k * probe.n, dtype=np.float32)
-    return a.astype(bfloat16), b.astype(bfloat16)
-
-
-def run(probe, iters, seed, random_inputs=False):
+def run(probe, iters):
     from aie import iron
     from aie.utils.trace import TraceConfig
 
     program = build(probe, iters)
-    a, b = make_inputs(probe, seed, random_inputs)
-    c = iron.zeros((probe.chains * probe.m * probe.n,), dtype=np.float32)
+    a = np.ones(probe.rows * probe.k, dtype=np.float32).astype(bfloat16)
+    b = np.ones(probe.k, dtype=np.float32).astype(bfloat16)
+    c = iron.zeros((OUT_LANES,), dtype=np.float32)
     trace_file = bench_common.TMP_ROOT / f"{probe.name}_{iters}_trace.txt"
     trace_json = bench_common.TMP_ROOT / f"{probe.name}_{iters}_trace.json"
     trace_config = TraceConfig(trace_size=bench_common.TRACE_SIZE,
@@ -208,15 +150,13 @@ def run(probe, iters, seed, random_inputs=False):
         except RuntimeError as exc:
             last_error = exc
             continue
-        out = np.asarray(c, dtype=np.float32).reshape(
-            probe.chains, probe.m, probe.n)
+        out = np.asarray(c, dtype=np.float32)[:probe.rows]
         return cycles, out
     raise last_error or RuntimeError("trace capture failed")
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--iters", type=int, default=DEFAULT_ITERS)
     parser.add_argument("--probe", action="append", default=[],
                         help="run only the named probe (repeatable)")
@@ -226,8 +166,7 @@ def main(argv=None):
 
     if args.list:
         for probe in PROBES:
-            print(f"{probe.name:<14} M={probe.m} K={probe.k} N={probe.n} "
-                  f"chains={probe.chains}")
+            print(f"{probe.name:<10} rows={probe.rows} K={probe.k}")
         return 0
     if not bench_common.npu_available():
         print("ERROR: no NPU device available")
@@ -238,13 +177,12 @@ def main(argv=None):
     if not selected:
         raise SystemExit("no probe matched --probe")
 
-    print(f"iters={args.iters}  (shape is aie::mmul<M, K, N>; "
-          f"chains = independent accumulators)")
-    print(f"{'probe':<14} {'cycles':>8} {'cyc/call':>9} {'MAC/cyc':>8} "
+    print(f"iters={args.iters}  (single input vector; 32-lane accumulator)")
+    print(f"{'probe':<10} {'cycles':>8} {'cyc/call':>9} {'MAC/cyc':>8} "
           f"{'check':>9}")
     rows = []
     for probe in selected:
-        cycles, out = run(probe, args.iters, args.seed)
+        cycles, out = run(probe, args.iters)
         per_call = cycles / args.iters
         macs_per_cycle = probe.macs / per_call
         expected = float(args.iters * probe.k)
@@ -255,26 +193,13 @@ def main(argv=None):
             "cycles_per_call": per_call,
             "macs_per_cycle": macs_per_cycle,
             "linearity_error": check,
-            "bfp16": probe.bfp16,
         })
-        print(f"{probe.name:<14} {cycles:8d} {per_call:9.2f} "
+        print(f"{probe.name:<10} {cycles:8d} {per_call:9.2f} "
               f"{macs_per_cycle:8.2f} {check:9.3g}")
-
-    relaxed = [p for p in selected if p.bfp16]
-    if relaxed:
-        print("\nrelaxed error against the exact shape (random operands):")
-        for probe in relaxed:
-            _, exact = run(exact_probe(probe), args.iters, args.seed, True)
-            _, got = run(probe, args.iters, args.seed, True)
-            scale = max(float(np.max(np.abs(exact))), 1e-9)
-            error = float(np.max(np.abs(got - exact))) / scale
-            rows.append({"probe": probe.name, "relative_error": error})
-            print(f"  {probe.name:<14} relative error {error:.3e}")
 
     if args.json:
         with open(args.json, "w") as out:
-            json.dump({"iters": args.iters, "seed": args.seed,
-                       "rows": rows}, out, indent=1)
+            json.dump({"iters": args.iters, "rows": rows}, out, indent=1)
         print(f"wrote {args.json}")
     return 0
 

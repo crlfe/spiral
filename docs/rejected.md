@@ -20,6 +20,22 @@ in the commit.
   the 8x the raw recurrence shows. The fused kernel is dequant-bound (the mmul
   is about a quarter of the cycles), so the lever is reusing the dequantized
   weight tile across row groups, not the mmul mode.
+- **A dedicated single-vector matvec instead of the four-vector mmul.** At
+  8x8/4x8/8x4 it costs the same 24 cycles/call as one `4x8x8` chain (12 for the
+  K=4 shape) while filling 8 of the 32 MAC lanes: 2.65 MACs/cycle against 10.65
+  for four tokens, i.e. no gain per token. A 64-lane mul plus tree reduction was
+  slower still (59-67 cycles/call). See
+  `tests/bench/MEASUREMENTS.md` § bf16 mmul shapes.
+- **A vector input load for the 16-column tile matvec.** Loading eight inputs
+  at once and extracting lanes for the coefficients was 7.57 MACs/cycle against
+  8.81 with scalar loads and `vbcst.16`. The expansion broadcasts, not the
+  input loads, are the cost. See `tests/bench/MEASUREMENTS.md` § tile matvec.
+- **A 16-lane scalar `mac_elem_16` for the 16-column matvec.** It lowers to the
+  same 32-lane `vmac.f` with `vldb wlN` half-register operands, so half the MAC
+  lanes are unused and the vmac count doubles for the same columns. Unrolled,
+  four chains cost 150.5 cycles / 6.80 MACs/cycle against 116.3 / 8.81 for the
+  two-row pair layout; the rolled form was 179 / 5.72. Keep `mac_elem_16` for
+  tail paths, not the main 16-column matvec.
 - **Pointer increments in the q4_0 dequant+mmul loops.** Regressed 2-4%: the
   loop is recurrence-bound, not address-bound, and loop-carried pointer state
   disturbs the existing schedule. Measure both forms for every new

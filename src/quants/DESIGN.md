@@ -289,7 +289,7 @@ Checked against the mlir-aie docs, the programming guide, the installed
 - All bf16 x bf16 shapes on AIE2P (`4x8x8`, `8x8x4`, `8x8x8`, ...) are
   emulated from vector multiply-adds; shape alone does not change the
   instruction count per MAC, and two accumulator chains already reach ~21
-  MACs/cycle. `tests/bench/mmul_support.py` has the numbers. The manual bf16
+  MACs/cycle. `tests/bench/mul/mmul_support.py` has the numbers. The manual bf16
   scale splits sit on top.
 - `AIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16=1` switches to bfp16 hardware:
   faster but not exact; on the fused Q4_0 kernel it is only 1.21x because

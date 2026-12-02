@@ -1,4 +1,4 @@
-> Role: orientation. Current as of 2026-11-30. History: `git log -- tests/bench/README.md`.
+> Role: orientation. Current as of 2026-12-01. History: `git log -- tests/bench/README.md`.
 
 # Bench experiments
 
@@ -20,7 +20,7 @@ test suite:
 | `float16_support.py` | Which float16 operations does the compiler and XDNA2 accept?                                                                                                                        |
 | `float16_convert.py` | How fast is raw float16 to f32?                                                                                                                                                     |
 | `float16_scale.py`   | How do we split and apply float16-derived scales with two or three bf16 terms?                                                                                                      |
-| `mmul_support.py`    | Which bf16 mmul shapes does AIE2P accelerate, exact and relaxed, and how many accumulator chains hide the latency?                                                                  |
+| `mul/`               | How do bf16 mmul shapes and a dedicated single-vector matvec compare on the same tile, and what do accumulator chains and lane width buy?                                           |
 | `mmul_q4_0.py`       | How do Q4_0 dequant + emulated mmul formulations compare when operands start in L1, and does reusing a dequantized tile across row groups pay?                                      |
 | `tile/flow.py`       | How does an 8-group x 4-index 256x16 dataflow budget L1, schedule the reduce-right cascade, and what weight bandwidth does the transport reach?                                     |
 | `overlay/`           | Can one packetized 32-tile write replace 32 blockwrites for a 4 KiB program-memory slot? The synthetic overlap is a transport measurement; the real tail is written at a lock wait. |
@@ -30,6 +30,11 @@ test suite:
 Numbers for all of these experiments are in [`MEASUREMENTS.md`](MEASUREMENTS.md).
 Each experiment's README explains the method, layout and caveats; production
 numbers stay in [`../../docs/measurements.md`](../../docs/measurements.md).
+
+The `mul/` probes isolate the bf16 multiply: `mmul_support.py` for `aie::mmul`
+shapes and chains, `mv.py` for the dedicated single-vector matvec, and
+`mv_tile.py` for the row-pair tile matvec. The chain model, the peeling API and
+the design levers are in [`mul/README.md`](mul/README.md).
 
 The overlay experiment is a directory with a driver, host harness and device
 sources; its layout and transactions are in

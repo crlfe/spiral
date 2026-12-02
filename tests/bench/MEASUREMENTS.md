@@ -33,7 +33,7 @@ and was slower on large shapes. A fixed-shape 256x16 Q4_0 experiment reached
 2316 cycles against 2204 for the existing schedule. The full list of neutral
 `aie-*` flags is in [`../../docs/rejected.md`](../../docs/rejected.md).
 
-## bf16 mmul shapes (`mmul_support.py`)
+## bf16 mmul shapes (`mul/mmul_support.py`)
 
 One compute tile, operands held in registers, 256 `mac` iterations; measured
 2026-11-25. `chains` is the number of independent accumulators; the fused Q4_0
@@ -62,6 +62,123 @@ error against the exact shape is 7.0e-3 (`8x8x8`), 8.6e-3 (`4x8x8`) and
 8.9e-3 (`8x8x8`, two chains) on full-mantissa operands. Because the operands
 stay in registers, the bfp16 rows exclude the per-tile conversion a fused
 kernel would pay; treat them as an upper bound.
+
+The single-tile probe lets the compiler hoist the emulated mmul's operand
+preparation: the 4x8x8 disassembly has the `vshuffle`/`vextbcst`/`vmov bmll`
+before `event #0`, leaving only the eight `vmac.f` in the timed loop. Streaming
+eight tiles (`_s8`) keeps that preparation in the loop. Measured 2026-12-02, it
+costs 24.06 and 25.06 cycles/call for 4x8x8 one and two chains, against 24.14
+and 24.17 hoisted, and 26.06 for 8x8x8 one chain against 24.15. The compiler
+overlaps the preparation with the vmac chain, so the mmul recurrence numbers
+are not materially optimistic: within ~4% for 4x8x8, ~8% for 8x8x8.
+
+### Dedicated matrix-vector (`mul/mv.py`)
+
+One input vector against an M x K bf16 weight tile, with no `aie::mmul`: the
+tile is held column-major in registers and `aie::accumulate` folds the K
+reduction into a 32-lane accumulator. Rows past M and columns past K are zero.
+The accumulator is 32 lanes because that is the narrowest bf16 MAC that runs at
+full width; only the first M lanes are useful. Measured 2026-12-01, `--iters
+256`, one tile, operands in registers; the linearity check is exact. The
+`4x8x8` rows re-ran in the same boot at 24.0 cycles to keep the comparison
+within one clock setting.
+
+| shape (M x K) | cycles/call | MACs/cycle |
+| :------------ | ----------: | ---------: |
+| `8x8`         |        24.1 |       2.65 |
+| `4x8`         |        24.1 |       1.33 |
+| `8x4`         |        12.1 |       2.66 |
+
+Dropping from four vectors to one does not improve throughput. `8x8` costs the
+same 24 cycles as one `4x8x8` mmul chain because K=8 is still eight dependent
+32-lane macs; it just fills 8 of the 32 lanes instead of four tokens' worth of
+work, so MACs/cycle falls 4x. Per token the one-chain `4x8x8` mmul is also 2.66
+MACs/cycle (10.65 / 4), so the dedicated path ties it rather than beating it.
+Only `8x4` halves the cycles, because K=4 halves the reduction. A 64-lane
+hand-rolled form (one `mul_elem_64` plus a three-level shuffle/transpose tree)
+measured 59-67 cycles/call and lost, so the `aie::accumulate` form is the
+reference.
+
+### Tile matvec (`mul/mv_tile.py`)
+
+Two consecutive weight rows per 32-lane vmac (2 K rows x 16 columns), with one
+to four independent accumulators merged at the end. Measured 2026-12-02,
+`--iters 256`, ones check exact. With one input vector the coefficient builds
+are loop-invariant and hoist. Streaming a ring of eight input vectors, one per
+K sweep, keeps them in the loop; that is the realistic decode case.
+
+| tile / structure             | input   | chains | cycles/call | MACs/cycle |
+| :--------------------------- | :------ | -----: | ----------: | ---------: |
+| `64x16`                      | hoisted |      1 |       101.8 |      10.06 |
+| `64x16`                      | hoisted |      2 |        50.8 |      20.16 |
+| `64x16`                      | hoisted |      4 |        43.8 |      23.37 |
+| `64x16`                      | ring    |      1 |       131.2 |       7.81 |
+| `64x16`                      | ring    |      2 |       124.2 |       8.24 |
+| `64x16`                      | ring    |      4 |       116.3 |       8.81 |
+| `64x16`, peeled              | ring    |      4 |       127.2 |       8.05 |
+| `256x16`, four 64-row chunks | ring    |      4 |       596.1 |       6.87 |
+| `256x16`, peeled             | ring    |      4 |       468.2 |       8.75 |
+| `256x16`, pipelined          | ring    |      4 |       468.2 |       8.75 |
+
+The coefficient build, not the vmac, is the limit once it cannot hoist: the
+`64x16` tile falls from 23.4 to 8.8 MACs/cycle. The streamed disassembly has two
+`vbcst.16` plus a half-register merge per vmac, about four issue ops per vmac,
+and each of the four chains needs its own coefficients. The streamed `4x8x8`
+mmul has about ten preparation ops per eight vmacs and shares the input
+preparation across its two chains, so it fits in the vmac latency slots; the
+matvec does not. Loading eight inputs at once and extracting lanes for the
+coefficients was slower still: 7.57 MACs/cycle against 8.81 with scalar loads.
+The two broadcasts per row pair, not the input load, are the cost.
+Four `64x16` sweeps (4 x 116.3 = 465.2) and the peeled
+256-row sweep (468.2) are within 1%, so peeling recovers the 64-row cost for
+the 256-row tile. The chunked 256-row loop takes 596 cycles because its runtime
+chunk index adds address work; the pipelined variant ties peeled, so the
+pipelining hints do not change Peano's schedule. A monolithic 256-row unroll
+needs a 20 KiB stack and fails the link. The peeling API is
+`aie::peeled_loop` / `aie::pipelined_loop` in [`mul/README.md`](mul/README.md).
+
+The coefficient build amortizes over output columns, not over K chains.
+Spending the four available accumulators on four 16-column tiles (64 columns,
+one chain) instead of four K chains (16 columns) raises the tile from 8.8 to
+17.9 MACs/cycle:
+
+| columns | chains | accumulators | cycles/call | MACs/cycle |
+| ------: | -----: | -----------: | ----------: | ---------: |
+|      16 |      4 |            4 |       116.3 |       8.81 |
+|      32 |      1 |            2 |       166.5 |      12.30 |
+|      32 |      2 |            4 |       141.5 |      14.47 |
+|      32 |      4 |            8 |       391.7 |       5.23 |
+|      48 |      1 |            3 |       199.8 |      15.38 |
+|      64 |      1 |            4 |       229.0 |      17.88 |
+|      80 |      1 |            5 |       301.2 |      17.00 |
+
+The 80-column row is peeled; the chunked form needs a 9.9 KiB stack and fails
+the 8 KiB limit. The 32-column, four-chain row has eight accumulators, spills,
+and falls to 5.2 MACs/cycle, so the limit is the accumulator file, not the
+column count. The pair layout plateaus at 64 columns: 17.9 MACs/cycle, 76% of
+the 23.4 hoisted ceiling.
+
+`aie::mac` also has a scalar overload. Broadcasting `x[r]` to 32 lanes lets one
+vmac cover one K row x 32 columns, which removes the two-broadcast coefficient
+and the 16-lane merge. This is the better layout and scales further:
+
+| columns | chains | accumulators | cycles/call | MACs/cycle |
+| ------: | -----: | -----------: | ----------: | ---------: |
+|      32 |      1 |            1 |       214.0 |       9.57 |
+|      32 |      2 |            2 |       134.4 |      15.23 |
+|      32 |      4 |            4 |       140.5 |      14.58 |
+|      64 |      1 |            2 |       234.0 |      17.50 |
+|      64 |      2 |            4 |       199.0 |      20.59 |
+|      96 |      1 |            3 |       306.0 |      20.08 |
+|     128 |      1 |            4 |       341.0 |      24.02 |
+|     160 |      1 |            5 |       441.0 |      23.22 |
+
+At 32 columns the scalar form is 15.2 MACs/cycle against 14.5 for the pair
+form, and it does not spill at four chains. At 128 columns x one chain it uses
+four accumulators and reaches 24.0 MACs/cycle, above the pair layout's 23.4
+hoisted ceiling. A fifth accumulator at 160 columns slips to 23.2; 192 and
+above fail. The scalar layout's plateau is therefore 128 columns / ~24
+MACs/cycle.
 
 The exact ceiling for a 2972-token E2B prompt (~6.7T MACs) is ~5.5 s at
 21.3 MACs/cycle across 32 tiles; measured NPU prefill is 8.1 s, so the remaining

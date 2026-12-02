@@ -3,6 +3,10 @@
 // MMUL_M, MMUL_K and MMUL_N select aie::mmul<M, K, N>; MMUL_CHAINS adds a
 // second independent accumulator over a second weight tile, which is the
 // pattern the fused Q4_0 kernel uses for two adjacent column tiles.
+//
+// MMUL_STREAM > 0 streams that many weight/input tiles, one per iteration, so
+// the emulated mmul's operand preparation cannot be hoisted out of the timed
+// loop. MMUL_STREAM == 0 loads one tile outside the loop.
 
 #include <aie_api/aie.hpp>
 
@@ -21,6 +25,9 @@
 #ifndef MMUL_MANUAL
 #define MMUL_MANUAL 0
 #endif
+#ifndef MMUL_STREAM
+#define MMUL_STREAM 0
+#endif
 #ifndef MMUL_ITERS
 #error "MMUL_ITERS must be defined"
 #endif
@@ -28,11 +35,8 @@
 using MM = aie::mmul<MMUL_M, MMUL_K, MMUL_N, bfloat16, bfloat16>;
 
 extern "C" void mmul_support(const bfloat16* a, const bfloat16* b, float* c) {
-  auto av = aie::load_v<MMUL_M * MMUL_K>(a);
-  auto bv0 = aie::load_v<MMUL_K * MMUL_N>(b);
-#if MMUL_CHAINS > 1
-  auto bv1 = aie::load_v<MMUL_K * MMUL_N>(b + MMUL_K * MMUL_N);
-#endif
+  constexpr int kATile = MMUL_M * MMUL_K;
+  constexpr int kBTile = MMUL_CHAINS * MMUL_K * MMUL_N;
 
 #if MMUL_MANUAL
   static_assert(MMUL_M == 4 && MMUL_K == 8 && MMUL_N == 8,
@@ -45,12 +49,22 @@ extern "C" void mmul_support(const bfloat16* a, const bfloat16* b, float* c) {
       aie::zeros<float, MMUL_M * MMUL_N>());
 #endif
 
-  event0();
-  for (int i = 0; i < MMUL_ITERS; ++i) {
+  auto step = [&](const bfloat16* at, const bfloat16* bt) {
+    auto av = aie::load_v<MMUL_M * MMUL_K>(at);
+    auto bv0 = aie::load_v<MMUL_K * MMUL_N>(bt);
+#if MMUL_CHAINS > 1
+    auto bv1 = aie::load_v<MMUL_K * MMUL_N>(bt + MMUL_K * MMUL_N);
+#endif
     acc0 = mac_4x8_8x8_bf16(av, bv0, acc0, false);
 #if MMUL_CHAINS > 1
     acc1 = mac_4x8_8x8_bf16(av, bv1, acc1, false);
 #endif
+  };
+
+  event0();
+  for (int i = 0; i < MMUL_ITERS; ++i) {
+    const int slot = MMUL_STREAM ? (i % MMUL_STREAM) : 0;
+    step(a + slot * kATile, b + slot * kBTile);
   }
   event1();
 
@@ -65,12 +79,22 @@ extern "C" void mmul_support(const bfloat16* a, const bfloat16* b, float* c) {
   MM acc1;
 #endif
 
-  event0();
-  for (int i = 0; i < MMUL_ITERS; ++i) {
+  auto step = [&](const bfloat16* at, const bfloat16* bt) {
+    auto av = aie::load_v<MMUL_M * MMUL_K>(at);
+    auto bv0 = aie::load_v<MMUL_K * MMUL_N>(bt);
+#if MMUL_CHAINS > 1
+    auto bv1 = aie::load_v<MMUL_K * MMUL_N>(bt + MMUL_K * MMUL_N);
+#endif
     acc0.mac(av, bv0);
 #if MMUL_CHAINS > 1
     acc1.mac(av, bv1);
 #endif
+  };
+
+  event0();
+  for (int i = 0; i < MMUL_ITERS; ++i) {
+    const int slot = MMUL_STREAM ? (i % MMUL_STREAM) : 0;
+    step(a + slot * kATile, b + slot * kBTile);
   }
   event1();
 
