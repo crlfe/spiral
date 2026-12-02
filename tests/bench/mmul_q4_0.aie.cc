@@ -12,7 +12,23 @@
 
 #include <stdint.h>
 
+#ifndef SCALAR_LOOP
+#define SCALAR_LOOP 0
+#endif
+#ifndef SCALAR_PEEL_FRONT
+#define SCALAR_PEEL_FRONT 2
+#endif
+#ifndef SCALAR_PEEL_BACK
+#define SCALAR_PEEL_BACK 1
+#endif
+#ifndef SCALAR_PREAMBLE
+#define SCALAR_PREAMBLE 0
+#endif
+
 #include <aie_api/aie.hpp>
+#if SCALAR_LOOP
+#include <aie_api/utils.hpp>
+#endif
 
 #ifndef MMUL_Q4_0_VARIANT
 #error "MMUL_Q4_0_VARIANT must name a probe"
@@ -186,6 +202,16 @@ inline const InputVec* input_base(const bfloat16* inputs,
   return reinterpret_cast<const InputVec*>(inputs) +
          group * (kRows / kMmulRows) + record * (kRecordRows / kMmulRows) +
          block * kTilesPerBlock + tile;
+}
+
+// One scalar from the mmul-tiled input layout: [group][K tile][row][8].
+inline const bfloat16* scalar_input(const bfloat16* inputs,
+                                    int group,
+                                    int k_row,
+                                    int row) {
+  return inputs + group * kGroupRows * kRows +
+         (k_row / kMmulRows) * kGroupRows * kMmulRows +
+         row * kMmulRows + (k_row % kMmulRows);
 }
 
 // ---------------------------------------------------------------------------
@@ -994,6 +1020,270 @@ extern "C" void mmul_q4_0(const uint8_t* packed,
 
       *outputs_tile0 = acc0.template to_vector<float>();
       *outputs_tile1 = acc1.template to_vector<float>();
+    }
+  }
+
+#elif MMUL_Q4_0_VARIANT == 13
+  // FUSED_64X32: one N-major 64x32 tile.  Each K row dequantizes to a 32-lane
+  // weight vector and is applied to the four activation rows with the scalar
+  // form of aie::mac, so no input broadcast is built.
+  static_assert(kRows == 64 && kCols == 32,
+                "fused_64x32 needs a 64x32 tile");
+  {
+    constexpr int kBlockScaleBytes = kCols * 2;
+    constexpr int kRowBytes = kCols / 2;
+    const uint8_t* scales = packed;
+    const uint8_t* rows = packed + kBlocksPerRecord * kBlockScaleBytes;
+    for (int group = 0; group < kRowGroups; ++group) {
+      event0();
+      aie::accum<accfloat, 32> acc0(aie::zeros<float, 32>());
+      aie::accum<accfloat, 32> acc1(aie::zeros<float, 32>());
+      aie::accum<accfloat, 32> acc2(aie::zeros<float, 32>());
+      aie::accum<accfloat, 32> acc3(aie::zeros<float, 32>());
+
+      for (int block = 0; block < kBlocksPerRecord; ++block) {
+        aie::vector<bfloat16, 32> hi;
+        aie::vector<bfloat16, 32> lo;
+        split_fp16_exact<32>(
+            aie::load_v<64>(scales + block * kBlockScaleBytes), hi, lo);
+#if SCALAR_LOOP
+        aie::pipelined_loop<
+            kBlockRows,
+            aie::loop_options{SCALAR_PEEL_FRONT, SCALAR_PEEL_BACK,
+                              SCALAR_PREAMBLE}>(
+            kBlockRows, [&](auto idx) __aie_inline {
+              const int k_row =
+                  block * kBlockRows + static_cast<int>(idx);
+              const uint8_t* row = rows + k_row * kRowBytes;
+              const auto quant =
+                  aie::load_v<16>(row).template cast_to<int4>();
+              const auto quant_float = aie::to_float<bfloat16>(quant, 0);
+              auto values = aie::mul(quant_float, hi);
+              values = aie::mac(values, quant_float, lo);
+              const auto weights = values.template to_vector<bfloat16>();
+              acc0 = aie::mac(acc0, weights,
+                              *scalar_input(inputs, group, k_row, 0));
+              acc1 = aie::mac(acc1, weights,
+                              *scalar_input(inputs, group, k_row, 1));
+              acc2 = aie::mac(acc2, weights,
+                              *scalar_input(inputs, group, k_row, 2));
+              acc3 = aie::mac(acc3, weights,
+                              *scalar_input(inputs, group, k_row, 3));
+            });
+#else
+#pragma unroll
+        for (int k = 0; k < kBlockRows; ++k) {
+          const uint8_t* row = rows + (block * kBlockRows + k) * kRowBytes;
+          const auto quant = aie::load_v<16>(row).template cast_to<int4>();
+          const auto quant_float = aie::to_float<bfloat16>(quant, 0);
+          auto values = aie::mul(quant_float, hi);
+          values = aie::mac(values, quant_float, lo);
+          const auto weights = values.template to_vector<bfloat16>();
+          const int k_row = block * kBlockRows + k;
+          acc0 = aie::mac(acc0, weights,
+                          *scalar_input(inputs, group, k_row, 0));
+          acc1 = aie::mac(acc1, weights,
+                          *scalar_input(inputs, group, k_row, 1));
+          acc2 = aie::mac(acc2, weights,
+                          *scalar_input(inputs, group, k_row, 2));
+          acc3 = aie::mac(acc3, weights,
+                          *scalar_input(inputs, group, k_row, 3));
+        }
+#endif
+      }
+
+      float* group_out = outputs + group * kGroupRows * kCols;
+      aie::store_v(group_out + 0 * kCols,
+                   acc0.template to_vector<float>());
+      aie::store_v(group_out + 1 * kCols,
+                   acc1.template to_vector<float>());
+      aie::store_v(group_out + 2 * kCols,
+                   acc2.template to_vector<float>());
+      aie::store_v(group_out + 3 * kCols,
+                   acc3.template to_vector<float>());
+      event1();
+    }
+  }
+
+#elif MMUL_Q4_0_VARIANT == 14
+  // FUSED_PAIR_64X16: two independent N-major 64x16 tiles.  A pair is joined
+  // into one 32-lane row; a lone tile keeps only the low 16 lanes of the
+  // 32-lane product.  Both use the scalar form of aie::mac, so no input
+  // broadcast is built.
+  static_assert(kRows == 64 && (kCols == 16 || kCols == 32),
+                "fused_pair_64x16 needs a 64x16 or 64x32 shape");
+  {
+    constexpr int kPairCols = 16;
+    constexpr int kTiles = kCols / kPairCols;
+    constexpr int kBlockScaleBytes = kPairCols * 2;
+    constexpr int kRowsBase = kBlocksPerRecord * kBlockScaleBytes;
+    // A 16-column row needs 8 payload bytes, padded to a 16-byte record so
+    // every 128-bit load is aligned.
+    constexpr int kRowBytes = 16;
+    constexpr int kTileBytes = kRowsBase + kRows * kRowBytes;
+    const uint8_t* tile0 = packed;
+
+    if constexpr (kTiles == 2) {
+      const uint8_t* tile1 = packed + kTileBytes;
+      for (int group = 0; group < kRowGroups; ++group) {
+        event0();
+        aie::accum<accfloat, 32> acc0(aie::zeros<float, 32>());
+        aie::accum<accfloat, 32> acc1(aie::zeros<float, 32>());
+        aie::accum<accfloat, 32> acc2(aie::zeros<float, 32>());
+        aie::accum<accfloat, 32> acc3(aie::zeros<float, 32>());
+
+        for (int block = 0; block < kBlocksPerRecord; ++block) {
+          aie::vector<bfloat16, 32> hi;
+          aie::vector<bfloat16, 32> lo;
+          split_fp16_exact<32>(
+              aie::concat(aie::load_v<32>(tile0 + block * kBlockScaleBytes),
+                          aie::load_v<32>(tile1 + block * kBlockScaleBytes)),
+              hi, lo);
+#if SCALAR_LOOP
+          aie::pipelined_loop<
+            kBlockRows,
+            aie::loop_options{SCALAR_PEEL_FRONT, SCALAR_PEEL_BACK,
+                              SCALAR_PREAMBLE}>(
+              kBlockRows, [&](auto idx) __aie_inline {
+                const int k_row =
+                    block * kBlockRows + static_cast<int>(idx);
+                const uint8_t* row0 =
+                    tile0 + kRowsBase + k_row * kRowBytes;
+                const uint8_t* row1 =
+                    tile1 + kRowsBase + k_row * kRowBytes;
+                const auto bytes = aie::filter_even(
+                    aie::concat(aie::load_v<16>(row0),
+                                aie::load_v<16>(row1)),
+                    8);
+                const auto quant = bytes.template cast_to<int4>();
+                const auto quant_float =
+                    aie::to_float<bfloat16>(quant, 0);
+                auto values = aie::mul(quant_float, hi);
+                values = aie::mac(values, quant_float, lo);
+                const auto weights =
+                    values.template to_vector<bfloat16>();
+                acc0 = aie::mac(acc0, weights,
+                                *scalar_input(inputs, group, k_row, 0));
+                acc1 = aie::mac(acc1, weights,
+                                *scalar_input(inputs, group, k_row, 1));
+                acc2 = aie::mac(acc2, weights,
+                                *scalar_input(inputs, group, k_row, 2));
+                acc3 = aie::mac(acc3, weights,
+                                *scalar_input(inputs, group, k_row, 3));
+              });
+#else
+#pragma unroll
+          for (int k = 0; k < kBlockRows; ++k) {
+            const int k_row = block * kBlockRows + k;
+            const uint8_t* row0 = tile0 + kRowsBase + k_row * kRowBytes;
+            const uint8_t* row1 = tile1 + kRowsBase + k_row * kRowBytes;
+            // A K row is 8 bytes; load 16 and keep the low half of each tile.
+            const auto bytes = aie::filter_even(
+                aie::concat(aie::load_v<16>(row0), aie::load_v<16>(row1)), 8);
+            const auto quant = bytes.template cast_to<int4>();
+            const auto quant_float = aie::to_float<bfloat16>(quant, 0);
+            auto values = aie::mul(quant_float, hi);
+            values = aie::mac(values, quant_float, lo);
+            const auto weights = values.template to_vector<bfloat16>();
+            acc0 = aie::mac(acc0, weights,
+                            *scalar_input(inputs, group, k_row, 0));
+            acc1 = aie::mac(acc1, weights,
+                            *scalar_input(inputs, group, k_row, 1));
+            acc2 = aie::mac(acc2, weights,
+                            *scalar_input(inputs, group, k_row, 2));
+            acc3 = aie::mac(acc3, weights,
+                            *scalar_input(inputs, group, k_row, 3));
+          }
+#endif
+        }
+
+        float* group_out = outputs + group * kGroupRows * kCols;
+        aie::store_v(group_out + 0 * kCols,
+                     acc0.template to_vector<float>());
+        aie::store_v(group_out + 1 * kCols,
+                     acc1.template to_vector<float>());
+        aie::store_v(group_out + 2 * kCols,
+                     acc2.template to_vector<float>());
+        aie::store_v(group_out + 3 * kCols,
+                     acc3.template to_vector<float>());
+        event1();
+      }
+    } else {
+      for (int group = 0; group < kRowGroups; ++group) {
+        event0();
+        aie::accum<accfloat, 32> acc0(aie::zeros<float, 32>());
+        aie::accum<accfloat, 32> acc1(aie::zeros<float, 32>());
+        aie::accum<accfloat, 32> acc2(aie::zeros<float, 32>());
+        aie::accum<accfloat, 32> acc3(aie::zeros<float, 32>());
+
+        for (int block = 0; block < kBlocksPerRecord; ++block) {
+          aie::vector<bfloat16, 16> hi16;
+          aie::vector<bfloat16, 16> lo16;
+          split_fp16_exact<16>(
+              aie::load_v<32>(tile0 + block * kBlockScaleBytes), hi16, lo16);
+          // Only the low 16 lanes of the 32-lane product are stored.
+          const auto hi = aie::concat(hi16, hi16);
+          const auto lo = aie::concat(lo16, lo16);
+#if SCALAR_LOOP
+          aie::pipelined_loop<
+            kBlockRows,
+            aie::loop_options{SCALAR_PEEL_FRONT, SCALAR_PEEL_BACK,
+                              SCALAR_PREAMBLE}>(
+              kBlockRows, [&](auto idx) __aie_inline {
+                const int k_row =
+                    block * kBlockRows + static_cast<int>(idx);
+                const uint8_t* row =
+                    tile0 + kRowsBase + k_row * kRowBytes;
+                const auto quant =
+                    aie::load_v<16>(row).template cast_to<int4>();
+                const auto quant_float =
+                    aie::to_float<bfloat16>(quant, 0);
+                auto values = aie::mul(quant_float, hi);
+                values = aie::mac(values, quant_float, lo);
+                const auto weights =
+                    values.template to_vector<bfloat16>();
+                acc0 = aie::mac(acc0, weights,
+                                *scalar_input(inputs, group, k_row, 0));
+                acc1 = aie::mac(acc1, weights,
+                                *scalar_input(inputs, group, k_row, 1));
+                acc2 = aie::mac(acc2, weights,
+                                *scalar_input(inputs, group, k_row, 2));
+                acc3 = aie::mac(acc3, weights,
+                                *scalar_input(inputs, group, k_row, 3));
+              });
+#else
+#pragma unroll
+          for (int k = 0; k < kBlockRows; ++k) {
+            const int k_row = block * kBlockRows + k;
+            const uint8_t* row = tile0 + kRowsBase + k_row * kRowBytes;
+            const auto quant = aie::load_v<16>(row).template cast_to<int4>();
+            const auto quant_float = aie::to_float<bfloat16>(quant, 0);
+            auto values = aie::mul(quant_float, hi);
+            values = aie::mac(values, quant_float, lo);
+            const auto weights = values.template to_vector<bfloat16>();
+            acc0 = aie::mac(acc0, weights,
+                            *scalar_input(inputs, group, k_row, 0));
+            acc1 = aie::mac(acc1, weights,
+                            *scalar_input(inputs, group, k_row, 1));
+            acc2 = aie::mac(acc2, weights,
+                            *scalar_input(inputs, group, k_row, 2));
+            acc3 = aie::mac(acc3, weights,
+                            *scalar_input(inputs, group, k_row, 3));
+          }
+#endif
+        }
+
+        float* group_out = outputs + group * kGroupRows * kCols;
+        aie::store_v(group_out + 0 * kCols,
+                     acc0.template to_vector<float>().template extract<16>(0));
+        aie::store_v(group_out + 1 * kCols,
+                     acc1.template to_vector<float>().template extract<16>(0));
+        aie::store_v(group_out + 2 * kCols,
+                     acc2.template to_vector<float>().template extract<16>(0));
+        aie::store_v(group_out + 3 * kCols,
+                     acc3.template to_vector<float>().template extract<16>(0));
+        event1();
+      }
     }
   }
 

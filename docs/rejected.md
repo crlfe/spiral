@@ -36,6 +36,11 @@ in the commit.
   four chains cost 150.5 cycles / 6.80 MACs/cycle against 116.3 / 8.81 for the
   two-row pair layout; the rolled form was 179 / 5.72. Keep `mac_elem_16` for
   tail paths, not the main 16-column matvec.
+- **An N-major scalar mmul tail for 16-column Q4_0 tiles.** The
+  `fused_pair_64x16` tail is 3326 cycles against 1985 for production `q4_0` at
+  256x16, or 1.23 against 2.06 weights/cycle: half of each 32-lane vmac is
+  idle. The 32-column scalar form is the useful part. See
+  `tests/bench/MEASUREMENTS.md` § Q4_0 N-major scalar fused mmul.
 - **Pointer increments in the q4_0 dequant+mmul loops.** Regressed 2-4%: the
   loop is recurrence-bound, not address-bound, and loop-carried pointer state
   disturbs the existing schedule. Measure both forms for every new

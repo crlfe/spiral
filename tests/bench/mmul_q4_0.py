@@ -8,15 +8,30 @@ call.  This standalone prototype keeps the operands in the compute tile's L1
 `event0()`/`event1()`, so the probes compare dequantization and mmul structure
 without host transfers or launch overhead.
 
-Two Q4_0 tile shapes are included:
+Q4_0 tile shapes are included:
 
 - `256x16`: the production transport tile, 64-row records (two native
   blocks per record).
 - `32x32`: one native Q4_0 block deep and four column tiles wide, so no
   record straddles a block boundary.
+- `64x32` and `64x16`: two native blocks deep, for the N-major scalar probes
+  below.  The `64x16` shape is the single-tile tail of a `64x32` pair.
 
 Four four-row activation groups are processed per invocation, so the
 weight-reuse probes can amortise one dequantization over two or four groups.
+
+Two probes use the scalar form of `aie::mac(accumulator, weights, input)` so a
+dequantized row of 32 output columns is applied to one input scalar without
+building an input broadcast:
+
+- `fused_64x32`: one N-major 64x32 tile, scales per block then 16 payload bytes
+  per K row.
+- `fused_pair_64x16`: two independent N-major 64x16 tiles, reconstructed as one
+  32-lane row; on a `64x16` shape the same code runs the single-tile tail and
+  stores only the low 16 lanes of the 32-lane product.
+
+The `_pipe` probes select the same variants but run the K sweep through
+`aie::pipelined_loop`, trading a few cycles for a much smaller kernel.
 
 Nothing here imports `src/`.  The Python side packs canonical Q4_0 blocks into
 the tile and builds the NumPy reference; the C++ side is
@@ -33,7 +48,7 @@ import argparse
 import json
 import sys
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -132,6 +147,8 @@ class Shape:
 SHAPES = [
     Shape("256x16", 256, 16, 64),
     Shape("32x32", 32, 32, 32),
+    Shape("64x32", 64, 32, 64),
+    Shape("64x16", 64, 16, 64),
 ]
 
 
@@ -140,6 +157,8 @@ class Probe:
     name: str
     variant: int
     note: str
+    loop: int = 0
+    peel: tuple[int, int, int] = (2, 1, 0)
 
     @property
     def dequant_only(self):
@@ -161,6 +180,18 @@ class Probe:
     def stage_nmajor(self):
         return self.variant in (10, 11)
 
+    @property
+    def scalar_tile(self):
+        return self.variant == 13
+
+    @property
+    def scalar_pair(self):
+        return self.variant == 14
+
+    @property
+    def scalar(self):
+        return self.scalar_tile or self.scalar_pair
+
 
 PROBES = [
     Probe("dequant_only", 0, "weights only, no mmul"),
@@ -176,6 +207,12 @@ PROBES = [
     Probe("stage_nmajor", 10, "decode all, apply from N-major scratch"),
     Probe("stage_nmajor_fused", 11, "decode+store+apply vector 0, then rest"),
     Probe("manual_elem32", 12, "mul_elem_32/mac_elem_32, hoisted accumulators"),
+    Probe("fused_64x32", 13, "N-major 64x32 tile, scalar mac"),
+    Probe("fused_pair_64x16", 14, "two N-major 64x16 tiles, scalar mac + tail"),
+    Probe("fused_64x32_pipe", 13, "pipelined K loop", loop=1,
+          peel=(1, 0, 0)),
+    Probe("fused_pair_64x16_pipe", 14, "pipelined K loop + tail", loop=1,
+          peel=(1, 0, 0)),
 ]
 
 
@@ -382,6 +419,57 @@ def make_stage_nmajor_packing(raw, shape):
     return packed
 
 
+def make_nmajor_packing(raw, shape, tile_cols):
+    """Canonical bytes -> N-major tiles for the scalar-mac probes.
+
+    Each tile holds `tile_cols` output columns: block-major fp16 scales, then
+    one 16-byte record per K row.  A 16-column row only needs 8 bytes but is
+    padded to 16 so every 128-bit load is aligned.  Consecutive tiles are
+    independent, so a 64x32 probe built with `tile_cols=16` can be run as a
+    pair or as a single-tile tail.
+    """
+    if (
+        shape.rows % BLOCK_ROWS
+        or tile_cols % 16
+        or shape.cols % tile_cols
+    ):
+        raise ValueError("N-major tiles need whole blocks and column pairs")
+    blocks = shape.rows // BLOCK_ROWS
+    src_stride = blocks * BLOCKS_BYTES
+    row_bytes = max(16, tile_cols // 2)
+    tile_bytes = blocks * tile_cols * 2 + shape.rows * row_bytes
+    tiles = shape.cols // tile_cols
+    packed = np.zeros(tiles * tile_bytes, dtype=np.uint8)
+    for tile in range(tiles):
+        base = tile * tile_bytes
+        offset = base
+        for block in range(blocks):
+            for c in range(tile_cols):
+                col = tile * tile_cols + c
+                src = col * src_stride + block * BLOCKS_BYTES
+                packed[offset : offset + 2] = raw[src : src + 2]
+                offset += 2
+        row_base = base + blocks * tile_cols * 2
+        for k in range(shape.rows):
+            block = k // BLOCK_ROWS
+            block_row = k % BLOCK_ROWS
+            row = row_base + k * row_bytes
+            for c in range(tile_cols):
+                col = tile * tile_cols + c
+                src = col * src_stride + block * BLOCKS_BYTES
+                if block_row < 16:
+                    quant = raw[src + 2 + block_row] & 0x0F
+                else:
+                    quant = raw[src + 2 + block_row - 16] >> 4
+                signed = (int(quant) - 8) & 0x0F
+                byte = row + c // 2
+                if c % 2 == 0:
+                    packed[byte] = (packed[byte] & 0xF0) | signed
+                else:
+                    packed[byte] = (packed[byte] & 0x0F) | (signed << 4)
+    return packed
+
+
 def make_inputs(shape, seed):
     rng = np.random.default_rng(seed + 1000)
     rows = rng.integers(-4, 5, (INPUT_ROWS, shape.rows)).astype(np.float32)
@@ -424,7 +512,12 @@ def build_case(shape, seed):
         "weights_flat": dequant_flat,
         "inputs": packed_inputs,
         "expected_mmul": mmul_order(expected_matrix, shape),
+        "expected_scalar": expected_matrix.reshape(-1),
     }
+    if shape.rows == 64 and shape.cols == 32:
+        case["scalar32_packed"] = make_nmajor_packing(raw, shape, 32)
+    if shape.rows == 64 and shape.cols in (16, 32):
+        case["scalar16_packed"] = make_nmajor_packing(raw, shape, 16)
     if shape.rows == 32 and shape.cols == 32:
         case["rowmac_packed"] = make_rowmac_packing(raw, shape)
         case["stage_kmajor_packed"] = make_rowmac_loop_packing(raw, shape)
@@ -463,6 +556,13 @@ def build_program(probe, shape, case, stage_inputs=1):
     ]
     if probe.staged:
         flags.append(f"-DSTAGE_INPUTS={stage_inputs}")
+    if probe.scalar:
+        flags.append(f"-DSCALAR_LOOP={probe.loop}")
+        if probe.loop:
+            front, back, preamble = probe.peel
+            flags.append(f"-DSCALAR_PEEL_FRONT={front}")
+            flags.append(f"-DSCALAR_PEEL_BACK={back}")
+            flags.append(f"-DSCALAR_PREAMBLE={preamble}")
     input_count = 32 if probe.staged else INPUT_ROWS
     inputs_ty = np.ndarray[
         (input_count * shape.rows,), np.dtype[bfloat16]
@@ -474,6 +574,10 @@ def build_program(probe, shape, case, stage_inputs=1):
         initial_weights = np.frombuffer(
             case["weights_flat"].tobytes(), dtype=np.uint8
         ).copy()
+    elif probe.scalar_tile:
+        initial_weights = case["scalar32_packed"]
+    elif probe.scalar_pair:
+        initial_weights = case["scalar16_packed"]
     elif probe.staged:
         initial_weights = (
             case["stage_nmajor_packed"]
@@ -509,12 +613,16 @@ def build_program(probe, shape, case, stage_inputs=1):
             initial_value=np.zeros(32 * 32, dtype=bfloat16),
             name="scratch",
         )
+        object_tag = f"{shape.name}_{probe.name}"
+        if probe.loop:
+            front, back, preamble = probe.peel
+            object_tag += f"_p{front}{back}{preamble}"
         kernel = ExternalFunction(
             "mmul_q4_0",
             object_file_name=(
-                f"mmul_q4_0_{shape.name}_{probe.name}_{stage_inputs}.o"
+                f"mmul_q4_0_{object_tag}_{stage_inputs}.o"
                 if probe.staged
-                else f"mmul_q4_0_{shape.name}_{probe.name}.o"
+                else f"mmul_q4_0_{object_tag}.o"
             ),
             source_file=str(KERNEL),
             arg_types=[packed_ty, inputs_ty, out_ty, scratch_ty],
@@ -556,7 +664,11 @@ def check(probe, out, case, shape, stage_inputs=1):
         error = np.abs(actual.astype(np.float32) - expected.astype(np.float32))
         return float(error.max()), "exact" if not error.max() else "mismatch"
 
-    if probe.staged:
+    if probe.scalar:
+        count = ROW_GROUPS * GROUP_ROWS * shape.cols
+        actual = out[:count]
+        expected = case["expected_scalar"][:count]
+    elif probe.staged:
         count = stage_inputs * shape.cols
         actual = out[:count]
         expected = case["expected_stage"][:count]
@@ -661,6 +773,11 @@ def main(argv=None):
         default="1,2,4,8,16,32",
         help="comma-separated input-vector counts for staged probes",
     )
+    parser.add_argument(
+        "--peel",
+        default=None,
+        help="front,back,preamble loop_options for _pipe probes",
+    )
     parser.add_argument("--json", default=None)
     args = parser.parse_args(argv)
 
@@ -684,6 +801,19 @@ def main(argv=None):
     if missing:
         print(f"unknown probe(s): {', '.join(sorted(missing))}")
         return 2
+    if args.peel:
+        try:
+            peel = tuple(int(value) for value in args.peel.split(","))
+        except ValueError:
+            print("--peel needs three comma-separated integers")
+            return 2
+        if len(peel) != 3:
+            print("--peel needs front,back,preamble")
+            return 2
+        selected = [
+            replace(probe, peel=peel) if probe.loop else probe
+            for probe in selected
+        ]
     if not shapes or not selected:
         raise SystemExit("no probe selected")
     stage_counts = [
@@ -706,6 +836,14 @@ def main(argv=None):
         for probe in selected:
             if (probe.row_mac or probe.staged) and not (
                 shape.rows == 32 and shape.cols == 32
+            ):
+                continue
+            if probe.scalar_tile and not (
+                shape.rows == 64 and shape.cols == 32
+            ):
+                continue
+            if probe.scalar_pair and not (
+                shape.rows == 64 and shape.cols in (16, 32)
             ):
                 continue
             counts = stage_counts if probe.staged else [1]

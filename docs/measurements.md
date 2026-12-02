@@ -550,6 +550,10 @@ Standalone unpack (diagnostic only, never a selection criterion): `q4_0` 6579,
 Exact and packed16 use the same 9216 packed bytes at this shape, so only cycles
 differ: 6.2% (7397 vs 7883). The production path is the exact `q4_0`.
 
+A 2026-12-02 re-run in one boot added the two narrow q4_0 shapes used by the
+scalar probes in `tests/bench/mmul_q4_0.py`: 256x32 is 4065 cycles (2.015
+weights/cycle) and 256x16 is 1985 (2.063). Tctl 40.6-47.4 C, fans 0 RPM.
+
 Program-memory bytes per kernel: `q6_k` 4880, `q8_0` 7168, `q4_0` 4048,
 `q4_0_packed16` 3808, `q4_0_hilo` 3632, `q6_k_int8` 4192.
 

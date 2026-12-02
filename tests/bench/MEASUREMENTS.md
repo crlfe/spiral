@@ -201,6 +201,62 @@ kernel and the dequant dominates. The bfp16 path is therefore not a prefill
 lever, and the useful direction is to reuse the dequantized weight tile across
 more row groups.
 
+### Q4_0 N-major scalar fused mmul (`mmul_q4_0.py`)
+
+The probes dequantize one Q4_0 K row into 32 bf16 output columns and apply it
+to four activation rows with the scalar form of `aie::mac`, so no input
+broadcast is built. `fused_64x32` reads one N-major 64x32 tile;
+`fused_pair_64x16` reads two independent 64x16 tiles and joins them into one
+32-lane row, with a 16-column tail that keeps only the low half. Sixteen
+activation rows are processed as four four-row groups. The `_pipe` probes run
+the K sweep through `aie::pipelined_loop` instead of fully unrolling it.
+Measured 2026-12-02, best of three, each probe in its own process. Tctl
+40-77 C, fans 0 RPM.
+
+| probe                   | shape | cycles | cycles/group | equiv. weights/cycle | kernel `.text` |  stack |
+| :---------------------- | :---- | -----: | -----------: | -------------------: | -------------: | -----: |
+| `fused_64x32`           | 64x32 |   3562 |        890.5 |                 2.30 |         5872 B | 1536 B |
+| `fused_64x32_pipe`      | 64x32 |   3718 |        929.5 |                 2.20 |         1552 B | 1152 B |
+| `fused_pair_64x16`      | 64x32 |   3846 |        961.5 |                 2.13 |         6752 B | 4352 B |
+| `fused_pair_64x16_pipe` | 64x32 |   4078 |       1019.5 |                 2.01 |         1616 B | 1152 B |
+| `fused_pair_64x16`      | 64x16 |   3326 |        831.5 |                 1.23 |         6000 B | 2432 B |
+| `fused_pair_64x16_pipe` | 64x16 |   3682 |        920.5 |                 1.11 |         1488 B |  896 B |
+
+Equivalent weights/cycle counts the four dequantized chunks
+(`4 * rows * cols / cycles`), matching the production invocation. Production
+q4_0 does the same amount of work per invocation (four 64-row chunks x four
+tokens): 4065 cycles at 256x32 and 1985 at 256x16, see
+[`../../docs/measurements.md`](../../docs/measurements.md) § 4. The unrolled
+32-column scalar probe is 12.4% fewer cycles (2.30 against 2.015
+weights/cycle); its pipelined form costs 4.4% more cycles but is still 8.5%
+ahead of production. The two-tile pair is 5.4% fewer unrolled and 0.3% more
+pipelined, effectively tied. The 16-column tail is 67.6% more unrolled and
+85.5% more pipelined; half of each 32-lane vmac is idle.
+
+The pipelined K sweep cuts kernel `.text` 3.8-4.2x and the stack frame
+1.3-3.8x for a 4.4-10.7% cycle cost. At 1552 B the 64x32 pipelined probe is
+0.42x the production q4_0 function (3680 B at 256x32, 3456 B at 256x16 in the
+same object build); the canonical linked figure for 256x64 is 4048 B.
+
+Loop-option sweep, `front,back,preamble` (`--peel`), same work per row:
+
+| peel        | 64x32 fused cycles | `.text` | 64x32 pair cycles | `.text` | 64x16 tail cycles | `.text` |
+| :---------- | -----------------: | ------: | ----------------: | ------: | ----------------: | ------: |
+| `0,0,0`     |               3836 |  1408 B |              4116 |  1488 B |              3804 |  1344 B |
+| `1,0,0`     |               3718 |  1552 B |              4078 |  1616 B |              3682 |  1488 B |
+| `2,0,0`     |               4042 |  1664 B |              4370 |  1856 B |              4146 |  1616 B |
+| `2,1,0`     |               3936 |  1760 B |              3990 |  1872 B |              3910 |  1744 B |
+| `4,2,0`     |               3930 |  2240 B |              4204 |  2432 B |              3950 |  2256 B |
+| `2,1,1`     |               3936 |  1760 B |                 - |       - |                 - |       - |
+| `2,1,-1`    |               5904 |  1760 B |                 - |       - |                 - |       - |
+
+`0,0,0` gives the smallest text; `1,0,0` is the best balanced setting and is
+what the `_pipe` probes use. `preamble_offset=1` did not change text or cycles
+on the 64x32 fused probe; `-1` left the size unchanged but cost 50% cycles.
+
+Running several shapes in one invocation can carry trace intervals from the
+previous program, so each row above was measured in a separate process.
+
 ## Tile flow bandwidth (`tile/flow.py`)
 
 Dataflow only: the toy kernel accumulates and cascades but does no dequant or
