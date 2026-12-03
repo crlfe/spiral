@@ -20,17 +20,24 @@
 #ifndef FLOW_ROW_ELEMS
 #define FLOW_ROW_ELEMS 1024
 #endif
+#ifndef FLOW_TILE_ROWS
+#define FLOW_TILE_ROWS 256
+#endif
 
-// One row tile is 256 K rows against four tokens, the mmul's M dimension. The
-// input for a row tile is 32 mmul row tiles x 4 tokens x 8 and its output is
-// two 8-column tiles x 4 tokens x 8 columns.
+// One row tile is FLOW_TILE_ROWS K rows against four tokens, the mmul's M
+// dimension. The input is (FLOW_TILE_ROWS / 8) mmul row tiles x 4 tokens x 8
+// and its output is two 8-column tiles x 4 tokens x 8 columns.
 static_assert(FLOW_TOKENS == 4, "the stream probe runs four tokens");
-constexpr int32_t kRowInputs = 1024;
+static_assert(FLOW_TILE_ROWS == 64 || FLOW_TILE_ROWS == 256,
+              "stream tiles are one 64-row record or four");
+constexpr int32_t kRowInputs = FLOW_TOKENS * FLOW_TILE_ROWS;
 constexpr int32_t kRowOutputs = 64;
 static_assert(FLOW_ROW_ELEMS == kRowInputs,
-              "a row tile's input is 32 x 4 x 8 elements");
+              "a row tile's input is (rows / 8) x 4 x 8 elements");
 static_assert(FLOW_SLICE_ELEMS == kRowOutputs,
               "a row tile's output is two 8-column tiles x 4 x 8");
+static_assert(FLOW_TILE_BYTES == (FLOW_TILE_ROWS == 64 ? 576 : 2304),
+              "tile bytes must match the q4_0 tile rows");
 
 // Copy a byte range from a 64-byte-aligned block into the carry buffer.
 static inline void flow_copy(uint8_t * restrict dst,
@@ -46,13 +53,72 @@ static inline void flow_copy(uint8_t * restrict dst,
     }
 }
 
-// One complete 256x16 Q4_0 transport tile against one row tile of input. The
+// One 64x16 Q4_0 record pair: two 288 B records, one per 8-column half. This
+// is the single-record form of q4_0::unpack_mmul, kept local to the probe.
+static inline void flow_tile_64(float * restrict slice,
+                                const uint8_t * restrict packed,
+                                const bfloat16 * restrict inputs) {
+    using namespace spiral::quants;
+    using namespace spiral::quants::q4_0;
+    constexpr int kTilesPerBlock = kBlockRows / kMmulWeightsRows;
+    using InputVec = aie::vector<bfloat16, kMmulInputsElems>;
+    using OutputVec = aie::vector<float, kMmulOutputsElems>;
+
+    const uint8_t *scales0 = packed;
+    const uint8_t *payloads0 = packed + kPackedScalesPerRecordBytes;
+    const uint8_t *scales1 = packed + kPackedRecordBytes;
+    const uint8_t *payloads1 = scales1 + kPackedScalesPerRecordBytes;
+
+    auto *output_tiles = reinterpret_cast<OutputVec *>(slice);
+    const auto *input_tiles = reinterpret_cast<const InputVec *>(inputs);
+
+    MMUL accumulator0(*output_tiles);
+    MMUL accumulator1(*(output_tiles + 1));
+
+    aie::vector<bfloat16, 32> hi32;
+    aie::vector<bfloat16, 32> lo32;
+    split_fp16x32_exact(scales0, scales1, hi32, lo32);
+
+#pragma unroll
+    for (int block = 0; block < kBlocksPerRecord; ++block) {
+        aie::vector<bfloat16, kMmulWeightsElems> hi0;
+        aie::vector<bfloat16, kMmulWeightsElems> lo0;
+        aie::vector<bfloat16, kMmulWeightsElems> hi1;
+        aie::vector<bfloat16, kMmulWeightsElems> lo1;
+        detail::expand_scale64(hi32, block, hi0);
+        detail::expand_scale64(lo32, block, lo0);
+        detail::expand_scale64(hi32, kBlocksPerRecord + block, hi1);
+        detail::expand_scale64(lo32, kBlocksPerRecord + block, lo1);
+
+#pragma unroll
+        for (int tile_index = 0; tile_index < kTilesPerBlock; ++tile_index) {
+            const int absolute_tile =
+                block * kTilesPerBlock + tile_index;
+            const InputVec &inputs_tile = input_tiles[absolute_tile];
+            mmul_weights_tile(
+                accumulator0, inputs_tile,
+                detail::dequantize_tile(payloads0, block, tile_index, hi0, lo0));
+            mmul_weights_tile(
+                accumulator1, inputs_tile,
+                detail::dequantize_tile(payloads1, block, tile_index, hi1, lo1));
+        }
+    }
+
+    *output_tiles = accumulator0.template to_vector<float>();
+    *(output_tiles + 1) = accumulator1.template to_vector<float>();
+}
+
+// One complete Q4_0 weight tile against one row tile of input. The
 // accumulator is the destination slice, so consecutive row bands add up in
 // place; flow_zero clears it once per col band.
 static inline void flow_tile(float * restrict slice,
                              const uint8_t * restrict packed,
                              const bfloat16 * restrict inputs) {
+#if FLOW_TILE_ROWS == 64
+    flow_tile_64(slice, packed, inputs);
+#else
     spiral::quants::q4_0::unpack_mmul<256, 16>(packed, inputs, slice);
+#endif
 }
 
 // Drain one L1 stream block. Tiles fully inside the block are taken in place;

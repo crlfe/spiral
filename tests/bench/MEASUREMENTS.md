@@ -413,6 +413,28 @@ weight GB/s, 2026-12-03, same settings, one hot batch; Tctl 60.9-64.4 C, fans
 The fixed max removes the per-shape input capacity and the need to make
 `row_tiles` dynamic; production can fix it at 8.
 
+### 64x16 stream
+
+`--tile-rows 64` uses one 64-row record pair (576 B) per weight tile and eight
+64-row input bands per 4 KiB object. Measured 2026-12-03, `--reps 8`, warmup 5,
+20 iterations; Tctl about 77-97 C, fans 2600-3300 RPM. Useful weight GB/s:
+
+| shape      | 256x16 | 64x16 | 64x16 chain |
+| :--------- | -----: | ----: | ----------: |
+| 512x2048   |   10.2 |  15.7 |           8 |
+| 704x2816   |   19.2 |  21.6 |           8 |
+| 1536x12288 |   42.7 |  45.7 |           8 |
+| 12288x1536 |   48.5 |  49.7 |           8 |
+| 5376x21504 |   48.9 |  55.6 |           4 |
+| 21504x5376 |   48.5 |  56.9 |           8 |
+
+The path wins in every measured shape, including the row-exact ones. On
+704x2816 the planner picks `L=8` and still pads to 1024 rows; forcing `L=4`
+gives 768 padded rows but drops to 20.4 GB/s. The 512x2048 row is
+overhead-bound and noisy. `64x32` is not implemented; the offline comparison
+says it has identical padding to `64x16`, so its only advantage would be half
+the tile count at twice the tile size.
+
 The stream kernel adds 768 B of `.text`; the `unpack_mmul` body is 3200 B and
 the whole compute-tile program is 6368-6432 B (38.9-39.3% of the 16 KiB program memory).
 The stack frame is 2752 B; L1 is 31,016 B and the MemTile estimate 40,960 B.

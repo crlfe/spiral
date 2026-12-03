@@ -24,6 +24,7 @@ Measured bandwidth is in [`../MEASUREMENTS.md`](../MEASUREMENTS.md).
 | `flow_stream.cc` | stream block drain, carry, real Q4_0 mmul       |
 | `flow_reduce.cc` | float32 cascade pass                            |
 | `flow_write.cc`  | round the band and store bf16                   |
+| `tile_sizes.py`  | target-model 256x16/64x16/64x32 comparison      |
 | `sizes.md`       | artifact and format reference                   |
 
 Each external function lives in its own `.cc`: aiecc compiles the whole source
@@ -323,41 +324,63 @@ The run checks the band against a NumPy Q4_0 reference built from the same
 repack. The output is bf16, so the comparison uses a 1% relative tolerance;
 the measured worst case is about 0.5% of the peak.
 
-## 64x16 tiles with the current buffers
+## 64x16 weights (`--tile-rows 64`)
 
-A 64x16 bf16 tile is 2048 B. The current 8192 B weight transport buffer holds
-four of them, and the 4096 B input buffer holds 8 tokens x 256 rows, which is
-four 64-row bands. All L1 and L2 sizes and depths stay the same.
+The 64-row path packs one 64x16 record pair per weight tile: two 288 B records,
+576 B total. It uses `row_tiles = 8` by default, so one 4 KiB input object
+covers eight 64-row bands. The planner uses a `64 * L` row quantum and packs
+the same per-band live tiles as the 256-row path. The stream kernel has a local
+`flow_tile_64` that dequantizes one record pair; the production header and the
+256-row transport are unchanged.
 
-Formats with a 256-element superblock (`QK = 256`) cannot be tiled at 64 rows,
+Formats with a 256-element superblock (`QK = 256`) cannot use 64-row tiles
 because their block spans the whole tile height. The 32- and 64-element formats
-(`q4_0`, `q8_0`, `iq4_nl`, `q2_0`) can. See [`sizes.md`](sizes.md).
+(`q4_0`, `q8_0`, `iq4_nl`, `q2_0`) can.
 
-With four tiles packed per object, the transport object still covers 256 rows
-x 16 cols, so the DMA object size and rate do not change. What changes is the
-kernel: one 256-row call becomes four 64-row calls per object, so the per-call
-setup is paid four times.
+Measured on 2026-12-03, same settings as the 256-row table, useful weight GB/s:
 
-The padding effect depends on whether a fill may move fewer than four tiles:
+| shape      | 256x16 | 64x16 | notes                                         |
+| :--------- | -----: | ----: | :-------------------------------------------- |
+| 512x2048   |   10.2 |  15.7 | finer chain uses all groups                   |
+| 704x2816   |   19.2 |  21.6 | `L=8`; `L=4` keeps 768 rows but drops to 20.4 |
+| 1536x12288 |   42.7 |  45.7 | row-exact, still faster                       |
+| 12288x1536 |   48.5 |  49.7 | row-exact, near tie                           |
+| 5376x21504 |   48.9 |  55.6 | row padding removed                           |
+| 21504x5376 |   48.5 |  56.9 | row and column exact                          |
 
-- If every fill moves a whole 8192 B object, the transport row quantum stays
-  256 rows. Row padding, column padding and the planner's result are unchanged;
-  the 64x16 tile buys only the finer kernel, at four times the call overhead.
-- If a fill may move any whole number of 2048 B tiles into the 8192 B buffer,
-  the row quantum becomes 64 rows and the row side of the padding shrinks:
+The 64-row path is a real win for the small and wide shapes. It is not a loss
+on the exact-row shapes; the earlier bf16 object-size model overstated the
+benefit because it ignored the planner's chain and block-rounding costs. The
+262144-column head is not measured here: at the default band it needs 64
+column bands, over the host submission limit, so it stays on the 256-row path.
+`64x32` is not implemented; the theoretical comparison says it has identical
+padding to `64x16`, so it would only be a tile-count/object-size experiment.
 
-| shape      | 256x16: `L`, padded | 64x16: `L`, padded | weight MB/pass |
-| :--------- | :------------------ | :----------------- | -------------: |
-| 512x2048   | 2, 512x8192         | 8, 512x2048        |     8.4 -> 2.1 |
-| 704x2816   | 4, 1024x4096        | 4, 768x4096        |     8.4 -> 6.3 |
-| 1536x12288 | 1, 1536x16384       | 4, 1536x12288      |   50.3 -> 37.8 |
-| 12288x1536 | 8, 12288x2048       | 8, 12288x2048      |   50.3 -> 50.3 |
+## Tile-size comparison (`tile_sizes.py`)
 
-The second case never makes the weight object smaller than one 64x16 tile
-(2048 B), so the DMA rate does not collapse the way a per-tile 2 KiB transport
-would. The costs are more fills per band, a per-group tile count in the config,
-a 64-row repack variant for the formats that allow it, and the four-times
-kernel-call overhead.
+`tile_sizes.py` parses the target matmuls in [`sizes.md`](sizes.md), restricts
+64-row tiles to formats with a block of at most 64 rows, and compares padded
+weight bytes, tile counts, and mean tile sizes for `256x16`, `64x16`, and
+`64x32`. It uses the current planner's chain length so the comparison isolates
+tile geometry. It is offline and needs no NPU.
+
+The result is clear about the choice:
+
+- On the 64-row-compatible targets, `64x16` and `64x32` have **identical
+  padded weight bytes**. The target column dimensions are multiples of 64, so
+  neither shape pays column padding.
+- `64x32` has **2x fewer tiles** and **2x larger mean tile bytes** than
+  `64x16`. That is a dataflow/kernel-overhead tradeoff, not a padding win.
+- `256x16` pads by 1.45x on the row-padded 26B tensors and 1.05x on
+  5376x21504; 64-row tiles reduce those to 1.09x and 1.00x. Overall the
+  exact 31B head dominates the total, so the aggregate is 1.009x for 256x16
+  against 1.001x for either 64-row shape.
+
+So padding argues for a 64-row tile, but does not choose between `64x16` and
+`64x32`. `64x16` is the smaller change to the existing 16-column transport and
+single-tile kernel; `64x32` is the lower-tile-count option and matches the
+faster fused compute probe. The script is the reference for the traffic side;
+the compute/dataflow decision still needs the probe.
 
 ## Usage
 
@@ -369,7 +392,12 @@ python tests/bench/tile/flow.py --compile       # build only
 python tests/bench/tile/flow.py --mlir out.mlir # emit the design MLIR
 python tests/bench/tile/flow.py --rows 1536 --cols 12288 --reps 4
 python tests/bench/tile/flow.py --rows 704 --cols 2816 --reduce-mask 0x7F
+python tests/bench/tile/flow.py --tile-rows 64 --rows 704 --cols 2816
+python tests/bench/tile/tile_sizes.py   # offline tile-size comparison
 ```
+
+`--tile-rows 64` uses 576 B weight tiles, an 8-row-tile input object, and 4 KiB
+of input; the 256-row path keeps its 2304 B tiles and 4 KiB input object.
 
 `--warmup` and `--iters` control the timed calls, `--reps` the sequence repeats
 per call. `--no-cache` bypasses the aiecc build cache. The 262144-column head

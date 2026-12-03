@@ -227,7 +227,7 @@ def plan_shape(rows, cols, band_elems, tokens):
     """
     best = None
     for chain in UNIFORM_CHAINS:
-        rows_per_group = 256 * chain
+        rows_per_group = tile_rows * chain
         row_bands = -(-rows // rows_per_group)
         cols_per_band = band_cols(band_elems, tokens, chain)
         col_bands = -(-cols // cols_per_band)
@@ -246,11 +246,11 @@ def plan_shape(rows, cols, band_elems, tokens):
     )
 
 
-def plan_stream(rows, cols, band_elems, tokens):
+def plan_stream(rows, cols, band_elems, tokens, tile_rows=256):
     """Pick the stream chain length.
 
     The host packs only the active columns, so the chain length changes the
-    row quantum (`256 * chain`) and the column-band width, not the packed
+    row quantum (`tile_rows * chain`) and the column-band width, not the packed
     weight bytes for a fixed row count. A wide shape packs only the live
     tiles in its last band, so there is no column padding. Estimate the pass
     as the larger of the per-compute tile work and the weight stream, then
@@ -268,7 +268,7 @@ def plan_stream(rows, cols, band_elems, tokens):
     for chain in UNIFORM_CHAINS:
         cols_per_band = band_cols(band_elems, tokens, chain)
         col_bands = -(-cols // cols_per_band)
-        rows_per_group = 256 * chain
+        rows_per_group = tile_rows * chain
         row_bands = -(-rows // rows_per_group)
         padded_rows = row_bands * rows_per_group
         band_tiles = sum(
@@ -365,6 +365,7 @@ def program(
     reps: iron.CompileTime[np.int32],
     row_bands: iron.CompileTime[np.int32],
     row_tiles: iron.CompileTime[np.int32],
+    tile_rows: iron.CompileTime[np.int32],
     col_bands: iron.CompileTime[np.int32],
     col_tiles: iron.CompileTime[np.int32],
     reduce_mask: iron.CompileTime[np.int32],
@@ -386,6 +387,7 @@ def program(
     reps = int(reps)
     row_bands = int(row_bands)
     row_tiles = int(row_tiles)
+    tile_rows = int(tile_rows)
     col_bands = int(col_bands)
     col_tiles = int(col_tiles)
     reduce_mask = int(reduce_mask)
@@ -398,6 +400,10 @@ def program(
         raise ValueError(f"row_bands must be >= 1, got {row_bands}")
     if row_tiles < 1:
         raise ValueError(f"row_tiles must be >= 1, got {row_tiles}")
+    if tile_rows not in (64, 256):
+        raise ValueError(f"tile_rows must be 64 or 256, got {tile_rows}")
+    if not weight_stream and tile_rows != 256:
+        raise ValueError("the tiled path uses 256-row weight tiles")
     if not weight_stream and row_tiles != 1:
         raise ValueError("the tiled path uses one row tile per acquire")
     if col_bands < 1:
@@ -453,6 +459,12 @@ def program(
     group_output_elems = COMPUTES_PER_GROUP * output_elems
 
     if weight_stream:
+        expected_tile_bytes = 576 if tile_rows == 64 else 2304
+        if stream_tile_bytes != expected_tile_bytes:
+            raise ValueError(
+                f"stream_tile_bytes {stream_tile_bytes} does not match "
+                f"{tile_rows}-row tiles ({expected_tile_bytes})"
+            )
         if stream_tile_bytes % 64:
             raise ValueError(
                 f"stream_tile_bytes {stream_tile_bytes} is not a 64-byte multiple"
@@ -466,11 +478,11 @@ def program(
             raise ValueError(
                 "stream_block_bytes must keep block_words <= 1023"
             )
-        tokens = input_elems // (row_tiles * 256)
-        if input_elems != row_tiles * tokens * 256:
+        tokens = input_elems // (row_tiles * tile_rows)
+        if input_elems != row_tiles * tokens * tile_rows:
             raise ValueError(
                 f"input_bytes {input_bytes} is not "
-                f"{row_tiles} row tiles x {tokens} tokens x 256"
+                f"{row_tiles} row tiles x {tokens} tokens x {tile_rows}"
             )
         lengths = chain_lengths(reduce_mask)
         if len(set(lengths)) != 1:
@@ -633,7 +645,8 @@ def program(
                 f"-DFLOW_BLOCK_BYTES={stream_block_bytes}",
                 f"-DFLOW_SLICE_ELEMS={slice_elems}",
                 f"-DFLOW_TOKENS={tokens}",
-                f"-DFLOW_ROW_ELEMS={tokens * 256}",
+                f"-DFLOW_TILE_ROWS={tile_rows}",
+                f"-DFLOW_ROW_ELEMS={tokens * tile_rows}",
             ],
         )
     else:
@@ -965,23 +978,24 @@ def program(
 
 
 def build_stream_case(row_bands, row_tiles, col_bands, band_elems, tokens,
-                      chain, group_cols, group_col_tiles, group_blocks,
-                      weight_prefix, l2_words, block_words, tile_bytes,
-                      block_bytes, total_stream_words, cols=None,
+                      tile_rows, chain, group_cols, group_col_tiles,
+                      group_blocks, weight_prefix, l2_words, block_words,
+                      tile_bytes, block_bytes, total_stream_words, cols=None,
                       col_start=0, seed=1):
     """Pack real Q4_0 weights, the mmul input order and the reference.
 
     Returns the stream words, the per-group input objects and the f32 band
     reference. A group's chain position owns a row chunk; its column group is
-    `group // chain`. The stream keeps the production repack: a 256x16
-    transport tile is the canonical 2304 B Q4_0 tile. One input object holds
-    `row_tiles` row bands of one group's chunk. Multi-band shapes pack only
-    the live tiles in each band and take `cols` as the actual width.
+    `group // chain`. The host repacks the canonical 256x16 transport tiles,
+    then takes 256-row tiles whole or extracts one 64-row record pair. One
+    input object holds `row_tiles` row bands of one group's chunk. Multi-band
+    shapes pack only the live tiles in each band and take `cols` as the actual
+    width.
     """
     if tokens % 4:
         raise ValueError("the mmul consumes four tokens at a time")
     token_groups = tokens // 4
-    row_elems = tokens * 256
+    row_elems = tokens * tile_rows
     input_elems = row_tiles * row_elems
     n_input_objects = -(-row_bands // row_tiles)
     quants_tests = SRC_ROOT / "quants" / "tests"
@@ -990,7 +1004,7 @@ def build_stream_case(row_bands, row_tiles, col_bands, band_elems, tokens,
     import common as qcommon
 
     fmt = qcommon.load_format("q4_0")
-    eff_rows = chain * row_bands * 256
+    eff_rows = chain * row_bands * tile_rows
     if cols is None:
         repack_cols = max(
             (
@@ -1006,27 +1020,52 @@ def build_stream_case(row_bands, row_tiles, col_bands, band_elems, tokens,
         raise ValueError("no active groups for the real stream probe")
     if repack_cols % 64:
         raise ValueError("the stream column count must be a 64 multiple")
+    host_rows = eff_rows
+    if tile_rows == 64:
+        host_rows = -(-eff_rows // 256) * 256
     rng = np.random.default_rng(seed)
     if col_start:
-        full_raw = fmt.make_raw(eff_rows, col_start + repack_cols, rng)
-        per_col = (eff_rows // fmt.BLOCK_ROWS) * fmt.BLOCK_BYTES
+        full_raw = fmt.make_raw(host_rows, col_start + repack_cols, rng)
+        per_col = (host_rows // fmt.BLOCK_ROWS) * fmt.BLOCK_BYTES
         raw = full_raw[
             col_start * per_col : (col_start + repack_cols) * per_col
         ].copy()
     else:
-        raw = fmt.make_raw(eff_rows, repack_cols, rng)
-    stride = (eff_rows // fmt.BLOCK_ROWS) * fmt.BLOCK_BYTES
-    packed = qcommon.repack_host("q4_0", raw, eff_rows, repack_cols, stride)
-    ordered = fmt.reference_weights(raw, eff_rows, repack_cols)
+        raw = fmt.make_raw(host_rows, repack_cols, rng)
+    stride = (host_rows // fmt.BLOCK_ROWS) * fmt.BLOCK_BYTES
+    packed = qcommon.repack_host(
+        "q4_0", raw, host_rows, repack_cols, stride
+    )
+    ordered = fmt.reference_weights(raw, host_rows, repack_cols)
     values = (
         np.asarray(ordered, dtype=np.float32)
-        .reshape(repack_cols // fmt.TILE_COLS, eff_rows, fmt.TILE_COLS)
+        .reshape(repack_cols // fmt.TILE_COLS, host_rows, fmt.TILE_COLS)
         .transpose(1, 0, 2)
-        .reshape(eff_rows, repack_cols)
-    )
+        .reshape(host_rows, repack_cols)
+    )[:eff_rows]
 
-    tiles = packed.reshape(-1, tile_bytes)
     cols_pairs = repack_cols // 16
+    if tile_rows == 256:
+        tiles = packed.reshape(-1, tile_bytes)
+    else:
+        transport = packed.reshape(-1, 2304)
+        rows64 = eff_rows // 64
+        record_bytes = tile_bytes // 2
+        tiles = np.empty((rows64 * cols_pairs, tile_bytes), dtype=np.uint8)
+        for row64 in range(rows64):
+            rows_tile = row64 // 4
+            local_row = row64 % 4
+            for col_pair in range(cols_pairs):
+                source = transport[rows_tile * cols_pairs + col_pair]
+                first = local_row * record_bytes
+                second = (4 + local_row) * record_bytes
+                out = row64 * cols_pairs + col_pair
+                tiles[out, :record_bytes] = source[
+                    first : first + record_bytes
+                ]
+                tiles[out, record_bytes:] = source[
+                    second : second + record_bytes
+                ]
     stream = np.zeros(total_stream_words * 4, dtype=np.uint8)
     band_cols_stream = (GROUPS // chain) * group_cols
     band_words = [
@@ -1084,10 +1123,16 @@ def build_stream_case(row_bands, row_tiles, col_bands, band_elems, tokens,
                 if local_band >= row_bands:
                     continue
                 band = row_start + local_band
-                band_rows = inputs_rows[:, band * 256 : (band + 1) * 256]
+                band_rows = inputs_rows[
+                    :, band * tile_rows : (band + 1) * tile_rows
+                ]
                 for tg in range(token_groups):
-                    for row_tile in range(32):
-                        base = rt * row_elems + tg * 1024 + row_tile * 32
+                    for row_tile in range(tile_rows // 8):
+                        base = (
+                            rt * row_elems
+                            + tg * (tile_rows * 4)
+                            + row_tile * 32
+                        )
                         obj[base : base + 32] = band_rows[
                             tg * 4 : (tg + 1) * 4,
                             row_tile * 8 : (row_tile + 1) * 8,
@@ -1147,6 +1192,7 @@ def report(
     reps,
     row_bands,
     row_tiles,
+    tile_rows,
     col_bands,
     col_tiles,
     reduce_mask,
@@ -1204,7 +1250,7 @@ def report(
         file=sys.stderr,
     )
     if weight_stream:
-        tokens = (input_bytes // 2) // (row_tiles * 256)
+        tokens = (input_bytes // 2) // (row_tiles * tile_rows)
         group_cols = band_elems * COMPUTES_PER_GROUP // tokens
         print(
             f"weight stream      : {stream_tile_bytes} B tiles, "
@@ -1321,8 +1367,13 @@ def main(argv=None):
         "filling whole bf16 tiles",
     )
     parser.add_argument(
-        "--stream-tile-bytes", type=int, default=2304,
-        help="packed weight tile bytes (default: 2304, q4_0)",
+        "--tile-rows", type=int, default=256,
+        help="weight tile rows: 256 (four records) or 64 (one record)",
+    )
+    parser.add_argument(
+        "--stream-tile-bytes", type=int, default=None,
+        help="packed weight tile bytes (default: 2304 for 256 rows, "
+        "576 for 64 rows)",
     )
     parser.add_argument(
         "--stream-block-bytes", type=int, default=2048,
@@ -1338,8 +1389,8 @@ def main(argv=None):
     )
     parser.add_argument(
         "--row-tiles", type=int, default=None,
-        help="row bands per input acquire (default: 2 with "
-        "--weight-stream, else 1)",
+        help="row bands per input acquire (default: 2 for 256-row stream "
+        "tiles, 8 for 64-row stream tiles, else 1)",
     )
     parser.add_argument(
         "--col-bands", type=int, default=1,
@@ -1388,20 +1439,31 @@ def main(argv=None):
     if accum_bytes is None:
         accum_bytes = 8192 if args.weight_stream else 16384
     band_elems = accum_bytes // 4
+    tile_rows = args.tile_rows
+    if tile_rows not in (64, 256):
+        parser.error("--tile-rows must be 64 or 256")
+    if not args.weight_stream and tile_rows != 256:
+        parser.error("--tile-rows 64 is only available with --weight-stream")
+    if args.stream_tile_bytes is None:
+        args.stream_tile_bytes = 576 if tile_rows == 64 else 2304
     row_tiles = args.row_tiles
     if row_tiles is None:
-        row_tiles = 2 if args.weight_stream else 1
+        if args.weight_stream:
+            row_tiles = 8 if tile_rows == 64 else 2
+        else:
+            row_tiles = 1
     if row_tiles < 1:
         parser.error("--row-tiles must be >= 1")
-    tokens = args.input_bytes // (row_tiles * 256 * element_bytes)
-    if args.input_bytes != row_tiles * tokens * 256 * element_bytes:
+    tokens = args.input_bytes // (row_tiles * tile_rows * element_bytes)
+    if args.input_bytes != row_tiles * tokens * tile_rows * element_bytes:
         parser.error(
-            "--input-bytes must be row_tiles * tokens * 256 * 2 bytes"
+            "--input-bytes must be row_tiles * tokens * "
+            f"{tile_rows} * 2 bytes"
         )
     if args.weight_stream and tokens != 4:
         parser.error(
             "--weight-stream uses four tokens; set "
-            "--input-bytes = 2048 * row_tiles"
+            f"--input-bytes = {tile_rows * 4 * 2} * row_tiles"
         )
     if band_elems % (tokens * 16):
         parser.error(
@@ -1422,7 +1484,9 @@ def main(argv=None):
                 (
                     reduce_mask, chain, row_bands, col_bands,
                     padded_rows, cols_per_band,
-                ) = plan_stream(args.rows, args.cols, band_elems, tokens)
+                ) = plan_stream(
+                    args.rows, args.cols, band_elems, tokens, tile_rows
+                )
             else:
                 lengths = chain_lengths(reduce_mask)
                 if len(set(lengths)) != 1:
@@ -1431,7 +1495,7 @@ def main(argv=None):
                         f"{reduce_mask:#09b} gives {lengths}"
                     )
                 chain = lengths[0]
-                rows_per_group = 256 * chain
+                rows_per_group = tile_rows * chain
                 row_bands = -(-args.rows // rows_per_group)
                 cols_per_band = band_cols(band_elems, tokens, chain)
                 col_bands = -(-args.cols // cols_per_band)
@@ -1496,6 +1560,7 @@ def main(argv=None):
         "reps": args.reps,
         "row_bands": row_bands,
         "row_tiles": row_tiles,
+        "tile_rows": tile_rows,
         "col_bands": col_bands,
         "col_tiles": col_tiles,
         "reduce_mask": reduce_mask,
@@ -1572,6 +1637,7 @@ def main(argv=None):
             col_bands,
             band_elems,
             tokens,
+            tile_rows,
             chain,
             group_cols,
             group_col_tiles_main,
@@ -1636,7 +1702,7 @@ def main(argv=None):
         if effective is not None:
             useful_weight_bytes = args.reps * (
                 args.rows * args.cols
-            ) * args.stream_tile_bytes // (256 * 16)
+            ) * args.stream_tile_bytes // (tile_rows * 16)
         else:
             useful_weight_bytes = weight_bytes
     else:
