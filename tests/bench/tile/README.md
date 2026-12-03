@@ -291,13 +291,13 @@ but replaces the 8192 B bf16 weight object with a byte stream:
   least-padding, lowest-parallelism option. Because the objective is time, the
   planner may accept row padding for more active groups: 704 x 2816 picks
   `L = 4` and pads 704 rows to 1024, while `--reduce-mask 0` keeps 768.
-- The planner may use more than one column band. A shape wider than one band
-  packs each additional band in full, so the last band is padded to the band
-  width and the estimate includes that padding. This admits the 21504-column
-  FFN and the 262144-column head (16 bands at the default band, 8 with a
-  16 KiB band) as well as the four shapes above. For those four it picks
-  `L = 2` on 512 x 2048, `L = 4` on 704 x 2816, `L = 8` on 12288 x 1536, and
-  `L = 1` on 1536 x 12288.
+- The planner may use more than one column band. Each band carries only its
+  live 64-column tiles, so a partial last band has no column padding. This
+  admits the 21504-column FFN and the 262144-column head (16 bands at the
+  default band, 8 with a 16 KiB band) as well as the four shapes above. The
+  current planner picks `L = 2` on 512 x 2048, `L = 4` on 704 x 2816,
+  `L = 8` on 12288 x 1536, `L = 2` on 1536 x 12288, `L = 2` on 5376 x 21504,
+  and `L = 4` on 21504 x 5376.
 - The aiecc build passes `--reclaim-runtime-bds`, so a stream with many column
   bands reuses the shim buffer descriptors instead of running out.
 - A single submission is limited to nine column bands (216 awaited transfers);
@@ -438,9 +438,9 @@ The current flow implements the simple configuration:
   every shape; only the chain length is planned. The stream band is 2048
   elements (32 col tiles at four tokens); the tiled path keeps 4096 (32 col
   tiles at eight tokens).
-- **Full column bands.** Multi-band shapes pack full column bands; the last
-  band is padded to the band width, so its tail moves and drains padded
-  columns.
+- **Full output band.** Weights pack only the live tiles in each column band,
+  but the output accumulator and drain still cover the full band; a partial
+  band writes and moves its zero tail.
 - **Compile-time mask.** The mask decides which groups the host drains, so a new
   mask is a rebuild.
 - **Tail input object.** The `row_tail` object is a full `row_tiles` wide, so
