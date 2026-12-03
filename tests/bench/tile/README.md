@@ -294,14 +294,18 @@ but replaces the 8192 B bf16 weight object with a byte stream:
 - The planner may use more than one column band. A shape wider than one band
   packs each additional band in full, so the last band is padded to the band
   width and the estimate includes that padding. This admits the 21504-column
-  FFN and the 262144-column head (16 bands at `L = 1`) as well as the four
-  shapes above. For those four it picks `L = 2` on 512 x 2048, `L = 4` on
-  704 x 2816, `L = 8` on 12288 x 1536, and `L = 1` on 1536 x 12288.
+  FFN and the 262144-column head (16 bands at the default band, 8 with a
+  16 KiB band) as well as the four shapes above. For those four it picks
+  `L = 2` on 512 x 2048, `L = 4` on 704 x 2816, `L = 8` on 12288 x 1536, and
+  `L = 1` on 1536 x 12288.
 - The aiecc build passes `--reclaim-runtime-bds`, so a stream with many column
   bands reuses the shim buffer descriptors instead of running out.
 - A single submission is limited to nine column bands (216 awaited transfers);
-  ten bands (240) TDR the NPU. Wider matrices are run as separate
-  `--cols`/`--col-start` chunks of at most nine bands.
+  ten bands (240) TDR the NPU. A 16 KiB accumulator halves the band count, so
+  the 262144 head fits in eight bands; wider matrices use separate
+  `--cols`/`--col-start` chunks of at most nine bands. The 16 KiB band is for
+  the head: on the 21504 shapes it removes padding but loses parallelism,
+  falling to about 40 GB/s useful against 47 GB/s at 8 KiB.
 - `--row-tiles` (default 2 for the stream, 1 for the tiled toy) sets how many
   256-row row bands one input acquire covers. At four tokens and two row tiles
   the object is `2 * 4 * 256 * 2 = 4096 B`, the same input buffer and L1 as the
@@ -368,13 +372,54 @@ python tests/bench/tile/flow.py --rows 704 --cols 2816 --reduce-mask 0x7F
 ```
 
 `--warmup` and `--iters` control the timed calls, `--reps` the sequence repeats
-per call. `--no-cache` bypasses the aiecc build cache. A matrix wider than the
-nine-band submission limit is split with `--cols` and `--col-start`; the
-262144-column head is two `--cols 131072` chunks at offsets 0 and 131072. The
-default has `--col-tiles 1`, so the smoke run treats the whole band as one toy tile;
+per call. `--no-cache` bypasses the aiecc build cache. The 262144-column head
+fits in one eight-band dispatch with `--accum-bytes 16384`; at the default band
+it is two `--cols 131072` chunks at `--col-start` 0 and 131072. The default has
+`--col-tiles 1`, so the smoke run treats the whole band as one toy tile;
 `--rows`/`--cols` sets the real 16-col tiles: 32 for both paths, from eight
 tokens over the 4096-element tiled band and four tokens over the 2048-element
 stream band.
+
+## Reconfiguration boundary and benchmark scope
+
+Production avoids reprogramming the NPU or its ObjectFifos per shape; a
+reconfiguration costs about 3 ms. The intended production host generates
+ctrlcode at runtime and drives DMA sizes and strides from the shape. This
+probe deliberately keeps the host static: it builds one design per shape with
+exact buffers, so it can measure the kernel/dataflow without paying host
+ctrlcode or reconfiguration costs. The table separates the two models.
+
+| item                                          | production target                | this probe              |
+| :-------------------------------------------- | :------------------------------- | :---------------------- |
+| topology and ObjectFifo depths                | fixed                            | fixed                   |
+| buffer capacities, band size                  | fixed per model                  | exact per shape         |
+| reduce mask / chain `L`                       | runtime ctrlcode                 | `CompileTime` per shape |
+| `row_tiles`                                   | runtime DMA length/stride + loop | `CompileTime` per shape |
+| `col_bands`, `stream_cols`, taps              | runtime ctrlcode                 | host build per shape    |
+| `row_bands`, `full_groups`, `row_tail`, mode  | runtime config                   | runtime config          |
+| `col_tiles`, `tile_bytes`, blocks             | runtime config                   | runtime config          |
+| weights, inputs, outputs, `col_start`         | runtime data                     | runtime data            |
+
+What the numbers mean: each row is NPU kernel/dataflow time for one static
+design per shape. Host ctrlcode generation, the 3 ms reconfiguration, and any
+fixed-max buffer pressure are excluded. Because the probe sizes buffers per
+shape, its L1 footprint is a lower bound; production max-capacity buffers may
+be larger. Treat the planner's per-shape `L` as an upper bound, not as a
+production reconfiguration.
+
+Why not make the probe dynamic: the Python JIT accepts runtime tap
+sizes/strides and runtime conditional transfers with fixed-max buffers
+(`tests/poc/invoke.py --emitc` and `--emitc-if`), but direct `DispatchTime`
+values fail once they enter Python arithmetic, shapes, loops, or worker
+configuration. A dynamic probe would be a separate static-body/max-buffer
+design, not a small annotation change.
+
+Production target: with a fixed 8 KiB band and runtime `L`/`row_tiles`, one
+design covers every measured shape. The 262144-column head is two 8-band
+chunks at 59.5 GB/s useful, better than the 16 KiB single dispatch at 58.7
+GB/s and without a second band signature. Runtime `L` also removes the
+four-mask schedule (`0x00`, `0x55`, `0x77`, `0x7F`) that the static planner
+would otherwise require.
 
 ## Limits
 

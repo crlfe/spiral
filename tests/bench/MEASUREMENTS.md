@@ -295,6 +295,12 @@ were measured 2026-11-30 with the toy marker kernel, before the real mmul
 replaced it, under the earlier 8-token/32-col-tile geometry, `--reps 8`,
 warmup 5, 20 iterations. Tctl 32.5 to 73.6 C, fans 0 RPM.
 
+All streamed rows below use the static host described in
+[`tile/README.md`](tile/README.md) § Reconfiguration boundary and benchmark
+scope: one design per shape with exact buffers. Host ctrlcode generation, the
+~3 ms reconfiguration, and fixed-max buffer pressure are excluded; these are
+NPU kernel/dataflow times, not production end-to-end.
+
 | shape (rows x cols) | active groups | weight MB/pass | total GB/s | useful weight GB/s |
 | :------------------ | ------------: | -------------: | ---------: | -----------------: |
 | 512 x 2048          |             1 |           0.59 |       17.5 |               10.9 |
@@ -357,6 +363,11 @@ iterations; Tctl 38.4-61.2 C, fans 2566-2607 RPM.
 | :------------------ | ----: | --------: | :-------------------- | -------------: | ---------: | -----------------: |
 | 5376 x 21504        |     8 |        11 | 6144 x 22528          |           77.9 |       57.1 |               47.1 |
 | 21504 x 5376        |     8 |         3 | 22528 x 6144          |           77.9 |       57.1 |               47.3 |
+| 5376 x 262144       |     1 |         8 | 5376 x 262144         |          792.7 |       59.1 |               58.7 |
+
+The last row uses `--accum-bytes 16384` (16 KiB accumulator, 8 KiB output), so
+the head fits in eight bands and one dispatch; it was measured 2026-12-03 with
+the same settings, Tctl 41.0-50.6 C, fans 0 RPM.
 
 The 55 GB/s production memory ceiling is 94B q4_0 weights/s (2.078
 weights/cycle per core). The wide shapes reach 47.1-47.3 GB/s useful, or
@@ -367,12 +378,17 @@ the 62 GB/s estimate for 28 KiB weight objects; the gap to useful is the
 two existing 50 MB passes reach 43.2 GB/s useful on 1536 x 12288 and 51.8
 GB/s on 12288 x 1536, so the wide shapes sit between them.
 
-The 31B tied head is 16 bands and exceeds the nine-band submission limit. Run
-as two 8-band chunks with `--col-start 0` and `--col-start 131072`, each chunk
-moves 396.4 MB/pass. The pair measures 52.56 and 54.02 ms per 8-rep call, or
-60.3 and 58.7 GB/s useful. Combined that is 59.5 GB/s useful and 60.1 GB/s
-total, 108% of the 55 GB/s planning ceiling and about 97% of the 62 GB/s
-object-size estimate.
+At the default 8 KiB band the 31B tied head is 16 bands, over the nine-band
+submission limit, so it splits into two 8-band chunks with `--col-start 0` and
+`--col-start 131072`. Those measure 59.5 GB/s useful and 60.1 GB/s total. The
+16 KiB band halves it to eight bands and runs the whole head in one dispatch
+at 58.7/59.1 GB/s, within 2% of the chunked form and without the chunk
+boundary.
+
+The 16 KiB band is shape-specific. It removes all padding on the two 21504
+shapes (65.0 MB/pass) but drops them to 40.6 and 39.3 GB/s useful because the
+larger band leaves fewer active groups. Keep the 8 KiB band for those shapes
+and use 16 KiB for the head.
 
 The stream kernel adds 768 B of `.text`; the `unpack_mmul` body is 3200 B and
 the whole compute-tile program is 6368-6432 B (38.9-39.3% of the 16 KiB program memory).

@@ -8,6 +8,11 @@ chain-end outputs and that non-writers are never drained. It also checks the
 resource picture: which tiles own which streams, how many DMA channels each
 compute tile needs, and how much of its 64 KiB L1 the buffers consume.
 
+The host sequence is built statically per shape so the kernel and dataflow can
+be measured without host ctrlcode generation or a reconfiguration. Production
+is expected to generate equivalent runtime ctrlcode; see `README.md`
+§ Reconfiguration boundary and benchmark scope for the exact split.
+
 With `--weight-stream` the weight path runs the real Q4_0 dequant and mmul on
 each assembled 256x16 tile, against the band's four tokens. The host repacks
 canonical Q4_0 tiles, lays them in the block-major stream and checks the band
