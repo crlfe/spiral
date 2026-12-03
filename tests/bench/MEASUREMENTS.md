@@ -317,9 +317,8 @@ uniform chain splits the rows: group `g` has chain position `g % L` and column
 group `g // L`, and the f32 cascade sums the row chunks. The planner estimates
 a pass as the larger of the per-compute tile work and the weight stream and
 picks the chain that minimises it, with padded rows and then the longer chain
-as tie-breaks. It only considers chains that need one column band;
-multi-column-band packing is not implemented, so the stream is capped at
-16384 columns. `--row-tiles 2` keeps two 256-row
+as tie-breaks. It may pack more than one column band; each band is full, so
+the last band is padded to the band width. `--row-tiles 2` keeps two 256-row
 bands per input object and the full/tail acquires keep the weight rows exact.
 Measured 2026-11-30, `--reps 8`, warmup 5, 20 iterations; Tctl 46.2 to 88.9 C,
 fans reached 2639 RPM. Time is the device average divided by `reps`.
@@ -345,6 +344,35 @@ one column band and is flat at 244.1 us. The two small shapes are near a
 quarter of the peak, where the per-call and cascade overhead dominate; their
 per-compute rate is 0.8-1.3, while the large shapes reach 1.5-1.8
 weights/cycle.
+
+### Multi-column-band Q4_0 shapes
+
+Shapes wider than one band now run as multiple full bands; the last band is
+padded to the band width. The 21504-column examples are the Gemma 4 31B FFN
+pair from [`tile/sizes.md`](tile/sizes.md), which the earlier one-band planner
+rejected. Measured 2026-12-02 in one boot, `--reps 8`, warmup 5, 20
+iterations; Tctl 38.4-61.2 C, fans 2566-2607 RPM.
+
+| shape (rows x cols) | chain | col bands | effective rows x cols | weight MB/pass | total GB/s | useful weight GB/s |
+| :------------------ | ----: | --------: | :-------------------- | -------------: | ---------: | -----------------: |
+| 5376 x 21504        |     8 |        11 | 6144 x 22528          |           77.9 |       57.1 |               47.1 |
+| 21504 x 5376        |     8 |         3 | 22528 x 6144          |           77.9 |       57.1 |               47.3 |
+
+The 55 GB/s production memory ceiling is 94B q4_0 weights/s (2.078
+weights/cycle per core). The wide shapes reach 47.1-47.3 GB/s useful, or
+85-86% of that ceiling and about 90% of the 94B estimate. Total moved bytes
+already run at 57.1 GB/s, above the 55 GB/s planning ceiling and in line with
+the 62 GB/s estimate for 28 KiB weight objects; the gap to useful is the
+19.8% padded traffic (6144 rows vs 5376, 22528 cols vs 21504). For context the
+two existing 50 MB passes reach 43.2 GB/s useful on 1536 x 12288 and 51.8
+GB/s on 12288 x 1536, so the wide shapes sit between them.
+
+The 31B tied head is 16 bands and exceeds the nine-band submission limit. Run
+as two 8-band chunks with `--col-start 0` and `--col-start 131072`, each chunk
+moves 396.4 MB/pass. The pair measures 52.56 and 54.02 ms per 8-rep call, or
+60.3 and 58.7 GB/s useful. Combined that is 59.5 GB/s useful and 60.1 GB/s
+total, 108% of the 55 GB/s planning ceiling and about 97% of the 62 GB/s
+object-size estimate.
 
 The stream kernel adds 768 B of `.text`; the `unpack_mmul` body is 3200 B and
 the whole compute-tile program is 6368-6432 B (38.9-39.3% of the 16 KiB program memory).

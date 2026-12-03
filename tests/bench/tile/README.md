@@ -220,13 +220,14 @@ col_bands = ceil(cols / (16384 / L))
 col_tiles = band_elems / (tokens * 16)
 ```
 
-The band and output object are fixed across shapes, so only `L` is free. When
-`--reduce-mask` is omitted, the planner tries `L = 1, 2, 4, 8` and picks the
-one with the smallest padded weight matrix, breaking ties toward the shorter
-chain. Padded rows are a multiple of `256 L`, padded cols a multiple of
-`16384 / L`; a shape that misses either quantum pays for it in weight traffic.
-The run prints the padded shape it covers, and `--reduce-mask` overrides the
-plan.
+The band and output object are fixed across shapes, so only `L` is free. For
+the tiled path, when `--reduce-mask` is omitted, the planner tries
+`L = 1, 2, 4, 8` and picks the one with the smallest padded weight matrix,
+breaking ties toward the shorter chain. Padded rows are a multiple of
+`256 L`, padded cols a multiple of `16384 / L`; a shape that misses either
+quantum pays for it in weight traffic. The stream planner uses the same band
+geometry but estimates pass time instead; see the stream section. The run
+prints the padded shape it covers, and `--reduce-mask` overrides the plan.
 
 Column padding therefore comes from the `16384/L` quantum, and row padding
 from `256 L`. The planner trades one against the other.
@@ -290,11 +291,17 @@ but replaces the 8192 B bf16 weight object with a byte stream:
   least-padding, lowest-parallelism option. Because the objective is time, the
   planner may accept row padding for more active groups: 704 x 2816 picks
   `L = 4` and pads 704 rows to 1024, while `--reduce-mask 0` keeps 768.
-- The planner only accepts chains whose column band covers the matrix, so the
-  stream needs one column band; multi-column-band packing is not implemented.
-  That caps the stream at 16384 columns (the `L = 1` band). For the target
-  shapes it admits `L = 2` on 512 x 2048, `L = 4` on 704 x 2816, `L = 8` on
-  12288 x 1536, and only `L = 1` on 1536 x 12288.
+- The planner may use more than one column band. A shape wider than one band
+  packs each additional band in full, so the last band is padded to the band
+  width and the estimate includes that padding. This admits the 21504-column
+  FFN and the 262144-column head (16 bands at `L = 1`) as well as the four
+  shapes above. For those four it picks `L = 2` on 512 x 2048, `L = 4` on
+  704 x 2816, `L = 8` on 12288 x 1536, and `L = 1` on 1536 x 12288.
+- The aiecc build passes `--reclaim-runtime-bds`, so a stream with many column
+  bands reuses the shim buffer descriptors instead of running out.
+- A single submission is limited to nine column bands (216 awaited transfers);
+  ten bands (240) TDR the NPU. Wider matrices are run as separate
+  `--cols`/`--col-start` chunks of at most nine bands.
 - `--row-tiles` (default 2 for the stream, 1 for the tiled toy) sets how many
   256-row row bands one input acquire covers. At four tokens and two row tiles
   the object is `2 * 4 * 256 * 2 = 4096 B`, the same input buffer and L1 as the
@@ -361,8 +368,10 @@ python tests/bench/tile/flow.py --rows 704 --cols 2816 --reduce-mask 0x7F
 ```
 
 `--warmup` and `--iters` control the timed calls, `--reps` the sequence repeats
-per call. `--no-cache` bypasses the aiecc build cache. The default has
-`--col-tiles 1`, so the smoke run treats the whole band as one toy tile;
+per call. `--no-cache` bypasses the aiecc build cache. A matrix wider than the
+nine-band submission limit is split with `--cols` and `--col-start`; the
+262144-column head is two `--cols 131072` chunks at offsets 0 and 131072. The
+default has `--col-tiles 1`, so the smoke run treats the whole band as one toy tile;
 `--rows`/`--cols` sets the real 16-col tiles: 32 for both paths, from eight
 tokens over the 4096-element tiled band and four tokens over the 2048-element
 stream band.
@@ -382,8 +391,9 @@ The current flow implements the simple configuration:
   every shape; only the chain length is planned. The stream band is 2048
   elements (32 col tiles at four tokens); the tiled path keeps 4096 (32 col
   tiles at eight tokens).
-- **One column band.** The stream planner rejects chains that need more than
-  one column band; multi-column-band packing is not implemented.
+- **Full column bands.** Multi-band shapes pack full column bands; the last
+  band is padded to the band width, so its tail moves and drains padded
+  columns.
 - **Compile-time mask.** The mask decides which groups the host drains, so a new
   mask is a rebuild.
 - **Tail input object.** The `row_tail` object is a full `row_tiles` wide, so
