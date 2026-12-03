@@ -427,17 +427,33 @@ The fixed max removes the per-shape input capacity and the need to make
 | 12288x1536 |   48.5 |  49.7 |           8 |
 | 5376x21504 |   48.9 |  55.6 |           4 |
 | 21504x5376 |   48.5 |  56.9 |           8 |
+| 2816x1408  |   29.3 |  24.3 |           8 |
+| 2816x2112  |   30.7 |  38.6 |           8 |
+| 2112x2816  |   25.3 |  35.3 |           8 |
 
-The path wins in every measured shape, including the row-exact ones. On
-704x2816 the planner picks `L=8` and still pads to 1024 rows; forcing `L=4`
-gives 768 padded rows but drops to 20.4 GB/s. The 512x2048 row is
-overhead-bound and noisy. `64x32` is not implemented; the offline comparison
-says it has identical padding to `64x16`, so its only advantage would be half
-the tile count at twice the tile size.
+The last three rows are the Gemma 4 26B FFN Q4_0 shapes. The 2112-row shapes
+gain 26-40% because the 256-row quantum pads them to 4096 and 3072 rows and
+64-row tiles cut that to 3072 and 2560. 704x2816 is exact at 64 rows in
+principle, but the planner picks `L=8`, so it pads to 1024 rows at either tile
+shape; its gain comes from tile granularity, not row padding.
+
+The path does not win everywhere. 2816x1408 loses 17%: at 256 rows the chain
+fits the 1408 columns in one band with two row bands, while 64 rows need six,
+and the extra segments cost more than the 16% traffic they save. The 26B head
+is `Q6_K`, so it stays on the 256-row path.
+
+On 704x2816, forcing `L=4` gives 768 padded rows. Its first run was 22.3 GB/s
+against 20.5 for `L=8`, but three interleaved A/B pairs gave overlapping means
+and only a slightly lower `L=4` minimum, so the difference is inside run noise.
+The planner is left unchanged: row padding alone does not decide the chain.
+The 512x2048 row is overhead-bound and noisy. `64x32` is not implemented; the
+offline comparison says it has identical padding to `64x16`, so its only
+advantage would be half the tile count at twice the tile size.
 
 The stream kernel adds 768 B of `.text`; the `unpack_mmul` body is 3200 B and
-the whole compute-tile program is 6368-6432 B (38.9-39.3% of the 16 KiB program memory).
-The stack frame is 2752 B; L1 is 31,016 B and the MemTile estimate 40,960 B.
+the whole compute-tile program is 6368-6432 B (38.9-39.3% of the 16 KiB program
+memory). The stack frame is 2752 B; L1 is 31,016 B and the MemTile estimate
+40,960 B.
 
 ## Program-memory slots
 

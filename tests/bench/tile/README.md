@@ -342,16 +342,23 @@ Measured on 2026-12-03, same settings as the 256-row table, useful weight GB/s:
 | shape      | 256x16 | 64x16 | notes                                         |
 | :--------- | -----: | ----: | :-------------------------------------------- |
 | 512x2048   |   10.2 |  15.7 | finer chain uses all groups                   |
-| 704x2816   |   19.2 |  21.6 | `L=8`; `L=4` keeps 768 rows but drops to 20.4 |
+| 704x2816   |   19.2 |  21.6 | `L=8`; `L=4` within run noise                 |
 | 1536x12288 |   42.7 |  45.7 | row-exact, still faster                       |
 | 12288x1536 |   48.5 |  49.7 | row-exact, near tie                           |
 | 5376x21504 |   48.9 |  55.6 | row padding removed                           |
 | 21504x5376 |   48.5 |  56.9 | row and column exact                          |
+| 2816x1408  |   29.3 |  24.3 | 64 rows need six row bands vs two             |
+| 2816x2112  |   30.7 |  38.6 | 256-row quantum pads rows to 4096             |
+| 2112x2816  |   25.3 |  35.3 | 256-row quantum pads rows to 3072             |
 
-The 64-row path is a real win for the small and wide shapes. It is not a loss
-on the exact-row shapes; the earlier bf16 object-size model overstated the
-benefit because it ignored the planner's chain and block-rounding costs. The
-262144-column head is not measured here: at the default band it needs 64
+The 64-row path wins on most shapes, including the row-exact ones. It loses on
+2816x1408, where the 256-row chain covers 1408 columns in one band with two row
+bands and 64 rows need six; the extra segments cost more than the traffic they
+save. The 26B head is `Q6_K`, so it stays on the 256-row path. The earlier
+bf16 object-size model overstated the benefit because it ignored the planner's
+chain and block-rounding costs.
+
+The 262144-column head is not measured here: at the default band it needs 64
 column bands, over the host submission limit, so it stays on the 256-row path.
 `64x32` is not implemented; the theoretical comparison says it has identical
 padding to `64x16`, so it would only be a tile-count/object-size experiment.
