@@ -394,7 +394,7 @@ ctrlcode or reconfiguration costs. The table separates the two models.
 | topology and ObjectFifo depths                | fixed                            | fixed                   |
 | buffer capacities, band size                  | fixed per model                  | exact per shape         |
 | reduce mask / chain `L`                       | runtime ctrlcode                 | `CompileTime` per shape |
-| `row_tiles`                                   | runtime DMA length/stride + loop | `CompileTime` per shape |
+| `row_tiles`                                   | fixed max 8                      | `CompileTime` per shape |
 | `col_bands`, `stream_cols`, taps              | runtime ctrlcode                 | host build per shape    |
 | `row_bands`, `full_groups`, `row_tail`, mode  | runtime config                   | runtime config          |
 | `col_tiles`, `tile_bytes`, blocks             | runtime config                   | runtime config          |
@@ -414,12 +414,14 @@ values fail once they enter Python arithmetic, shapes, loops, or worker
 configuration. A dynamic probe would be a separate static-body/max-buffer
 design, not a small annotation change.
 
-Production target: with a fixed 8 KiB band and runtime `L`/`row_tiles`, one
-design covers every measured shape. The 262144-column head is two 8-band
-chunks at 59.5 GB/s useful, better than the 16 KiB single dispatch at 58.7
-GB/s and without a second band signature. Runtime `L` also removes the
-four-mask schedule (`0x00`, `0x55`, `0x77`, `0x7F`) that the static planner
-would otherwise require.
+Production target: with a fixed 8 KiB band and a fixed maximum
+`row_tiles = 8` (16 KiB input object), one design covers every measured shape.
+The max object uses 55,592 B of L1 and measured equal or faster than exact
+per-shape buffers, so `row_tiles` does not need to be dynamic. The
+262144-column head is two 8-band chunks at 59.5 GB/s useful, better than the
+16 KiB single dispatch at 58.7 GB/s and without a second band signature.
+Runtime `L` also removes the four-mask schedule (`0x00`, `0x55`, `0x77`,
+`0x7F`) that the static planner would otherwise require.
 
 ## Limits
 

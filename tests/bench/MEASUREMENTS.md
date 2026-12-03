@@ -390,6 +390,26 @@ shapes (65.0 MB/pass) but drops them to 40.6 and 39.3 GB/s useful because the
 larger band leaves fewer active groups. Keep the 8 KiB band for those shapes
 and use 16 KiB for the head.
 
+### Fixed-max input object
+
+The probe sizes `row_tiles` and `input_bytes` per shape. A fixed
+`row_tiles = 8` with a 16 KiB input object uses 55,592 B of L1 (2.75 KiB stack)
+and measured equal or faster than the exact-size object in paired runs. Useful
+weight GB/s, 2026-12-03, same settings, one hot batch; Tctl 60.9-64.4 C, fans
+2616-4227 RPM:
+
+| shape        | exact | max `row_tiles=8` |
+| :----------- | ----: | ----------------: |
+| 512 x 2048   |  10.4 |              10.9 |
+| 704 x 2816   |  17.6 |              17.7 |
+| 1536 x 12288 |  42.6 |              43.2 |
+| 12288 x 1536 |  52.9 |              53.8 |
+| head chunk 0 |  54.9 |              58.4 |
+| head chunk 1 |  58.6 |              59.5 |
+
+The fixed max removes the per-shape input capacity and the need to make
+`row_tiles` dynamic; production can fix it at 8.
+
 The stream kernel adds 768 B of `.text`; the `unpack_mmul` body is 3200 B and
 the whole compute-tile program is 6368-6432 B (38.9-39.3% of the 16 KiB program memory).
 The stack frame is 2752 B; L1 is 31,016 B and the MemTile estimate 40,960 B.
