@@ -171,6 +171,24 @@ Prefill aggregate falls from ~256 t/s for one sequence to ~124 t/s for multiple
 sequences. The four-row limit is the current design; npl 8/16 would re-stream
 weights once per four rows and are not measured.
 
+#### Q4_0 64-row vs 256-row tile A/B
+
+Same llama.cpp checkout and model, with two builds: 256-row Q4_0 from
+`a057c65` (`build-spiral-256`) and 64-row Q4_0 from `3530f52` (`build-spiral`).
+`npp 64 -ntg 128`, separate prompts, three interleaved pairs per npl, one fresh
+process per run; 2026-12-04, Tctl 51-59 C, fans 3.1-3.6k RPM, no AMD-Vi
+faults. Means of the three runs:
+
+|  npl | 256 S_TG t/s | 64 S_TG t/s | delta | 256 S_PP t/s | 64 S_PP t/s | delta |
+| ---: | -----------: | ----------: | ----: | -----------: | ----------: | ----: |
+|    1 |        15.13 |       14.41 | -4.7% |          249 |         234 | -6.1% |
+|    4 |        56.20 |       53.55 | -4.7% |          121 |         113 | -7.2% |
+
+The 64-row tile costs about 5% decode and 6-7% prefill on E2B, where every
+Q4_0 K is a 256 multiple. It is still required for the 704- and 2112-row 26B
+tensors. A build-time tile profile would recover the E2B 5% without losing the
+26B path; one image with both Q4_0 bodies needs another ~2 KiB.
+
 #### Steady-state 4-slot soak
 
 Same model and command shape, but long enough to plateau: `npp 64`, separate
