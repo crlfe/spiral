@@ -7,12 +7,13 @@ are reported as excluded. The comparison is per full matrix pass: expert
 tensors are counted once, not by routed-token frequency.
 
 For each shape the padded rows/cols, weight bytes, tile count, and tile size
-are computed. The chain length comes from `flow.plan_stream` at the standard
-8 KiB band and four tokens; the same `L` is used for every tile shape so the
-comparison isolates the tile geometry. A tile of R rows and C columns rounds
-the shape up to multiples of R*L and C. The script does not model the kernel
-or DMA schedule; it shows where row/column padding and tile granularity
-differ.
+are computed. The stream packs only live row tiles, so a tile of R rows and C
+columns rounds the shape up to a multiple of R rows and C columns and the
+padded row tail is not moved. The chain length comes from `flow.plan_stream`
+at the standard 8 KiB band and four tokens; it is shown for context but no
+longer changes the packed bytes or tile count, only the number of fills. The
+script does not model the kernel or DMA schedule; it shows where row/column
+padding and tile granularity differ.
 
 usage:
   python tests/bench/tile/tile_sizes.py
@@ -130,17 +131,16 @@ def parse_targets(path, blocks):
     return targets
 
 
-def padded_shape(rows, cols, tile_rows, tile_cols, chain):
-    row_quantum = tile_rows * chain
-    padded_rows = -(-rows // row_quantum) * row_quantum
+def padded_shape(rows, cols, tile_rows, tile_cols):
+    padded_rows = -(-rows // tile_rows) * tile_rows
     padded_cols = -(-cols // tile_cols) * tile_cols
     return padded_rows, padded_cols
 
 
-def tile_stats(rows, cols, fmt, blocks, tile_rows, tile_cols, chain):
+def tile_stats(rows, cols, fmt, blocks, tile_rows, tile_cols):
     block_rows, bytes_per_weight = blocks[fmt]
     padded_rows, padded_cols = padded_shape(
-        rows, cols, tile_rows, tile_cols, chain
+        rows, cols, tile_rows, tile_cols
     )
     useful = rows * cols * bytes_per_weight
     padded = padded_rows * padded_cols * bytes_per_weight
@@ -177,7 +177,7 @@ def print_shape_table(targets, blocks):
         values = {}
         for name, tile_rows, tile_cols in TILES:
             values[name] = tile_stats(
-                height, width, fmt, blocks, tile_rows, tile_cols, chain
+                height, width, fmt, blocks, tile_rows, tile_cols
             )
         shape = f"{height}x{width}"
         print(
@@ -210,10 +210,9 @@ def aggregate(targets, blocks):
     for artifact, _tensor, height, width, fmt in targets:
         if not compatible(fmt, blocks):
             continue
-        chain = flow.plan_stream(height, width, 2048, 4)[1]
         for name, tile_rows, tile_cols in TILES:
             stats = tile_stats(
-                height, width, fmt, blocks, tile_rows, tile_cols, chain
+                height, width, fmt, blocks, tile_rows, tile_cols
             )
             totals[name]["useful"] += stats["useful_bytes"]
             totals[name]["padded"] += stats["padded_bytes"]

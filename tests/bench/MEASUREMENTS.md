@@ -433,11 +433,15 @@ GB/s:
 | 2112x2816  |   25.3 |  36.7 |           8 |
 
 The last three rows are the Gemma 4 26B FFN Q4_0 shapes; 704x2816 is also a
-26B expert tensor. The 64-row path wins on all four once the padded row tail
-is not packed. 704x2816 moves 9.37 MB per call instead of 13.63, and 64x16
-gains 4% over the full-tail layout; 2816x1408 moves 20.19 instead of 22.02 and
-gains 6%, which turns its earlier 17% loss into a win. 2112x2816 gains 12%.
-The 26B head is `Q6_K`, so it stays on the 256-row path.
+26B expert tensor. The 64x16 column uses live-row packing. The 2112-row
+`ffn_down` is exact at 64 rows and rounds to 2304 rows at 256 rows; the
+2816-row tensors are exact at both tile heights, so the 64x16 win there comes
+from tile granularity, not row padding. The 26B head is `Q6_K`, so it stays on
+the 256-row path.
+
+The 256x16 column predates live-row packing, so it is conservative: the
+256-row path now drops the tail too. A clean A/B on 704x2816 gives 451 us with
+the tail and 490 us without, and 2112x2816 is a tie (1059/1061 us).
 
 ### Row-tail packing
 

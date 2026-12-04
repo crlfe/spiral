@@ -356,17 +356,20 @@ Measured on 2026-12-03, same settings as the 256-row table, useful weight GB/s:
 | 5376x21504 |   48.9 |  55.6 | row padding removed                           |
 | 21504x5376 |   48.5 |  56.9 | row and column exact                          |
 | 2816x1408  |   29.3 |  33.7 | row tail dropped; was 24.3 with full tail     |
-| 2816x2112  |   30.7 |  39.6 | 256-row quantum pads rows to 4096             |
-| 2112x2816  |   25.3 |  36.7 | 256-row quantum pads rows to 3072             |
+| 2816x2112  |   30.7 |  39.6 | rows exact at both tile heights               |
+| 2112x2816  |   25.3 |  36.7 | 2112 rows: 2304 at 256, exact at 64           |
 
 The 64-row path now wins on every measured shape. Dropping the row tail moved
 704x2816 from 13.63 MB to 9.37 MB per call and 2816x1408 from 22.02 MB to
-20.19 MB, which turned the latter's earlier loss into a win. The 64-row dequant
-body is 3280 B of `.text` with a 4160 B stack frame; the 256-row `unpack_mmul`
-body in the same build is 3200 B with a 2688 B stack frame, and the stream
-object grows by 12 B. The 26B head is `Q6_K`, so it stays on the 256-row path.
-The earlier bf16 object-size model overstated the benefit because it ignored
-the planner's chain and block-rounding costs.
+20.19 MB, which turned the latter's earlier loss into a win. The 256x16
+column predates live-row packing and is therefore conservative; on 704x2816
+the 256-row path improves by about 8% with the tail dropped (451 vs 490 us),
+and 2112x2816 is a tie. The 64-row dequant body is 3280 B of `.text` with a 4160 B
+stack frame; the 256-row `unpack_mmul` body in the same build is 3200 B with a
+2688 B stack frame, and the stream object grows by 12 B. The 26B head is
+`Q6_K`, so it stays on the 256-row path. The earlier bf16 object-size model
+overstated the benefit because it ignored the planner's chain and
+block-rounding costs.
 
 The 262144-column head is not measured here: at the default band it needs 64
 column bands, over the host submission limit, so it stays on the 256-row path.
@@ -378,20 +381,22 @@ padding to `64x16`, so it would only be a tile-count/object-size experiment.
 `tile_sizes.py` parses the target matmuls in [`sizes.md`](sizes.md), restricts
 64-row tiles to formats with a block of at most 64 rows, and compares padded
 weight bytes, tile counts, and mean tile sizes for `256x16`, `64x16`, and
-`64x32`. It uses the current planner's chain length so the comparison isolates
-tile geometry. It is offline and needs no NPU.
+`64x32`. It models the live-row packing used by the probe, so a tile shape
+rounds up to whole tiles of its own row height and drops the padded tail; the
+planner's chain length is shown for context but no longer changes the packed
+bytes. It is offline and needs no NPU.
 
 The result is clear about the choice:
 
 - On the 64-row-compatible targets, `64x16` and `64x32` have **identical
-  padded weight bytes**. The target column dimensions are multiples of 64, so
-  neither shape pays column padding.
+  padded weight bytes**, and both are **exact**: every target row extent is a
+  multiple of 64 and every column extent a multiple of 64, so the aggregate is
+  1.000x against 0.966 GB useful.
+- `256x16` pads 1.09x on the 704-row and 2112-row 26B tensors (768 and 2304
+  rows); its aggregate is still 1.001x because the 31B head dominates, which
+  is why the aggregate alone hides the small-shape win.
 - `64x32` has **2x fewer tiles** and **2x larger mean tile bytes** than
   `64x16`. That is a dataflow/kernel-overhead tradeoff, not a padding win.
-- `256x16` pads by 1.45x on the row-padded 26B tensors and 1.05x on
-  5376x21504; 64-row tiles reduce those to 1.09x and 1.00x. Overall the
-  exact 31B head dominates the total, so the aggregate is 1.009x for 256x16
-  against 1.001x for either 64-row shape.
 
 So padding argues for a 64-row tile, but does not choose between `64x16` and
 `64x32`. `64x16` is the smaller change to the existing 16-column transport and
