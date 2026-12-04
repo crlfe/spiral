@@ -88,6 +88,19 @@ def _sequence_static(weights_buf, inputs_buf, config_buf, outputs_buf,
     outer_in, inner_in = _factor_bd(design.MAX_INPUT_GROUPS)
 
     tg = iron.TaskGroup()
+    for g in range(design.GROUPS):
+        weights_prods[g].fill(
+            weights_buf,
+            tap=TensorAccessPattern(
+                (design.MAX_WEIGHT_WORDS,),
+                g * group_stride_words,
+                [outer, inner, _COMBINED, _L1_LO],
+                [inner * _L2_WORDS, _L2_WORDS, _L1_LO, 1],
+            ),
+            group=tg,
+            wait=False,
+        )
+
     config_tg = iron.TaskGroup()
     _fill_config(inputs_prod, config_buf, config_tg)
     config_tg.finish()
@@ -117,19 +130,6 @@ def _sequence_static(weights_buf, inputs_buf, config_buf, outputs_buf,
             wait=False,
         )
 
-    for g in range(design.GROUPS):
-        weights_prods[g].fill(
-            weights_buf,
-            tap=TensorAccessPattern(
-                (design.MAX_WEIGHT_WORDS,),
-                g * group_stride_words,
-                [outer, inner, _COMBINED, _L1_LO],
-                [inner * _L2_WORDS, _L2_WORDS, _L1_LO, 1],
-            ),
-            group=tg,
-            wait=False,
-        )
-
     _drain_outputs(outputs_conses, outputs_buf, tg)
     tg.finish()
 
@@ -150,6 +150,22 @@ def _sequence_dynamic(weights_buf, inputs_buf, config_buf, outputs_buf,
     weight_step = arith.constant(i32, _L2_WORDS)
 
     tg = iron.TaskGroup()
+    for g in range(design.GROUPS):
+        offset = arith.muli(arith.constant(i32, g), group_stride_words)
+        for part in (weight0, weight1):
+            weights_prods[g].fill(
+                weights_buf,
+                tap=TensorAccessPattern(
+                    (design.MAX_WEIGHT_WORDS,),
+                    offset,
+                    [as_i64(part), 1, _COMBINED, _L1_LO],
+                    [_L2_WORDS, _L2_WORDS, _L1_LO, 1],
+                ),
+                group=tg,
+                wait=False,
+            )
+            offset = arith.addi(offset, arith.muli(part, weight_step))
+
     config_tg = iron.TaskGroup()
     _fill_config(inputs_prod, config_buf, config_tg)
     config_tg.finish()
@@ -174,22 +190,6 @@ def _sequence_dynamic(weights_buf, inputs_buf, config_buf, outputs_buf,
         # Sum-pass set first; the main loop consumes the second set.
         fill_inputs()
     fill_inputs()
-
-    for g in range(design.GROUPS):
-        offset = arith.muli(arith.constant(i32, g), group_stride_words)
-        for part in (weight0, weight1):
-            weights_prods[g].fill(
-                weights_buf,
-                tap=TensorAccessPattern(
-                    (design.MAX_WEIGHT_WORDS,),
-                    offset,
-                    [as_i64(part), 1, _COMBINED, _L1_LO],
-                    [_L2_WORDS, _L2_WORDS, _L1_LO, 1],
-                ),
-                group=tg,
-                wait=False,
-            )
-            offset = arith.addi(offset, arith.muli(part, weight_step))
 
     _drain_outputs(outputs_conses, outputs_buf, tg)
     tg.finish()

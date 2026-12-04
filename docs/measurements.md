@@ -285,6 +285,20 @@ is still in a host buffer makes llama.cpp's loader choose the host buft and
 never select the Spiral weights buft. Ops whose sources are on another device
 cannot run in the internal fallback and stay rejected.
 
+#### Host sequence ordering
+
+The host sequence now issues the weight fills before the config transaction,
+then fills config and inputs. Same-boot A/B with saved backend libraries, three
+interleaved pairs at `npp 1 -ntg 32 -npl 4`, Tctl 60-65 C, fan ~2.6k RPM:
+
+| ordering                 | S_TG t/s | T_TG s | npp512 S_PP t/s |
+| :----------------------- | -------: | -----: | --------------: |
+| config/input first (old) |    67.82 |  1.946 |          284.82 |
+| weights first            |    68.75 |  1.920 |          289.15 |
+
+That is +1.4% decode and +1.5% prefill. A 32-token greedy completion is
+byte-identical between the two libraries, with no new AMD-Vi faults.
+
 ### Backend fusions and chains
 
 Gemma 4 E2B Q4_0, 64-token greedy, 3 alternating runs, `-n 64`, `temp 0`.
