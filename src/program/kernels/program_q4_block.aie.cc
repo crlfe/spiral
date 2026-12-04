@@ -15,5 +15,5 @@ extern "C" void program_q4_block(const uint8_t* restrict block,
   program_block::run(block, carry, inputs, outputs, state, tile_bytes,
                      row_limit, cols_bands, PROGRAM_TILES_PER_GROUP,
                      PROGRAM_INPUT_ELEMS,
-                     &spiral::quants::q4_0::unpack_mmul<256, 16>);
+                     &spiral::quants::q4_0::unpack_mmul_64<16>);
 }

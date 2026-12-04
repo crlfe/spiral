@@ -108,7 +108,7 @@ spiral::Program program;
 
 spiral::MatmulShape shape;
 shape.format = 2;          // ggml_type: Q4_0 = 2, Q6_K = 14
-shape.weights_rows = 1536; // multiple of 256
+shape.weights_rows = 1536; // multiple of 64 (Q4_0) / 256 (Q6_K)
 shape.weights_cols = 2048; // multiple of 512; max 48 bands per call
 shape.inputs_vecs = 4;     // must match the fixed design
 shape.soft_cap = 0.0f;    // optional tanh softcap; 0 disables it
@@ -210,8 +210,10 @@ chain runs synchronously and does not use the `submit`/`finish` pipeline.
 
 ## Device contract
 
-- 8 groups x 4 compute tiles, 4 input vectors, 256-row tiles, 16-column tiles,
-  8 KiB L1 stream blocks, 32 KiB L2 stream blocks.
+- 8 groups x 4 compute tiles, 4 input vectors, 16-column tiles, 8 KiB L1
+  stream blocks, 32 KiB L2 stream blocks.
+- Q4_0 computes 64-row weight tiles (four per 256-row input step); Q6_K
+  computes 256-row tiles. Input groups stay four 256-row steps.
 - Q4_0 and Q6_K use one block kernel per L1 block: assembly/carry and mmul run in
   the same call. Probe diagnostics keep the split tile path.
 - Tiles wholly contained in one L1 block are read in place; only tiles that

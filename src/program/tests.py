@@ -15,7 +15,7 @@ import design
 import pack
 from run import program
 
-Q4_0_TILE_BYTES = 2304
+Q4_0_TILE_BYTES = 576
 Q6_K_TILE_BYTES = 3392
 
 
@@ -206,7 +206,7 @@ def run_case(rows_steps, cols_bands, tile_bytes, seed=1,
         label = "q4_0" if format == design.FORMAT_Q4_0 else "q6_k"
         print(
             f"{label} rows_steps={rows_steps} cols_bands={cols_bands} "
-            f"tile={tile_bytes} blocks={weights_blocks} "
+            f"tile={case['tile_bytes']} blocks={weights_blocks} "
             f"tiles={total_tiles} max_error={max_error:.6f} "
             f"worst_tolerance={max_ratio:.3f}"
         )

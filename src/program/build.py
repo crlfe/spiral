@@ -81,6 +81,14 @@ PADDED_CASES = (
     ("q4_0_2048x256p512", 8, 1, 256),
 )
 
+# Q4_0 shapes whose K is a 64 but not a 256 multiple: the host pads the
+# canonical repack and the live tile count stops before the padding.
+ROW_CASES = (
+    ("q4_0_704x2816", 704, 2816, 6),
+    ("q4_0_2112x2816", 2112, 2816, 6),
+    ("q4_0_2816x1408", 2816, 1408, 3),
+)
+
 # One contiguous Q6_K head tensor split into band chunks, used to check the
 # wrapper's weight-column and output-column offsets.
 HEAD_GOLDEN = (
@@ -231,6 +239,17 @@ def _emit_golden():
     for name, rows_steps, cols_bands, real_cols in PADDED_CASES:
         case = pack.build_q4_0_case(
             rows_steps, cols_bands, weights_cols_real=real_cols
+        )
+        _write_golden(golden_dir, name, case)
+        entries.append((name, "matmul"))
+
+    for name, rows, real_cols, cols_bands in ROW_CASES:
+        rows_steps = (rows + design.ROWS_STEP - 1) // design.ROWS_STEP
+        case = pack.build_q4_0_case(
+            rows_steps,
+            cols_bands,
+            weights_cols_real=real_cols,
+            weights_rows=rows,
         )
         _write_golden(golden_dir, name, case)
         entries.append((name, "matmul"))

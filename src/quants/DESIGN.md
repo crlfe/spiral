@@ -97,17 +97,17 @@ schedule. Advance the payload pointer only.
 
 ### Bottleneck-to-action guide
 
-| symptom | first action | notes |
-| :-- | :-- | :-- |
-| Lots of `movs`/`add` index arithmetic | pointer increments | biggest copy-loop win |
-| `vldb` followed by five nops | pointer rotation or more unrolling | load result latency is 7 |
-| Scale decode dominates; repack can change | host-precompute or hi/lo layout | Q4_0_hilo vs Q4_0 is the model |
-| Scale decode dominates; repack fixed | accept it or use a named relaxed mode | device fp16 decode is near best |
-| mmul accumulator chain serializes | two-column fusion, static unroll, two accumulators | more accumulators often spill worse |
-| Compiler says "loop not unrolled" | manual unroll or a smaller body | `unroll(full)` can silently fail |
-| Code size is the constraint | roll outer loops, partial unroll | full unroll is a latency/code trade |
-| Memory-bound (bytes/weight) | change repack precision or host layout | scheduling will not help |
-| Relaxed accuracy allowed | single-bf16 scale or bfp16-emulated mmul | must be a named variant |
+| symptom                                   | first action                                       | notes                               |
+| :---------------------------------------- | :------------------------------------------------- | :---------------------------------- |
+| Lots of `movs`/`add` index arithmetic     | pointer increments                                 | biggest copy-loop win               |
+| `vldb` followed by five nops              | pointer rotation or more unrolling                 | load result latency is 7            |
+| Scale decode dominates; repack can change | host-precompute or hi/lo layout                    | Q4_0_hilo vs Q4_0 is the model      |
+| Scale decode dominates; repack fixed      | accept it or use a named relaxed mode              | device fp16 decode is near best     |
+| mmul accumulator chain serializes         | two-column fusion, static unroll, two accumulators | more accumulators often spill worse |
+| Compiler says "loop not unrolled"         | manual unroll or a smaller body                    | `unroll(full)` can silently fail    |
+| Code size is the constraint               | roll outer loops, partial unroll                   | full unroll is a latency/code trade |
+| Memory-bound (bytes/weight)               | change repack precision or host layout             | scheduling will not help            |
+| Relaxed accuracy allowed                  | single-bf16 scale or bfp16-emulated mmul           | must be a named variant             |
 
 For Q6_K/Q6_K_int8/Q8_0 the same actions apply to the `payloads`, `scales` and
 `d` pointers. For IQ4_NL/IQ4_XS keep the codebook in lookup memory and use
@@ -126,6 +126,10 @@ scale/min metadata first.
   post-RA pipeliner reports `II=63, NS=1`; static unrolling is the only
   effective ILP tool there. Do not generalise "the compiler is always good
   enough" from the copy result, or "hand asm is always faster" either.
+- `aie::pipelined_loop` on the Q4_0 64-row tile loop does not pipeline the
+  recurrence, but it stops the full unroll: 1952 B against 3760 B and 288.6
+  against 250.6 cycles/tile. Treat it as a code-size control in the program
+  build, not as an ILP win.
 
 ### ZOL and hand-written assembly facts
 
@@ -433,6 +437,22 @@ tile:    eight records, 2304 bytes
 
 The device decodes both column records' 16 scales into one 32-lane batch with
 the exact exponent-add split. This is the production layout.
+
+The fused kernel has two forms. `unpack_mmul<256, 16>` reads a whole 256-row
+transport tile; `unpack_mmul_64<weights_cols>` reads one 64-row record pair
+(576 bytes: two 288-byte records, one per 8-column half). Production computes
+Q4_0 with the 64-row form and Q6_K with the 256-row form; the transport
+contract below is unchanged because the host extracts the pairs from canonical
+tiles.
+
+The 64-row form keeps its two 32-row blocks unrolled and marks the four 8-row
+tiles with `aie::pipelined_loop`; the recurrence stays unscheduled, but the
+full unroll is gone. That is 1952 B of `.text` and a 704 B stack frame instead
+of 3760 B and 2624 B fully unrolled, at 288.6 against 250.6 cycles/tile in the
+standalone test (64x512, 52 tiles).
+
+Q6_K pipes its two quads per chunk the same way: 307.4 cycles/tile against
+316.1 fully unrolled, and 1360 B less production `.text`.
 
 `q4_0_packed16` uses the same 288-byte record and payload layout with a
 host-packed 16-bit scale code (9-bit fraction). It is near-exact, not bit-exact:

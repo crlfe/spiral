@@ -22,8 +22,10 @@ measured; `Tctl` and fan RPM are the proxy.
    Preserve it unless the change is explicitly a new format.
 3. **Header boundary.** `layout.h` and `repack.h` must compile for the host
    loader without AIE headers. Device-only code belongs in `.aie.h`.
-4. **Program memory.** A compute tile has 16 KiB. Production is ~12.5 KiB
-   (77%). Check `.text` and stack frame for every kernel change.
+4. **Program memory.** A compute tile has 16 KiB. Production is 12976 B
+   (79.2%, 3408 B free) with Q4_0 at 64-row tiles and pipelined Q4_0/Q6_K tile
+   loops. Check `.text` and stack frame for every kernel change; a second Q4_0
+   tile height or a large new kernel still needs the overlay tail.
 5. **Measurement provenance.** A number without a build, a shape and a date is
    not evidence. Production and engine tables live in `docs/measurements.md`;
    standalone bench tables live in `tests/bench/MEASUREMENTS.md`.

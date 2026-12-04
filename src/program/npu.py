@@ -231,10 +231,20 @@ def _make_kernels(production=False):
         source_file=str(Q6_K_BLOCK_SOURCE),
         inline=False,
     )
+    q4_block_flags = [
+        f"-DPROGRAM_BLOCK_BYTES={design.L1_STREAM_BYTES}",
+        f"-DPROGRAM_MAX_TILES={design.MAX_TILES_PER_BLOCK}",
+        f"-DPROGRAM_TILES_PER_GROUP="
+        f"{design.INPUT_GROUP_ROWS * design.TILES_PER_ROW_Q4_0}",
+        f"-DPROGRAM_INPUT_ELEMS="
+        f"{design.TILE_ROWS_Q4_0 * design.INPUTS_VECS}",
+        f"-DPROGRAM_INPUT_GROUP_ROWS={design.INPUT_GROUP_ROWS}",
+        f"-DPROGRAM_OUTPUT_TILE_ELEMS={design.OUTPUT_TILE_ELEMS}",
+    ]
     q4_0_block = ExternalFunction(
         "program_q4_block",
         arg_types=block_args,
-        compile_flags=block_flags,
+        compile_flags=q4_block_flags,
         include_dirs=[str(QUANTS_ROOT), str(KERNEL_DIR)],
         source_file=str(Q4_0_BLOCK_SOURCE),
         inline=False,

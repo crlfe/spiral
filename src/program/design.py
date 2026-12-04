@@ -35,9 +35,10 @@ CARRY_BYTES = 4096
 MAX_WEIGHT_BLOCKS = 128
 MAX_BANDS_PER_CHUNK = 48
 MAX_ROWS_STEPS = 48
-# An 8 KiB block holds fourteen 576-byte Q4_0 tiles; the +1 keeps the attempt
-# that discovers the next prefix. Q6_K stops earlier when the block is done.
-MAX_TILES_PER_BLOCK = 15
+# An 8 KiB block holds at most fifteen 576-byte Q4_0 tiles (only when a large
+# carry leaves room), plus the attempt that copies the next tile prefix. The
+# bound must cover both so one kernel call always finishes a block.
+MAX_TILES_PER_BLOCK = 16
 # Static test path: fixed host buffer for input-group objects.
 MAX_INPUT_GROUPS = 64
 

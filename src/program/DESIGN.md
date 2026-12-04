@@ -33,12 +33,15 @@ Several layers used "fused" for different things, so avoid that word. Use
 `outputs_vecs`; avoid M/N/K.
 
 - **transport tile** — one packed 256-`weights_rows` x 16-`weights_cols` weight
-  tile.
+  tile. This is the host repack/storage unit and does not change with the
+  compute tile height.
+- **weight tile** — one fused compute unit: 64 K rows for Q4_0, 256 for Q6_K.
 - **tile compute** — the per-tile unpack + `aie::mmul<4,8,8>` call.
 - **tile epilogue** — `program_output`: transpose the native mmul tile to
   `[vec][16]`, optionally apply a tanh softcap or GEGLU, store bf16.
 - **weight stream** — concatenated transport tiles for one compute within one
-  run, in `[rows_step][band]` order.
+  run, in `[tile_row][band]` order; `tile_row` is a 64-row Q4_0 tile or a
+  256-row Q6_K tile.
 - **stream drain** — the worker loop that consumes L1 blocks and invokes tile
   compute.
 - **band** — 512 consecutive `weights_cols`, handled by all 32 computes
@@ -53,41 +56,69 @@ It is not a scaffold to extend; the real kernels live here.
 
 ## Locked design
 
-| item | value |
-| :-- | :-- |
-| groups x computes | 8 x 4 = 32 compute tiles |
-| inputs_vecs | 4, zero-padded when fewer rows |
-| weights_rows tile | 256 rows |
-| weights_cols tile | 16 columns (one compute) |
-| band | 512 weights_cols (8 groups x 4 computes x 16) |
-| L1 stream block | 8 KiB |
-| L2 stream block | 32 KiB |
-| carry buffer | 4 KiB (largest tile is Q6_K at 3392 bytes) |
-| weight FIFO depth | 2 per channel |
-| input FIFO depth | 1 (the freed 8 KiB holds the norm weight) |
-| max weights_rows | 12288 (48 rows_steps) |
-| max weights_cols, Q4_0 single tensor | 12288 (24 bands) |
-| max weights_cols, Q6_K output head | 262144 (512 bands) |
-| max host packed tensor | ~333 MB (Q6_K head; raw golden ~315 MB) |
-| host weight BO | reusable per-run chunk streams, 32 MiB at 128 blocks (`host_only`) |
-| logical input data | 96 KiB (weights_rows=12288, inputs_vecs=4) |
-| L1 input object | 8 KiB (4 row slices x 2 KiB) |
-| config object | one, first in the input FIFO |
-| input groups per call | `ceil(rows_steps / 4)`, at most 12 |
-| fixed Python input buffer | 64 input objects (1 config + 63 input groups) |
-| max weight blocks per call | 128 (C++ splits into two <=64 fills; static Python factorizes) |
-| max total tiles per call | 2304 design cap; weight-block cap is lower (~455 Q4_0 / ~309 Q6_K) |
-| max chunk bands | 48 bands / 24576 columns |
-| L1 output object | 12 KiB f32 accumulator + 6 KiB bf16 output (48-band chunk) |
-| L2 output object | 24 KiB (4 computes x 6 KiB bf16, 48-band chunk) |
-| max L3 outputs | 4 MiB (weights_cols=262144, inputs_vecs=4) |
-| formats | Q4_0 and Q6_K; one per call, config-selected |
-| call ordering | sequential calls, one matmul per call |
-| alignment | transport tiles are 64-byte multiples; stream starts are tile multiples |
+| item                                 | value                                                                   |
+| :----------------------------------- | :---------------------------------------------------------------------- |
+| groups x computes                    | 8 x 4 = 32 compute tiles                                                |
+| inputs_vecs                          | 4, zero-padded when fewer rows                                          |
+| weights_rows tile                    | 64 rows (Q4_0), 256 rows (Q6_K)                                         |
+| weights_cols tile                    | 16 columns (one compute)                                                |
+| band                                 | 512 weights_cols (8 groups x 4 computes x 16)                           |
+| L1 stream block                      | 8 KiB                                                                   |
+| L2 stream block                      | 32 KiB                                                                  |
+| carry buffer                         | 4 KiB (largest tile is Q6_K at 3392 bytes)                              |
+| weight FIFO depth                    | 2 per channel                                                           |
+| input FIFO depth                     | 1 (the freed 8 KiB holds the norm weight)                               |
+| max weights_rows                     | 12288 (48 rows_steps, 192 Q4_0 tile rows)                               |
+| max weights_cols, Q4_0 single tensor | 12288 (24 bands)                                                        |
+| max weights_cols, Q6_K output head   | 262144 (512 bands)                                                      |
+| max host packed tensor               | ~333 MB (Q6_K head; raw golden ~315 MB)                                 |
+| host weight BO                       | reusable per-run chunk streams, 32 MiB at 128 blocks (`host_only`)      |
+| logical input data                   | 96 KiB (weights_rows=12288, inputs_vecs=4)                              |
+| L1 input object                      | 8 KiB (4 row slices x 2 KiB)                                            |
+| config object                        | one, first in the input FIFO                                            |
+| input groups per call                | `ceil(rows_steps / 4)`, at most 12                                      |
+| fixed Python input buffer            | 64 input objects (1 config + 63 input groups)                           |
+| max weight blocks per call           | 128 (C++ splits into two <=64 fills; static Python factorizes)          |
+| max total tiles per call             | 2304 design cap; weight-block cap is lower (~455 Q4_0 / ~309 Q6_K)      |
+| max chunk bands                      | 48 bands / 24576 columns                                                |
+| L1 output object                     | 12 KiB f32 accumulator + 6 KiB bf16 output (48-band chunk)              |
+| L2 output object                     | 24 KiB (4 computes x 6 KiB bf16, 48-band chunk)                         |
+| max L3 outputs                       | 4 MiB (weights_cols=262144, inputs_vecs=4)                              |
+| formats                              | Q4_0 and Q6_K; one per call, config-selected                            |
+| call ordering                        | sequential calls, one matmul per call                                   |
+| alignment                            | transport tiles are 64-byte multiples; stream starts are tile multiples |
 
-`weights_rows` must be a positive multiple of 256. `weights_cols` is rounded up
-to a whole band (512 columns); host packing writes zero weights for padded
-columns and the caller ignores their outputs.
+`weights_rows` must be a multiple of the format's compute-tile rows: 64 for
+Q4_0, 256 for Q6_K. `weights_cols` is rounded up to a whole band (512 columns);
+host packing writes zero weights for padded columns and the caller ignores
+their outputs.
+
+### Tile height
+
+Q4_0 uses one 64-row record pair (576 bytes) per weight tile; Q6_K keeps its
+256-row transport tile. The input object is still four 256-row steps, so four
+Q4_0 tiles read consecutive 256-element slices of one step. A group covers
+`INPUT_GROUP_ROWS * (ROWS_STEP / tile_rows)` weight tiles: 16 for Q4_0, 4 for
+Q6_K. `CFG_TILE_ROWS` and `CFG_ROW_TILES` carry the tile height and the live
+tile-row count; the worker clamps each group's tile limit to the live rows.
+
+The canonical repack still needs whole 256-row transport tiles. The host pads
+the raw tail with zero row blocks when `weights_rows` is only a 64 multiple and
+packs only the live 64-row tiles.
+
+The Q4_0 64-row mmul keeps the two 32-row blocks unrolled and lets the
+pipeliner schedule the four 8-row tiles. That costs about 15% standalone
+cycles for the tile body but saves about 1.9 KiB. The Q6_K mmul pipelines its
+two quads per chunk; that saves another 1.3 KiB and is slightly faster. Both
+are code-size controls, not ILP wins: their recurrences are not scheduled.
+Production `.text` is 12976 B of 16384 (3408 B free).
+
+`MAX_TILES_PER_BLOCK` is 16, not 15. An 8 KiB block holds at most fifteen
+576-byte tiles, but only when the incoming carry is at least 448 bytes; the
+sixteenth attempt copies the next tile prefix and marks the block done. At 15
+the kernel could need a second call for that block, and the worker's
+`weights_blocks + groups + 2` unit budget would then starve the stream tail.
+Keep the bound at 16 so one call always finishes a block.
 
 Buffer maxima are sized from the actual target-tensor set, not from
 `max weights_rows * max weights_cols`: the largest single tensor is the Q6_K
@@ -113,22 +144,24 @@ interleaved hi/lo bf16 at byte 64; the worker copies it to a stable L1 buffer
 and releases the config object before the input stream starts. The config
 object is a stream slot the input DMA reuses, so the weight cannot stay in it.
 
-| word | value |
-| --: | :-- |
-| 0 | format/mode (ggml_type: 2 = Q4_0, 14 = Q6_K; 0xF0 = FIFO, 0xF1 = raw checksum, 0xF2 = tile checksum) |
-| 1 | `tile_bytes` |
-| 2 | `rows_steps` (`weights_rows` / 256) |
-| 3 | `cols_bands` (bands in this chunk) |
-| 4 | `weights_blocks` (L1 blocks per compute stream) |
-| 5 | `total_tiles` (`rows_steps * cols_bands`) |
-| 6 | `input_pad` (extra input-group objects drained by the dynamic path) |
-| 7 | `weight_pad` (extra weight blocks drained by the dynamic path) |
-| 8 | softcap hi/lo: two bf16 bits (`cap_hi | cap_lo << 16`); 0 disables |
-| 9 | softcap reciprocal hi/lo: two bf16 bits (`inv_hi | inv_lo << 16`) |
-| 10 | tile epilogue kind: 0 = none, 1 = softcap (words 8-9), 2 = GEGLU pair |
-| 11 | `prenorm`: nonzero selects the RMS-norm prelude for this call |
-| 12 | `prenorm` eps, f32 bits |
-| 13 | `prenorm` 1/K, f32 bits |
+| word | value                                                                                                |
+| ---: | :--------------------------------------------------------------------------------------------------- |
+|    0 | format/mode (ggml_type: 2 = Q4_0, 14 = Q6_K; 0xF0 = FIFO, 0xF1 = raw checksum, 0xF2 = tile checksum) |
+|    1 | `tile_bytes`                                                                                         |
+|    2 | `rows_steps` (`ceil(weights_rows / 256)`, the input-step count)                                      |
+|    3 | `cols_bands` (bands in this chunk)                                                                   |
+|    4 | `weights_blocks` (L1 blocks per compute stream)                                                      |
+|    5 | `total_tiles` (`row_tiles * cols_bands`)                                                             |
+|    6 | `input_pad` (extra input-group objects drained by the dynamic path)                                  |
+|    7 | `weight_pad` (extra weight blocks drained by the dynamic path)                                       |
+|    8 | softcap hi/lo: two bf16 bits (`cap_hi | cap_lo << 16`); 0 disables                                   |
+|    9 | softcap reciprocal hi/lo: two bf16 bits (`inv_hi | inv_lo << 16`)                                    |
+|   10 | tile epilogue kind: 0 = none, 1 = softcap (words 8-9), 2 = GEGLU pair                                |
+|   11 | `prenorm`: nonzero selects the RMS-norm prelude for this call                                        |
+|   12 | `prenorm` eps, f32 bits                                                                              |
+|   13 | `prenorm` 1/K, f32 bits                                                                              |
+|   14 | `tile_rows` (64 for Q4_0, 256 for Q6_K)                                                              |
+|   15 | `row_tiles` (live tile rows: `ceil(weights_rows / tile_rows)`)                                       |
 
 `weights_blocks` covers the whole continuous stream:
 `ceil(total_tiles * tile_bytes / 8192)`. Padding exists only for the final
@@ -151,7 +184,7 @@ kind (word 10 = 1) rather than being inferred from a nonzero cap word.
 ```text
 host canonical weights (up to ~333 MB for the Q6_K head)
   -> src/quants repack
-  -> per-run per-compute chunk streams: [rows_step][band][tile_bytes]
+  -> per-run per-compute chunk streams: [tile_row][band][tile_bytes]
   -> 32 reusable L3 weight streams, host layout [group][block][compute][L1]
 
 inputs [rows_step][inputs_vecs][8] bf16
@@ -214,8 +247,9 @@ dequantize+mmul body. Block position, carry length, block-done and tile index
 travel in the state buffer so a group boundary can pause and resume within a
 block.
 
-`MAX_TILES_PER_BLOCK` is 5: an 8 KiB block holds three Q4_0 tiles or two Q6_K
-tiles, then still needs an attempt for the next prefix.
+`MAX_TILES_PER_BLOCK` is 16: an 8 KiB block holds up to fifteen 576-byte Q4_0
+tiles or two Q6_K tiles, and the last attempt copies the next tile prefix. See
+"Tile height" for why 16 rather than 15.
 
 ### Output layout
 
@@ -312,6 +346,16 @@ The Python runner uses the fixed-max layout (64 input objects, 128 weight
 blocks) for its own suite; the C++ path uses runtime partition counts.
 `tests/poc/iter_args.py` is the focused device regression for the carried
 memref and conditional acquire/release pattern.
+
+### Prepared-handle clones
+
+`prepare_prenorm` and `prepare_chain` build new handles by copying fields from
+the prepared `Impl`. Every new `Impl` field must be copied there. A missing
+`row_tiles` left `CFG_ROW_TILES=0`, so the prenorm call processed no tiles,
+desynced the input FIFO against the host fills, and produced an
+`ERT_CMD_STATE_TIMEOUT` plus AMD-Vi `IO_PAGE_FAULT`s in the E2B benchmark.
+Run `./test --prenorm-spike` after changing the prepared path; the golden set
+does not cover the prelude.
 
 ## Build and cache notes
 

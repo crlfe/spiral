@@ -3,6 +3,7 @@
 #include <stdint.h>
 
 #include <aie_api/aie.hpp>
+#include <aie_api/utils.hpp>
 
 #include "quants/common/mmul.aie.h"
 #include "quants/q4_0/layout.h"
@@ -146,8 +147,9 @@ inline void unpack_mmul_64(const uint8_t* packed,
       detail::expand_scale64(hi32, kBlocksPerRecord + block, hi1);
       detail::expand_scale64(lo32, kBlocksPerRecord + block, lo1);
 
-#pragma unroll
-      for (int tile_index = 0; tile_index < kTilesPerBlock; ++tile_index) {
+      aie::pipelined_loop<1>(
+          kTilesPerBlock, [&](auto tile_idx) __aie_inline {
+        const int tile_index = static_cast<int>(tile_idx);
         const int absolute_tile = block * kTilesPerBlock + tile_index;
         const InputVec& inputs_tile = input_tiles[absolute_tile];
         spiral::quants::mmul_weights_tile(
@@ -156,7 +158,7 @@ inline void unpack_mmul_64(const uint8_t* packed,
         spiral::quants::mmul_weights_tile(
             accumulator1, inputs_tile,
             detail::dequantize_tile(payloads1, block, tile_index, hi1, lo1));
-      }
+      });
     }
 
     *outputs_tile0 = accumulator0.template to_vector<float>();

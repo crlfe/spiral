@@ -3,6 +3,7 @@
 #include <stdint.h>
 
 #include <aie_api/aie.hpp>
+#include <aie_api/utils.hpp>
 
 #include "quants/common/mmul.aie.h"
 #include "quants/common/tile.h"
@@ -73,8 +74,9 @@ inline void unpack_mmul(const uint8_t* packed,
                                     chunk_scales(tile, 1, chunk_index), hi32_1,
                                     mid32_1, lo32_1);
 
-#pragma unroll
-        for (int quad = 0; quad < kTilesPerChunk / kTilesPerQuad; ++quad) {
+        aie::pipelined_loop<1>(
+            kTilesPerChunk / kTilesPerQuad, [&](auto quad_idx) __aie_inline {
+          const int quad = static_cast<int>(quad_idx);
           const int tile0 = quad * kTilesPerQuad;
           aie::vector<bfloat16, kMmulWeightsElems> values0;
           aie::vector<bfloat16, kMmulWeightsElems> values1;
@@ -105,7 +107,7 @@ inline void unpack_mmul(const uint8_t* packed,
                                             inputs_slice[tile0 + 2], values6);
           spiral::quants::mmul_weights_tile(accumulator1,
                                             inputs_slice[tile0 + 3], values7);
-        }
+        });
       }
     }
 

@@ -101,8 +101,52 @@ PackedBytesFn packed_bytes_fn(int32_t format) {
 
 int32_t tile_bytes(int32_t format) {
   return format == design::kFormatQ4_0
+             ? spiral::quants::q4_0::kPackedRecordBytes * 2
+             : spiral::quants::q6_k::kPackedTransportTileBytes;
+}
+
+int32_t tile_rows(int32_t format) {
+  return format == design::kFormatQ4_0 ? design::kTileRowsQ4_0
+                                       : design::kTileRowsQ6_K;
+}
+
+int32_t transport_bytes(int32_t format) {
+  return format == design::kFormatQ4_0
              ? spiral::quants::q4_0::kPackedTransportTileBytes
              : spiral::quants::q6_k::kPackedTransportTileBytes;
+}
+
+// The canonical repack needs whole 256-row transport tiles. Q4_0 accepts a
+// 64-row shape, so pad the raw tail with zero blocks before repacking; the
+// extra K rows are zero weights and the live tile count stops before them.
+std::vector<uint8_t> pad_raw_256(int32_t format, const uint8_t* raw,
+                                 int64_t stride, int32_t rows, int32_t cols,
+                                 int64_t& padded_stride) {
+  padded_stride = stride;
+  if (rows % design::kRowsStep == 0) {
+    return {};
+  }
+  if (format != design::kFormatQ4_0) {
+    throw std::invalid_argument(
+        "only Q4_0 supports rows below a 256-row transport tile");
+  }
+  const int32_t host_rows =
+      ((rows + design::kRowsStep - 1) / design::kRowsStep) *
+      design::kRowsStep;
+  const int32_t block_rows = spiral::quants::q4_0::kBlockRows;
+  const int32_t block_bytes = spiral::quants::q4_0::kBlockBytes;
+  const int64_t real_bytes =
+      static_cast<int64_t>(rows / block_rows) * block_bytes;
+  padded_stride =
+      static_cast<int64_t>(host_rows / block_rows) * block_bytes;
+  std::vector<uint8_t> padded(
+      static_cast<size_t>(cols) * static_cast<size_t>(padded_stride), 0);
+  for (int32_t col = 0; col < cols; ++col) {
+    std::memcpy(padded.data() + static_cast<int64_t>(col) * padded_stride,
+                raw + static_cast<int64_t>(col) * stride,
+                static_cast<size_t>(real_bytes));
+  }
+  return padded;
 }
 
 uint16_t float_to_bf16_bits(float value) {
@@ -123,6 +167,7 @@ float bf16_bits_to_float(uint16_t bits) {
 void write_config(uint32_t* buf, int32_t format, int32_t tile_bytes,
                   int32_t rows_steps, int32_t cols_bands,
                   int32_t weights_blocks, int32_t total_tiles,
+                  int32_t tile_rows, int32_t row_tiles,
                   int32_t input_pad, int32_t weight_pad, float soft_cap,
                   int32_t epilogue, bool prenorm, float prenorm_eps,
                   float prenorm_inv_k) {
@@ -133,6 +178,8 @@ void write_config(uint32_t* buf, int32_t format, int32_t tile_bytes,
   buf[design::kCfgColsBands] = static_cast<uint32_t>(cols_bands);
   buf[design::kCfgWeightsBlocks] = static_cast<uint32_t>(weights_blocks);
   buf[design::kCfgTotalTiles] = static_cast<uint32_t>(total_tiles);
+  buf[design::kCfgTileRows] = static_cast<uint32_t>(tile_rows);
+  buf[design::kCfgRowTiles] = static_cast<uint32_t>(row_tiles);
   buf[design::kCfgInputPad] = static_cast<uint32_t>(input_pad);
   buf[design::kCfgWeightPad] = static_cast<uint32_t>(weight_pad);
   buf[design::kCfgEpilogue] = static_cast<uint32_t>(epilogue);
@@ -160,24 +207,59 @@ void write_config(uint32_t* buf, int32_t format, int32_t tile_bytes,
 }
 
 // Copy repacked transport tiles into the block-major host layout:
-// [group][block][compute][L1].
-void fill_weights(uint8_t* dst, const uint8_t* packed, int32_t rows_steps,
-                  int32_t cols_bands, int32_t tile_bytes,
+// [group][block][compute][L1]. Q4_0 takes one 64-row record pair from each
+// 256-row transport tile; Q6_K streams the whole transport tile.
+void fill_weights(uint8_t* dst, const uint8_t* packed, int32_t format,
+                  int32_t row_tiles, int32_t cols_bands, int32_t tile_bytes,
                   int32_t group_bytes) {
   const int64_t cols_pairs =
       static_cast<int64_t>(cols_bands) * design::kBandCols /
       design::kColsTile;
   const int32_t tiles_per_band = design::kBandCols / design::kColsTile;
+  const int32_t steps_per_tile = design::kRowsStep / tile_rows(format);
+  const int32_t tbytes =
+      format == design::kFormatQ4_0 ? transport_bytes(format) : tile_bytes;
+  const int32_t record =
+      format == design::kFormatQ4_0
+          ? spiral::quants::q4_0::kPackedRecordBytes
+          : tbytes;
   for (int32_t g = 0; g < design::kGroups; ++g) {
     for (int32_t c = 0; c < design::kComputesPerGroup; ++c) {
-      for (int32_t row = 0; row < rows_steps; ++row) {
+      for (int32_t row = 0; row < row_tiles; ++row) {
         for (int32_t band = 0; band < cols_bands; ++band) {
-          const int64_t global_tile =
-              static_cast<int64_t>(row) * cols_pairs +
+          const int64_t col_pair =
               band * tiles_per_band + g * design::kComputesPerGroup + c;
-          const uint8_t* tile = packed + global_tile * tile_bytes;
+          const int64_t source =
+              static_cast<int64_t>(row / steps_per_tile) * cols_pairs +
+              col_pair;
           const int64_t stream_offset =
               static_cast<int64_t>(row * cols_bands + band) * tile_bytes;
+          const uint8_t* src = packed + source * tbytes;
+          if (steps_per_tile > 1) {
+            const int32_t local = row % steps_per_tile;
+            // First record of the pair, then the second 8-column half.
+            for (int32_t half = 0; half < 2; ++half) {
+              const uint8_t* record_src =
+                  src + (half * steps_per_tile + local) * record;
+              const int64_t offset =
+                  stream_offset + half * static_cast<int64_t>(record);
+              for (int64_t copied = 0; copied < record;) {
+                const int64_t block =
+                    (offset + copied) / design::kL1StreamBytes;
+                const int64_t within =
+                    (offset + copied) % design::kL1StreamBytes;
+                const int64_t count = std::min<int64_t>(
+                    record - copied,
+                    static_cast<int64_t>(design::kL1StreamBytes) - within);
+                uint8_t* out = dst + static_cast<int64_t>(g) * group_bytes +
+                               block * design::kL2StreamBytes +
+                               c * design::kL1StreamBytes + within;
+                std::memcpy(out, record_src + copied, count);
+                copied += count;
+              }
+            }
+            continue;
+          }
           for (int64_t copied = 0; copied < tile_bytes;) {
             const int64_t block = (stream_offset + copied) /
                                   design::kL1StreamBytes;
@@ -189,7 +271,7 @@ void fill_weights(uint8_t* dst, const uint8_t* packed, int32_t rows_steps,
             uint8_t* out = dst + static_cast<int64_t>(g) * group_bytes +
                            block * design::kL2StreamBytes +
                            c * design::kL1StreamBytes + within;
-            std::memcpy(out, tile + copied, count);
+            std::memcpy(out, src + copied, count);
             copied += count;
           }
         }
@@ -211,14 +293,24 @@ void fill_inputs(uint32_t* buf, int32_t rows_steps, int32_t weights_rows,
     for (int32_t chunk = 0; chunk < design::kRowsStep / kColsPerChunk;
          ++chunk) {
       for (int32_t vec = 0; vec < design::kInputsVecs; ++vec) {
-        const int64_t src =
+        const int64_t base =
             static_cast<int64_t>(vec) * weights_rows +
             row * design::kRowsStep + chunk * kColsPerChunk;
         uint16_t* chunk_dst =
             dst + chunk * design::kInputsVecs * kColsPerChunk +
             vec * kColsPerChunk;
-        std::memcpy(chunk_dst, inputs + src,
-                    kColsPerChunk * sizeof(uint16_t));
+        const int64_t live = std::max<int64_t>(
+            0, std::min<int64_t>(kColsPerChunk,
+                                 weights_rows - (row * design::kRowsStep +
+                                                 chunk * kColsPerChunk)));
+        if (live > 0) {
+          std::memcpy(chunk_dst, inputs + base,
+                      static_cast<size_t>(live) * sizeof(uint16_t));
+        }
+        if (live < kColsPerChunk) {
+          std::memset(chunk_dst + live, 0,
+                      (kColsPerChunk - live) * sizeof(uint16_t));
+        }
       }
     }
   }
@@ -281,21 +373,25 @@ int32_t shape_tile_bytes(const MatmulShape& shape) {
 }
 
 void check_shape(const MatmulShape& shape, int32_t& rows_steps,
-                 int32_t& cols_bands, int32_t& total_tiles,
-                 int32_t& weights_blocks) {
+                 int32_t& row_tiles, int32_t& cols_bands,
+                 int32_t& total_tiles, int32_t& weights_blocks) {
   const int32_t block_bytes = shape_tile_bytes(shape);
+  const int32_t trows = tile_rows(shape.format);
   if (shape.inputs_vecs != design::kInputsVecs) {
     throw std::invalid_argument("inputs_vecs does not match the design");
   }
   if (shape.weights_rows <= 0 ||
-      shape.weights_rows % design::kRowsStep != 0) {
-    throw std::invalid_argument("weights_rows must be a positive multiple of 256");
+      shape.weights_rows % trows != 0) {
+    throw std::invalid_argument(
+        "weights_rows must be a positive multiple of the tile rows");
   }
   if (shape.weights_cols <= 0 ||
       shape.weights_cols % design::kBandCols != 0) {
     throw std::invalid_argument("weights_cols must be a positive multiple of 512");
   }
-  rows_steps = shape.weights_rows / design::kRowsStep;
+  rows_steps =
+      (shape.weights_rows + design::kRowsStep - 1) / design::kRowsStep;
+  row_tiles = shape.weights_rows / trows;
   cols_bands = shape.weights_cols / design::kBandCols;
   if (rows_steps > design::kMaxRowsSteps) {
     throw std::invalid_argument("weights_rows exceeds the design limit");
@@ -303,7 +399,7 @@ void check_shape(const MatmulShape& shape, int32_t& rows_steps,
   if (cols_bands > design::kMaxBandsPerChunk) {
     throw std::invalid_argument("weights_cols exceeds one band chunk");
   }
-  total_tiles = rows_steps * cols_bands;
+  total_tiles = row_tiles * cols_bands;
   if (total_tiles > design::kMaxTotalTiles) {
     throw std::invalid_argument("call needs too many input objects");
   }
@@ -442,6 +538,7 @@ struct PreparedWeights::Impl {
   uint64_t id = 0;
   MatmulShape shape;
   int32_t rows_steps = 0;
+  int32_t row_tiles = 0;
   int32_t cols_bands = 0;
   int32_t total_tiles = 0;
   int32_t weights_blocks = 0;
@@ -538,24 +635,36 @@ PreparedWeights Program::prepare(const MatmulShape& shape,
   }
 
   int32_t rows_steps = 0;
+  int32_t row_tiles = 0;
   int32_t cols_bands = 0;
   int32_t total_tiles = 0;
   int32_t weights_blocks = 0;
-  check_shape(shape, rows_steps, cols_bands, total_tiles, weights_blocks);
+  check_shape(shape, rows_steps, row_tiles, cols_bands, total_tiles,
+              weights_blocks);
 
   std::vector<uint8_t> packed;
   if (!probe) {
+    const uint8_t* chunk =
+        raw_weights + static_cast<int64_t>(weights_col_offset) * raw_stride;
+    int64_t src_stride = raw_stride;
+    int32_t src_rows = shape.weights_rows;
+    std::vector<uint8_t> padded =
+        pad_raw_256(shape.format, chunk, raw_stride, shape.weights_rows,
+                    shape.weights_cols, src_stride);
+    if (!padded.empty()) {
+      chunk = padded.data();
+      src_rows = (shape.weights_rows + design::kRowsStep - 1) /
+                 design::kRowsStep * design::kRowsStep;
+    }
     const int64_t packed_size =
-        packed_bytes_fn(shape.format)(shape.weights_rows, shape.weights_cols);
+        packed_bytes_fn(shape.format)(src_rows, shape.weights_cols);
     if (packed_size <= 0) {
       throw std::invalid_argument("unsupported weight shape");
     }
     packed.resize(packed_size);
-    const uint8_t* chunk =
-        raw_weights + static_cast<int64_t>(weights_col_offset) * raw_stride;
     const int64_t written =
-        repack_fn(shape.format)(chunk, raw_stride, packed.data(),
-                                packed.size(), shape.weights_rows,
+        repack_fn(shape.format)(chunk, src_stride, packed.data(),
+                                packed.size(), src_rows,
                                 shape.weights_cols);
     if (written != packed_size) {
       throw std::runtime_error("weight repack failed");
@@ -595,27 +704,37 @@ PreparedWeights Program::prepare(const MatmulShape& shape,
         "segment column count does not match shape.weights_cols");
   }
 
-  const int32_t tile_bytes = shape_tile_bytes(shape);
-  const int64_t rows_tiles = shape.weights_rows / design::kRowsStep;
+  const int32_t transport = transport_bytes(shape.format);
+  const int64_t rows_tiles =
+      (shape.weights_rows + design::kRowsStep - 1) / design::kRowsStep;
   const int32_t total_pairs = shape.weights_cols / design::kColsTile;
   std::vector<uint8_t> combined(
-      static_cast<size_t>(rows_tiles) * total_pairs * tile_bytes);
+      static_cast<size_t>(rows_tiles) * total_pairs * transport);
   int32_t pair_offset = 0;
   for (int32_t i = 0; i < segment_count; ++i) {
     const auto& seg = segments[i];
+    const uint8_t* chunk =
+        seg.raw_weights +
+        static_cast<int64_t>(seg.weights_col_offset) * seg.raw_stride;
+    int64_t src_stride = seg.raw_stride;
+    int32_t src_rows = shape.weights_rows;
+    std::vector<uint8_t> padded =
+        pad_raw_256(shape.format, chunk, seg.raw_stride, shape.weights_rows,
+                    seg.weights_cols, src_stride);
+    if (!padded.empty()) {
+      chunk = padded.data();
+      src_rows = (shape.weights_rows + design::kRowsStep - 1) /
+                 design::kRowsStep * design::kRowsStep;
+    }
     const int64_t seg_size =
-        packed_bytes_fn(shape.format)(shape.weights_rows, seg.weights_cols);
+        packed_bytes_fn(shape.format)(src_rows, seg.weights_cols);
     if (seg_size <= 0) {
       throw std::invalid_argument("unsupported segment weight shape");
     }
     std::vector<uint8_t> packed(static_cast<size_t>(seg_size));
-    const uint8_t* chunk =
-        seg.raw_weights +
-        static_cast<int64_t>(seg.weights_col_offset) * seg.raw_stride;
     const int64_t written =
-        repack_fn(shape.format)(chunk, seg.raw_stride, packed.data(),
-                                seg_size, shape.weights_rows,
-                                seg.weights_cols);
+        repack_fn(shape.format)(chunk, src_stride, packed.data(),
+                                seg_size, src_rows, seg.weights_cols);
     if (written != seg_size) {
       throw std::runtime_error("segment weight repack failed");
     }
@@ -623,12 +742,12 @@ PreparedWeights Program::prepare(const MatmulShape& shape,
     for (int64_t row_tile = 0; row_tile < rows_tiles; ++row_tile) {
       const uint8_t* src =
           packed.data() +
-          static_cast<size_t>(row_tile) * seg_pairs * tile_bytes;
+          static_cast<size_t>(row_tile) * seg_pairs * transport;
       uint8_t* dst =
           combined.data() +
           (static_cast<size_t>(row_tile) * total_pairs + pair_offset) *
-              tile_bytes;
-      std::memcpy(dst, src, static_cast<size_t>(seg_pairs) * tile_bytes);
+              transport;
+      std::memcpy(dst, src, static_cast<size_t>(seg_pairs) * transport);
     }
     pair_offset += seg_pairs;
   }
@@ -647,10 +766,12 @@ PreparedWeights Program::prepare_packed(const MatmulShape& shape,
                                           std::vector<uint8_t> packed,
                                           int32_t segment_count) {
   int32_t rows_steps = 0;
+  int32_t row_tiles = 0;
   int32_t cols_bands = 0;
   int32_t total_tiles = 0;
   int32_t weights_blocks = 0;
-  check_shape(shape, rows_steps, cols_bands, total_tiles, weights_blocks);
+  check_shape(shape, rows_steps, row_tiles, cols_bands, total_tiles,
+              weights_blocks);
   const int32_t bytes = shape_tile_bytes(shape);
   const bool probe = is_diagnostic_mode(shape.format);
 
@@ -669,6 +790,7 @@ PreparedWeights Program::prepare_packed(const MatmulShape& shape,
                            impl.prenorm_weight);
   }
   impl.rows_steps = rows_steps;
+  impl.row_tiles = row_tiles;
   impl.cols_bands = cols_bands;
   impl.total_tiles = total_tiles;
   impl.weights_blocks = weights_blocks;
@@ -678,8 +800,8 @@ PreparedWeights Program::prepare_packed(const MatmulShape& shape,
   impl.weights.assign(
       design::kGroups * static_cast<size_t>(impl.group_bytes), 0);
   if (!probe) {
-    fill_weights(impl.weights.data(), packed.data(), rows_steps, cols_bands,
-                 bytes, impl.group_bytes);
+    fill_weights(impl.weights.data(), packed.data(), shape.format, row_tiles,
+                 cols_bands, bytes, impl.group_bytes);
   }
 
   int32_t input_parts[kInputParts] = {};
@@ -761,6 +883,7 @@ PreparedWeights Program::prepare_prenorm(const PreparedWeights& base,
   impl.id = impl_->next_weight_id++;
   impl.shape = shape;
   impl.rows_steps = b.rows_steps;
+  impl.row_tiles = b.row_tiles;
   impl.cols_bands = b.cols_bands;
   impl.total_tiles = b.total_tiles;
   impl.weights_blocks = b.weights_blocks;
@@ -937,6 +1060,7 @@ RunTicket Program::submit(const MatmulShape& shape,
   write_config(config_buf, shape.format, prepared.tile_bytes,
                prepared.rows_steps, prepared.cols_bands,
                prepared.weights_blocks, prepared.total_tiles,
+               tile_rows(shape.format), prepared.row_tiles,
                prepared.input_pad, prepared.weight_pad, shape.soft_cap,
                shape.epilogue, shape.prenorm, prepared.prenorm_eps,
                prepared.prenorm ? 1.0f / prepared.prenorm_k : 0.0f);
@@ -950,8 +1074,9 @@ RunTicket Program::submit(const MatmulShape& shape,
   impl_->configs[static_cast<size_t>(slot)].sync(
       XCL_BO_SYNC_BO_TO_DEVICE,
       design::kInputGroupElems * sizeof(uint16_t), 0);
-  fill_inputs(impl_->inputs[static_cast<size_t>(slot)].map<uint32_t*>(),
-              prepared.rows_steps, shape.weights_rows, inputs);
+  auto* input_map =
+      impl_->inputs[static_cast<size_t>(slot)].map<uint32_t*>();
+  fill_inputs(input_map, prepared.rows_steps, shape.weights_rows, inputs);
   const int32_t input_groups =
       (prepared.rows_steps + design::kInputGroupRows - 1) /
       design::kInputGroupRows;
@@ -1129,7 +1254,8 @@ PreparedChain Program::prepare_chain(const ChainOp* ops, int32_t count) {
     auto* config = reinterpret_cast<uint32_t*>(
         c.configs.data() + static_cast<size_t>(i) * kConfigObjectBytes);
     write_config(config, ops[i].shape.format, p.tile_bytes, p.rows_steps,
-                 p.cols_bands, p.weights_blocks, p.total_tiles, p.input_pad,
+                 p.cols_bands, p.weights_blocks, p.total_tiles,
+                 tile_rows(ops[i].shape.format), p.row_tiles, p.input_pad,
                  p.weight_pad, ops[i].shape.soft_cap, ops[i].shape.epilogue,
                  ops[i].shape.prenorm, p.prenorm_eps,
                  ops[i].shape.prenorm ? 1.0f / p.prenorm_k : 0.0f);

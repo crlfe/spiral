@@ -83,6 +83,11 @@ def build_workers(device, dynamic, production=False):
         cols_bands = config_out[design.CFG_COLS_BANDS]
         weights_blocks = config_out[design.CFG_WEIGHTS_BLOCKS]
         rows_steps = config_out[design.CFG_ROWS_STEPS]
+        tile_rows = config_out[design.CFG_TILE_ROWS]
+        row_tiles = config_out[design.CFG_ROW_TILES]
+        tiles_per_step = arith.divui(
+            arith.constant(i32, design.ROWS_STEP), tile_rows
+        )
         if not production:
             fmt_q6_i32 = arith.constant(i32, design.FORMAT_Q6_K)
             mode_fifo_i32 = arith.constant(i32, design.MODE_FIFO)
@@ -101,6 +106,15 @@ def build_workers(device, dynamic, production=False):
                 arith.cmpi(CmpIPredicate.sgt, next_group, rows_steps),
                 rows_steps,
                 next_group,
+            )
+
+        def group_tiles(group):
+            """Weight-tile rows covered after ``group``, clamped to live rows."""
+            tiles = arith.muli(group_rows(group), tiles_per_step)
+            return arith.select(
+                arith.cmpi(CmpIPredicate.sgt, tiles, row_tiles),
+                row_tiles,
+                tiles,
             )
 
         def emit_tile_dispatch(
@@ -246,7 +260,7 @@ def build_workers(device, dynamic, production=False):
                 current_block, current_input, current_group = carried
 
                 group_limit = arith.muli(
-                    group_rows(current_group), cols_bands
+                    group_tiles(current_group), cols_bands
                 )
 
                 advance = arith.andi(
@@ -292,7 +306,7 @@ def build_workers(device, dynamic, production=False):
                 active_group = next_input.results[1]
                 active_input = next_input.results[0]
                 active_limit = arith.muli(
-                    group_rows(active_group), cols_bands
+                    group_tiles(active_group), cols_bands
                 )
 
                 need_block = arith.andi(

@@ -34,8 +34,10 @@ fusions. Correctness and data-flow stability still take priority.
 ## Active
 
 - [ ] Keep `README.md`, `DESIGN.md` and this file in sync with the code.
-- [ ] Re-run the full golden set, Python suite and `--head` after any worker or
-      stream change.
+- [ ] Re-run the 26B golden set (`704x2816`, `2112x2816`, `2816x1408`) with the
+      backend and a real model when the 26B path is wired.
+- [ ] Re-run the full golden set, Python suite, `--prenorm-spike` and `--head`
+      after any worker, prepared-handle or stream change.
 - [ ] Use the production baseline in `docs/measurements.md`: isolated cases,
       warm-up run, then median/min over repeated interleaved runs.
 - [ ] `always_inline` on `unpack_mmul`: measure `.text`, stack and cycles. Do
@@ -467,6 +469,16 @@ temperature/fan context.
 
 ## Open risks
 
+- **Program memory has 3408 B free.** Production `.text` is 12976 B of 16384
+  (79.2%) with Q4_0 at 64 rows and Q6_K at 256, both with pipelined tile loops.
+  A second Q4_0 tile height or a large new kernel needs the overlay tail.
+- **Prenorm requires K % 256.** The 26B Q4_0 FFN K values (704, 2112) cannot use
+  the fused RMS-norm prelude. Relaxing the check to K % 64 is plausible because
+  the norm runs on 256-row input steps and the padded tail contributes zero to
+  the sum of squares; the last step's inputs and norm weight must be zero.
+- **Q4_0 64-row timing is mixed.** 1536x512 was faster at 64 rows, 1536x12288
+  slower; the A/B was not at matched Tctl. Re-measure before treating 64 as a
+  speed win, and do not assume the probe's 64x16 gains transfer to production.
 - **Hangs** are almost always a mismatch between configured counts, host
   partition fills and drained padding. Keep them derived from one partition
   function.
@@ -491,7 +503,7 @@ temperature/fan context.
   include.
 - **Head overhead:** 11 band chunks, up to 48 bands each (120 blocks max; the
   last chunk is 32 bands).
-- **Program memory:** production `.text` 12544 B (77%), `program_output` 1360 B
+- **Program memory:** production `.text` 12976 B (79.2%), `program_output` 1360 B
   with no stack frame, leaving ~3.9 KiB resident headroom. Keep vector
   activation math in bf16; the f32 GELU was 4x the code for the same error.
 - **Buffer sizing:** host weight BO is 32 MiB at 128 blocks; the canonical packed

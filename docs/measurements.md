@@ -371,17 +371,36 @@ tile, is the remaining prefill lever.
 
 ## 3. Fixed program (`src/program`)
 
-Production build, device kernel time, twenty runs, measured after the bf16 tile
-epilogue. Ranges, not medians: run-to-run spread is large enough that a single
-number is misleading.
+Production build, device kernel time, twenty runs, measured 2026-12-04 after
+the Q4_0 tile switch and the pipelined tile loop. Q4_0 computes 64-row tiles;
+Q6_K stays at 256 rows. Tctl 43-63 C, fans 2600-3600 RPM. Ranges, not medians:
+run-to-run spread is large enough that a single number is misleading.
 
 | case            | kernel (us) |
 | :-------------- | ----------: |
-| Q4_0 1536x512   |       71-79 |
-| Q4_0 2048x2048  |     103-113 |
-| Q6_K 2048x2048  |     127-151 |
-| Q4_0 1536x12288 |     267-280 |
-| Q6_K 1536x6144  |     210-230 |
+| Q4_0 1536x512   |       90-92 |
+| Q4_0 2048x2048  |         129 |
+| Q6_K 2048x2048  |     146-160 |
+| Q4_0 1536x12288 |     311-324 |
+| Q6_K 1536x6144  |         241 |
+
+Gemma 4 26B Q4_0 shapes (64-row tiles required for the 704/2112 K values):
+
+| case         | kernel (us) |
+| :----------- | ----------: |
+| 704x2816     |       86-90 |
+| 2112x2816    |     168-179 |
+| 2816x1408    |     132-141 |
+
+The 64-row tile is a functional requirement for the 704- and 2112-row Q4_0
+tensors, not a universal speed win. A same-boot A/B at unequal Tctl measured
+1536x512 at 85.5 us (64, fully unrolled) against 91.6 us (256), and 1536x12288
+at 310.8 us (64) against 287.0 us (256): the wide shape favors 256. Pipelining
+the Q4_0 tile loop saved 1968 B of `.text` (16304 -> 14336) for 0-8% kernel
+time in production, though the standalone tile is 15% slower. Pipelining the
+Q6_K quad loop saved another 1360 B (14336 -> 12976) and was 2.8% faster in the
+standalone test. Do not quote the earlier 256-row table (71-79, 103-113,
+267-280 us) as the current build.
 
 Q6_K head (262144 columns), prepared weights:
 
@@ -432,9 +451,10 @@ Launch-limited E2B estimate before chaining: 286 launches, 51.97 ms kernel /
 and ~19.8 tok/s. A 286-op token-shaped stream in one TXN simulates at 29.7 ms
 against 55.8 ms per-call (memory bound 25.1 ms); an empty TXN is ~44 us.
 
-Program memory: production core `.text` 11872 bytes before the GEGLU epilogue,
-12544 bytes (77% of 16 KiB) after; diagnostic build 14880 bytes. Worker stack
-8192 bytes. `program_output` 1360 B, no stack frame.
+Program memory: production core `.text` 12976 bytes of 16384 (79.2%), 3408
+bytes free; worker stack 8192 bytes. Per-format tile heights coexist in one
+image (Q4_0 64, Q6_K 256); a second Q4_0 height now fits only if it reuses the
+pipelined body shape and leaves little else.
 
 Golden tolerance in the shipped code: `max(1e-3, 6e-3 * column_scale)`; softcap
 and packed16 use `5e-2`. Worst observed golden ratio ~0.65. Absolute error

@@ -34,6 +34,8 @@ from design import (
     MAX_ROWS_STEPS,
     OUTPUT_ELEMS,
     ROWS_STEP,
+    TILE_ROWS_Q4_0,
+    TILE_ROWS_Q6_K,
     TILES_PER_BAND,
 )
 
@@ -55,9 +57,9 @@ def _group_count(rows_steps):
     return (rows_steps + INPUT_GROUP_ROWS - 1) // INPUT_GROUP_ROWS
 
 
-def _blocks_for(rows_steps, cols_bands, tile_bytes):
+def _blocks_for(total_tiles, tile_bytes):
     return (
-        rows_steps * cols_bands * tile_bytes + L1_STREAM_BYTES - 1
+        total_tiles * tile_bytes + L1_STREAM_BYTES - 1
     ) // L1_STREAM_BYTES
 
 
@@ -104,7 +106,11 @@ def _make_config(
 
 
 def _pack_row(inputs, row):
-    row_data = inputs[:, row * ROWS_STEP : (row + 1) * ROWS_STEP]
+    live = min(ROWS_STEP, inputs.shape[1] - row * ROWS_STEP)
+    row_data = np.zeros((inputs.shape[0], ROWS_STEP), dtype=inputs.dtype)
+    row_data[:, :live] = inputs[
+        :, row * ROWS_STEP : row * ROWS_STEP + live
+    ]
     packed = np.concatenate(
         [
             row_data[:, t * 8 : (t + 1) * 8].reshape(-1)
@@ -166,7 +172,7 @@ def build_case(rows_steps, cols_bands, tile_bytes, seed=1,
     _validate_shape(rows_steps, cols_bands, tile_bytes)
 
     total_tiles = rows_steps * cols_bands
-    weights_blocks = _blocks_for(rows_steps, cols_bands, tile_bytes)
+    weights_blocks = _blocks_for(total_tiles, tile_bytes)
     # Diagnostic checksums are 32-bit values written into the bf16 output
     # object, so the tile count must stay within OUTPUT_ELEMS / 2 words.
     if total_tiles * 2 > OUTPUT_ELEMS:
@@ -239,6 +245,7 @@ def _build_quants_case(
     weights_cols_real=None,
     inputs_matrix=None,
     soft_cap=0.0,
+    weights_rows=None,
 ):
     """Build a real quantized case and its NumPy reference.
 
@@ -246,6 +253,8 @@ def _build_quants_case(
     canonical tensor and lets the reference cover the padded columns.  Weights
     are packed block-major for the fill: [group][block][compute][L1].
     """
+    if weights_rows is not None:
+        rows_steps = (weights_rows + ROWS_STEP - 1) // ROWS_STEP
     _validate_shape(rows_steps, cols_bands)
 
     quants_tests = Path(__file__).resolve().parents[1] / "quants" / "tests"
@@ -253,7 +262,8 @@ def _build_quants_case(
         sys.path.insert(0, str(quants_tests))
     import common
 
-    weights_rows = rows_steps * ROWS_STEP
+    if weights_rows is None:
+        weights_rows = rows_steps * ROWS_STEP
     weights_cols = cols_bands * BAND_COLS
     real_cols = weights_cols if weights_cols_real is None else weights_cols_real
     constants = common.layout_constants(format_name)
@@ -272,14 +282,38 @@ def _build_quants_case(
         raw = np.zeros(weights_cols * raw_stride, dtype=np.uint8)
         real_bytes = real_cols * raw_stride
         raw[:real_bytes] = raw_real
+    # The canonical repack needs whole 256-row tiles; pad the raw tail with
+    # zero row blocks when the real row count is only a 64 multiple.
+    host_rows = -(-weights_rows // ROWS_STEP) * ROWS_STEP
+    host_stride = raw_stride
+    raw_host = raw
+    if host_rows != weights_rows:
+        host_stride = (host_rows // constants["kBlockRows"]) * (
+            constants["kBlockBytes"]
+        )
+        raw_host = np.zeros(weights_cols * host_stride, dtype=np.uint8)
+        real_bytes = (weights_rows // constants["kBlockRows"]) * (
+            constants["kBlockBytes"]
+        )
+        for col in range(weights_cols):
+            raw_host[col * host_stride : col * host_stride + real_bytes] = (
+                raw[col * raw_stride : col * raw_stride + real_bytes]
+            )
     packed = common.repack_host(
-        format_name, raw, weights_rows, weights_cols, raw_stride
+        format_name, raw_host, host_rows, weights_cols, host_stride
     )
     expected_weights = fmt.reference_weights(raw, weights_rows, weights_cols)
 
-    tile_bytes = constants["kPackedTransportTileBytes"]
-    total_tiles = rows_steps * cols_bands
-    weights_blocks = _blocks_for(rows_steps, cols_bands, tile_bytes)
+    transport_bytes = constants["kPackedTransportTileBytes"]
+    if format_id == FORMAT_Q4_0:
+        tile_rows = TILE_ROWS_Q4_0
+    else:
+        tile_rows = TILE_ROWS_Q6_K
+    steps_per_tile = ROWS_STEP // tile_rows
+    tile_bytes = transport_bytes // steps_per_tile
+    row_tiles = rows_steps * steps_per_tile
+    total_tiles = row_tiles * cols_bands
+    weights_blocks = _blocks_for(total_tiles, tile_bytes)
     config = _make_config(
         format_id,
         tile_bytes,
@@ -287,8 +321,8 @@ def _build_quants_case(
         cols_bands,
         weights_blocks,
         total_tiles,
-        ROWS_STEP,
-        rows_steps,
+        tile_rows,
+        row_tiles,
         soft_cap=soft_cap,
     )
 
@@ -310,18 +344,37 @@ def _build_quants_case(
     cols_pairs = weights_cols // COLS_TILE
     for group in range(GROUPS):
         for compute in range(COMPUTES_PER_GROUP):
-            for row in range(rows_steps):
+            for row in range(row_tiles):
                 for band in range(cols_bands):
-                    global_tile = (
-                        row * cols_pairs
-                        + band * TILES_PER_BAND
+                    col_pair = (
+                        band * TILES_PER_BAND
                         + group * COMPUTES_PER_GROUP
                         + compute
                     )
-                    tile = packed[
-                        global_tile * tile_bytes :
-                        (global_tile + 1) * tile_bytes
-                    ]
+                    source = (row // steps_per_tile) * cols_pairs + col_pair
+                    if steps_per_tile == 1:
+                        tile = packed[
+                            source * tile_bytes :
+                            (source + 1) * tile_bytes
+                        ]
+                    else:
+                        record = constants["kPackedRecordBytes"]
+                        local = row % steps_per_tile
+                        transport = packed[
+                            source * transport_bytes :
+                            (source + 1) * transport_bytes
+                        ]
+                        tile = np.concatenate(
+                            [
+                                transport[
+                                    local * record : (local + 1) * record
+                                ],
+                                transport[
+                                    (steps_per_tile + local) * record :
+                                    (steps_per_tile + local + 1) * record
+                                ],
+                            ]
+                        )
                     start = (row * cols_bands + band) * tile_bytes
                     streams[group, compute, start : start + tile_bytes] = tile
 
@@ -369,6 +422,8 @@ def _build_quants_case(
         "tile_bytes": tile_bytes,
         "weights_blocks": weights_blocks,
         "total_tiles": total_tiles,
+        "tile_rows": tile_rows,
+        "row_tiles": row_tiles,
         "format": format_id,
         "weights_rows": weights_rows,
         "weights_cols": weights_cols,
@@ -381,7 +436,8 @@ def _build_quants_case(
 
 
 def build_q4_0_case(
-    rows_steps, cols_bands, seed=1, weights_cols_real=None, soft_cap=0.0
+    rows_steps, cols_bands, seed=1, weights_cols_real=None, soft_cap=0.0,
+    weights_rows=None,
 ):
     return _build_quants_case(
         rows_steps,
@@ -391,6 +447,7 @@ def build_q4_0_case(
         FORMAT_Q4_0,
         weights_cols_real=weights_cols_real,
         soft_cap=soft_cap,
+        weights_rows=weights_rows,
     )
 
 
@@ -427,7 +484,7 @@ def build_q6_k_head_case(
             bands,
             seed + chunk,
             "q6_k",
-            2,
+            FORMAT_Q6_K,
             inputs_matrix=inputs,
         )
         if inputs is None:
@@ -453,10 +510,10 @@ def build_q6_k_head_case(
         "rows_steps": rows_steps,
         "cols_bands": total_bands,
         "tile_bytes": tile_bytes,
-        "weights_blocks": _blocks_for(
-            rows_steps, total_bands, tile_bytes
-        ),
+        "weights_blocks": _blocks_for(total_tiles, tile_bytes),
         "total_tiles": total_tiles,
+        "tile_rows": TILE_ROWS_Q6_K,
+        "row_tiles": rows_steps,
         "weights_rows": rows_steps * ROWS_STEP,
         "weights_cols": total_bands * BAND_COLS,
         "raw": np.concatenate(raws),
