@@ -1,4 +1,4 @@
-> Role: reference (numbers). Current as of 2026-11-30. History: `git log -- docs/measurements.md`.
+> Role: reference (numbers). Current as of 2026-12-04. History: `git log -- docs/measurements.md`.
 
 # Measurements
 
@@ -213,54 +213,77 @@ The remaining E2B heat is therefore host work. Device-side RMS norm, RoPE and
 attention links are the next E2B lever; more slots or A4B would add work before
 that is addressed.
 
-#### Stage timings, one vs four rows
+#### Decode graph and cost
 
-`llama-batched-bench -npp 16 -ntg 32` for 32 decode steps, with
-`SPIRAL_PROFILE_GRAPH=1 SPIRAL_PROFILE_NODES=1 -lv 4` (info logs are hidden
-below `-lv 4`). Node and chain lines were filtered to `rows=1` and `rows=4`.
-Chain stage splits are derived from the run totals minus the node stages; a
-step's `kernel` includes `start + wait + sync`.
+The decode forward is now one Spiral `graph_compute` per step. Earlier builds
+are useful only for the boundary history: x1/x4 stage timing was 62.9/68.3 ms
+wall with 43.1/42.6 ms on the NPU; the extra x4 time was graph boundaries.
 
-| per decode step              |                 x1 |                 x4 |
-| :--------------------------- | -----------------: | -----------------: |
-| wall (`T_TG / 32`)           |            62.9 ms |            68.3 ms |
-| **NPU total**                |        **43.1 ms** |        **42.6 ms** |
-| node matmuls                 |            23.2 ms |            23.1 ms |
-| — kernel                     |              22.30 |              22.17 |
-| — txn / input / unpack       | 0.15 / 0.40 / 0.40 | 0.15 / 0.40 / 0.41 |
-| FFN chains (35 per step)     |            19.9 ms |            19.5 ms |
-| — kernel (derived)           |              19.70 |              19.33 |
-| — txn / input / unpack       | 0.04 / 0.11 / 0.03 | 0.04 / 0.10 / 0.03 |
-| outside the NPU (wall − NPU) |            19.8 ms |            25.7 ms |
-| per-token wall               |            62.9 ms |            17.1 ms |
+Measured 2026-12-04, `npp 1 -ntg 1`, `SPIRAL_CPU_THREADS=1`, Tctl ~50 C. The
+host was on the `performance` platform profile (governor and EPP also
+`performance`), not the measurement baseline; use the same-boot A/B ratios. Per
+4-row step:
 
-The NPU does the same work per step for one or four rows: ~42-43 ms, 97% of it
-in the kernel stage, with input/txn/unpack together under 1.2 ms. Four rows
-therefore divide per-token NPU time by four. The x4 step costs 5.4 ms more
-wall, all of it outside the NPU: cumulative CPU fallback rises from 42 ms to
-134 ms over the 32-step run, and host pack/gather from ~0.18 to ~0.69 ms per
-step; the rest is graph scheduling and submission between backend views. The
-NPU is not the thing that fails to scale with slots.
+| category           |    ms |
+| :----------------- | ----: |
+| total              |  59.5 |
+| NPU                |  47.0 |
+| CPU fallback       |  9-10 |
+| pack + gather      |   0.6 |
+| inter-step handoff |  0.34 |
+| backend loop       |  ~1.0 |
 
-#### Remaining CPU fallback after the fusions
+NPU, from the per-node profile and the 1.38 GB/step stream:
 
-`SPIRAL_PROFILE_CPU=1`, x4, `npp 16 -ntg 16`, decode nodes with four rows.
-Per-node logging inflates the totals slightly; the ranking is the useful part.
+| NPU component                  |    ms |
+| :----------------------------- | ----: |
+| FFN chains (35 layers)         |  22.9 |
+| Q6_K output head               |   6.6 |
+| other matmuls (QKV, PLE, proj) |   ~18 |
+| *weight stream at 48 GB/s*     | *~29* |
+| *per-call launch/overhead*     | *~18* |
 
-| op                      | nodes/step | ms/step |
-| :---------------------- | ---------: | ------: |
-| `RMS_NORM`              |        242 |    1.24 |
-| `MUL`                   |        298 |    0.43 |
-| `SOFT_MAX`              |         35 |    0.33 |
-| `ROPE`                  |         50 |    0.24 |
-| `UNARY`                 |         35 |    0.17 |
-| `CONT`                  |         35 |    0.16 |
-| `ADD`                   |        106 |    0.09 |
-| `GET_ROWS` (PLE lookup) |          6 |    0.05 |
+The FFN stream is 1.05 GB and the Q6_K head 0.33 GB, so the ~29 ms stream is
+close to irreducible at the current bandwidth. The other ~18 ms is the 276-call
+dispatch floor plus the small attention/projection calls.
 
-The measured CPU nodes are ~2.7 ms/step; the graph profile's cumulative CPU
-fallback is ~4.2 ms/step over the same run. The rest of the ~25.7 ms/step
-outside the NPU is graph scheduling and host submission between backend views.
+CPU fallback, per-node profile (one-node logging inflates small ops; the
+aggregate is 9-10 ms):
+
+| CPU component                  |    ms |
+| :----------------------------- | ----: |
+| QK^T + scores*V (35 layers)    |   8.0 |
+| F16 `per_layer_model_proj`     |   1.1 |
+| RMS norm + MUL                 |   1.8 |
+| softmax                        |   0.4 |
+| UNARY / ROPE / SET_ROWS / CONT |  ~1.3 |
+
+The attention matmuls are about two-thirds of the CPU fallback; this is
+short-context, so they grow with context length. Norms, RoPE and softmax are
+small; the F16 projection is one call already inside the graph.
+
+Boundary history, same `npp 1 -ntg 32 -npl 4` shape, three interleaved runs for
+the current A/B:
+
+| build                          | calls/step | S_TG t/s | T_TG s |
+| :----------------------------- | ---------: | -------: | -----: |
+| generic fallback, softmax only |         72 |    54.03 |  2.369 |
+| softmax left on CPU            |         37 |    60.77 |  2.106 |
+| split A/B (`NO_CLAIM`)         |         37 |    61.09 |  2.095 |
+| claim host matmuls (current)   |          1 |    67.16 |  1.906 |
+
+The 72-call build made 35 one-node softmax splits between the CPU attention
+matmuls. Leaving softmax on CPU removed those but still paid 37 matmul-graph
+boundaries. The current rule claims every host `MUL_MAT` that cannot be packed
+as Q4_0/Q6_K, including the F16 projection, so the whole forward is one split.
+`SPIRAL_NO_CLAIM_CPU_MATMUL=1` restores the 37-split A/B. Output is identical,
+prefill is neutral (280.3 against 281.7 t/s at `npp 512`), and no AMD-Vi faults
+were seen.
+
+The one weight-buffer exception is deliberate: claiming a Q4_0/Q6_K weight that
+is still in a host buffer makes llama.cpp's loader choose the host buft and
+never select the Spiral weights buft. Ops whose sources are on another device
+cannot run in the internal fallback and stay rejected.
 
 ### Backend fusions and chains
 
@@ -273,8 +296,9 @@ Output is byte-identical across all rows.
 | host-mediated GEGLU (`SPIRAL_NO_FFN_CHAIN=1`) | 63.8 ms / 32 graphs |     51.64 ms/token (19.37 t/s) |
 | chained TXN (default)                         | 63.8 ms / 32 graphs | **47.81 ms/token (20.91 t/s)** |
 
-The chained TXN is the current best decode number. It is a 64-token run, not a
-soak; the soak table above predates it.
+This table predates the one-graph claim. It is retained for the GEGLU/chain
+comparison; the current decode number is in “Decode graph and cost”. It is a
+64-token run, not a soak.
 
 | experiment                               |                           before |               after |
 | :--------------------------------------- | -------------------------------: | ------------------: |

@@ -110,8 +110,8 @@ fusions. Correctness and data-flow stability still take priority.
    - A wider-row mmul or a worker that keeps a weight block resident across
      several four-row groups would amortise the stream; estimate the row width
      against L1/L2 capacity first.
-   - Production `.text` is 98.9% full, so this needs the overlay tail or a
-     split image before the kernel grows.
+   - Production `.text` has 3408 B free (12976 B of 16384), so this needs the
+     overlay tail or a split image before the kernel grows.
    - llama-server also repeats the matmul set per slot during prompt
      processing, so parallel prefill pays the weight pass twice; confirm
      whether that is a server scheduling choice or a backend limitation.
@@ -145,23 +145,18 @@ cores execute; a concurrent real-tail write hangs. The optimization metric is
   slot; the raw `overlay_blocks.py` tails do not. What remains is production
   wiring and a lock point where the weight/input DMA is idle for the write.
 
-### What still breaks a token chain
+### What remains inside the one Spiral graph
 
-A measured Gemma 4 E2B Q4_0 decode graph is 268 dispatches, 234 host spans and
-1202 CPU nodes between them. The host ops that force a boundary:
+The backend now runs a decode forward as one `graph_compute`. The old
+“268 dispatches / 234 host spans” framing is obsolete: those ops are no longer
+scheduler boundaries. They execute inside the internal CPU fallback, and the
+current cost breakdown is in
+[`../../docs/measurements.md`](../../docs/measurements.md) § 2.
 
-| host op                    |    count | status                                    |
-| :------------------------- | -------: | :---------------------------------------- |
-| `GLU` (GEGLU)              |       34 | now an epilogue link                      |
-| `RMS_NORM` + `MUL`         |      235 | feeds the next matmul                     |
-| `FLASH_ATTN_EXT`           |       34 | the remaining real compute island         |
-| `ROPE`                     |       48 | between Q/K norm and attention            |
-| `VIEW`/`PERMUTE`/`RESHAPE` |      367 | attention layout; needs a layout decision |
-| `SET_ROWS`/`GET_ROWS`      |    28/24 | KV append and per-layer embedding rows    |
-| Q6_K head                  | 11 links | already in-stream; throughput only        |
-
-Reproduce with `SPIRAL_PROFILE_CPU=1 SPIRAL_PROFILE_NODES=1` and `-v` on
-`llama-completion`; the backend logs at INFO, which the default level hides.
+The main items inside that graph are attention QK^T and scores*V, RMS norm +
+MUL, RoPE, softmax, KV `SET_ROWS`, layout `CONT`/views, and the F16
+`per_layer_model_proj`. The NPU side still issues ~276 matmul calls per step,
+so the remaining dispatch target is NPU commands per TXN, not host boundaries.
 
 ### Links to add, in dependency order
 
@@ -304,11 +299,10 @@ nodes from the profile, fit program/L1 memory, and improve the 4-slot soak.
 
 **Memory and program budget.**
 
-- Current production `.text` is 12416 B; the branch's norm objects were
-  `stage` 496 B + `scale` 1232 B + `finish` 32 B. The current headroom is
-  about 4 KiB, so the prelude should fit, but measure the linked ELF and stack
-  on both normal and prenorm builds. If it does not fit, use the overlay tail
-  or split the image; do not silently drop the norm.
+- Production `.text` has ~3.4 KiB free (12976 B of 16384); the branch's norm
+  objects were `stage` 496 B + `scale` 1232 B + `finish` 32 B. Measure the
+  linked ELF and stack on both normal and prenorm builds. If it does not fit,
+  use the overlay tail or split the image; do not silently drop the norm.
 - Holding the config object avoids a 6 KiB L1 norm buffer. Verify the input
   FIFO depth and the worker's group loop; the branch used input L2 depth 8 and
   still saw flake, so measure this path directly with the full manifest.
@@ -455,17 +449,11 @@ partially. Recommendation:
 
 ### Milestones
 
-| state                    | NPU commands/token |     host boundaries | needs                         |
-| :----------------------- | -----------------: | ------------------: | :---------------------------- |
-| today (per-call)         |                268 |                 234 | -                             |
-| concat probe (measured)  |                  1 |                   1 | concat, real weights, no glue |
-| FFN block (gate+up+down) |               ~233 |                ~199 | GEGLU link (done), chain API  |
-| whole layer              |                ~35 |                 ~35 | norms, RoPE, attention        |
-| whole token              |                  1 | prologue + sampling | all links, gathers hoisted    |
-
-Record commands/token, ops per command, host boundaries, wall, kernel time,
-instruction bytes and the per-stage numeric policy for every milestone, with
-temperature/fan context.
+The backend graph-boundary milestone is met: one Spiral graph per decode step.
+The remaining consolidation is NPU commands per TXN, with the dispatch floor in
+`docs/measurements.md` § 2 as the target. Record commands/token, ops per
+command, wall, kernel time, instruction bytes and the per-stage numeric policy
+for every further milestone, with temperature/fan context.
 
 ## Open risks
 
