@@ -12,6 +12,12 @@
 #ifndef PROGRAM_MAX_TILES
 #define PROGRAM_MAX_TILES 5
 #endif
+#ifndef PROGRAM_TILES_PER_GROUP
+#define PROGRAM_TILES_PER_GROUP 4
+#endif
+#ifndef PROGRAM_INPUT_ELEMS
+#define PROGRAM_INPUT_ELEMS 1024
+#endif
 #ifndef PROGRAM_OUTPUT_TILE_ELEMS
 #define PROGRAM_OUTPUT_TILE_ELEMS 64
 #endif
@@ -100,6 +106,8 @@ inline __attribute__((noinline)) void run(
     int32_t tile_bytes,
     int32_t row_limit,
     int32_t cols_bands,
+    int32_t tiles_per_group,
+    int32_t input_elems,
     ApplyFn apply) {
   aie::scoped_mode rounding{aie::rounding_mode::conv_even};
 
@@ -117,10 +125,10 @@ inline __attribute__((noinline)) void run(
                      tile)) {
       const int32_t band = tile_index % cols_bands;
       const int32_t row = tile_index / cols_bands;
-      const int32_t local_row = row % PROGRAM_INPUT_GROUP_ROWS;
+      const int32_t local_row = row % tiles_per_group;
       const bfloat16* row_inputs =
           reinterpret_cast<const bfloat16*>(inputs) +
-          local_row * PROGRAM_INPUT_ELEMS;
+          local_row * input_elems;
       apply(tile, row_inputs, outputs + band * PROGRAM_OUTPUT_TILE_ELEMS);
       ++tile_index;
     }

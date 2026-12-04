@@ -218,6 +218,7 @@ def _make_kernels(production=False):
     block_flags = [
         f"-DPROGRAM_BLOCK_BYTES={design.L1_STREAM_BYTES}",
         f"-DPROGRAM_MAX_TILES={design.MAX_TILES_PER_BLOCK}",
+        f"-DPROGRAM_TILES_PER_GROUP={design.INPUT_GROUP_ROWS}",
         f"-DPROGRAM_INPUT_ELEMS={design.INPUT_ELEMS}",
         f"-DPROGRAM_INPUT_GROUP_ROWS={design.INPUT_GROUP_ROWS}",
         f"-DPROGRAM_OUTPUT_TILE_ELEMS={design.OUTPUT_TILE_ELEMS}",

@@ -111,8 +111,13 @@ def _emit_design_meta():
         "kMaxBandsPerChunk": design.MAX_BANDS_PER_CHUNK,
         "kMaxRowsSteps": design.MAX_ROWS_STEPS,
         "kMaxTotalTiles": (
-            design.MAX_ROWS_STEPS * design.MAX_BANDS_PER_CHUNK
+            design.MAX_ROWS_STEPS
+            * design.MAX_BANDS_PER_CHUNK
+            * design.TILES_PER_ROW_Q4_0
         ),
+        "kTileRowsQ4_0": design.TILE_ROWS_Q4_0,
+        "kTileRowsQ6_K": design.TILE_ROWS_Q6_K,
+        "kTilesPerRowQ4_0": design.TILES_PER_ROW_Q4_0,
         "kCfgFormat": design.CFG_FORMAT,
         "kCfgTileBytes": design.CFG_TILE_BYTES,
         "kCfgRowsSteps": design.CFG_ROWS_STEPS,
@@ -127,6 +132,8 @@ def _emit_design_meta():
         "kCfgPrenorm": design.CFG_PRENORM,
         "kCfgPrenormEps": design.CFG_PRENORM_EPS,
         "kCfgPrenormInvK": design.CFG_PRENORM_INV_K,
+        "kCfgTileRows": design.CFG_TILE_ROWS,
+        "kCfgRowTiles": design.CFG_ROW_TILES,
         "kPrenormWeightOffset": design.PRENORM_WEIGHT_OFFSET_BYTES,
         "kConfigLen": design.CONFIG_LEN,
         "kFormatQ4_0": design.FORMAT_Q4_0,

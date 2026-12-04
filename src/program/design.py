@@ -18,6 +18,14 @@ COLS_TILE = 16
 BAND_COLS = GROUPS * COMPUTES_PER_GROUP * COLS_TILE
 TILES_PER_BAND = BAND_COLS // COLS_TILE
 
+# Weight-tile height per format. Q6_K needs 256-row blocks; Q4_0 can use one
+# 64-row record pair per tile. The input object and prenorm keep 256-row steps,
+# so four Q4_0 tiles share one step.
+TILE_ROWS_Q4_0 = 64
+TILE_ROWS_Q6_K = 256
+# Q4_0 tiles per 256-row input step.
+TILES_PER_ROW_Q4_0 = ROWS_STEP // TILE_ROWS_Q4_0
+
 # Buffer geometry.
 L1_STREAM_BYTES = 8192
 L2_STREAM_BYTES = COMPUTES_PER_GROUP * L1_STREAM_BYTES
@@ -27,7 +35,9 @@ CARRY_BYTES = 4096
 MAX_WEIGHT_BLOCKS = 128
 MAX_BANDS_PER_CHUNK = 48
 MAX_ROWS_STEPS = 48
-MAX_TILES_PER_BLOCK = 5
+# An 8 KiB block holds fourteen 576-byte Q4_0 tiles; the +1 keeps the attempt
+# that discovers the next prefix. Q6_K stops earlier when the block is done.
+MAX_TILES_PER_BLOCK = 15
 # Static test path: fixed host buffer for input-group objects.
 MAX_INPUT_GROUPS = 64
 
@@ -64,6 +74,8 @@ CFG_EPILOGUE = 10         # EPILOGUE_* selector
 CFG_PRENORM = 11          # nonzero: this call carries the prenorm body
 CFG_PRENORM_EPS = 12      # f32 bits
 CFG_PRENORM_INV_K = 13    # f32 bits
+CFG_TILE_ROWS = 14        # weight-tile K rows (64 for Q4_0, 256 for Q6_K)
+CFG_ROW_TILES = 15        # live tile rows: ceil(weights_rows / tile_rows)
 
 
 # Tile epilogue selector.  The value is a single exclusive kind; a separate

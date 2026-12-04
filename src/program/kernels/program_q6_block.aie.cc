@@ -13,6 +13,7 @@ extern "C" void program_q6_block(const uint8_t* restrict block,
                                  int32_t row_limit,
                                  int32_t cols_bands) {
   program_block::run(block, carry, inputs, outputs, state, tile_bytes,
-                     row_limit, cols_bands,
+                     row_limit, cols_bands, PROGRAM_TILES_PER_GROUP,
+                     PROGRAM_INPUT_ELEMS,
                      &spiral::quants::q6_k::unpack_mmul<256, 16>);
 }

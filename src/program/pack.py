@@ -10,10 +10,12 @@ from design import (
     BAND_COLS,
     CFG_COLS_BANDS,
     CFG_FORMAT,
+    CFG_ROW_TILES,
     CFG_ROWS_STEPS,
     CFG_SOFT_CAP_HI_LO,
     CFG_SOFT_INV_HI_LO,
     CFG_TILE_BYTES,
+    CFG_TILE_ROWS,
     CFG_TOTAL_TILES,
     FORMAT_Q4_0,
     FORMAT_Q6_K,
@@ -80,7 +82,7 @@ def _softcap_words(soft_cap):
 
 def _make_config(
     format_id, tile_bytes, rows_steps, cols_bands, weights_blocks, total_tiles,
-    soft_cap=0.0,
+    tile_rows, row_tiles, soft_cap=0.0,
 ):
     config = np.zeros(CONFIG_LEN, dtype=np.int32)
     config[CFG_FORMAT] = format_id
@@ -89,6 +91,8 @@ def _make_config(
     config[CFG_COLS_BANDS] = cols_bands
     config[CFG_WEIGHTS_BLOCKS] = weights_blocks
     config[CFG_TOTAL_TILES] = total_tiles
+    config[CFG_TILE_ROWS] = tile_rows
+    config[CFG_ROW_TILES] = row_tiles
     cap_word, inv_word = _softcap_words(soft_cap)
     config[CFG_SOFT_CAP_HI_LO] = np.array(
         [cap_word], dtype=np.uint32
@@ -169,7 +173,7 @@ def build_case(rows_steps, cols_bands, tile_bytes, seed=1,
         raise ValueError("diagnostic case exceeds the output checksum space")
     config = _make_config(
         format_id, tile_bytes, rows_steps, cols_bands, weights_blocks,
-        total_tiles
+        total_tiles, ROWS_STEP, rows_steps
     )
 
     input_offsets = np.arange(
@@ -283,6 +287,8 @@ def _build_quants_case(
         cols_bands,
         weights_blocks,
         total_tiles,
+        ROWS_STEP,
+        rows_steps,
         soft_cap=soft_cap,
     )
 
