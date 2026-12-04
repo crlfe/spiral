@@ -37,9 +37,10 @@ which every artifact in this list wants, lands on a target that also runs
 sparse experts. Either order leaves the other one cheap.
 
 The 64-row tile is measured on the 26B shapes. It wins on the 2112-row FFN
-projections, but `ffn_down_exps` pads at the chain quantum and
-`ffn_gate_up_exps` favors the 256-row tile; the 26B head is `Q6_K` and stays on
-the 256-row path. See [`../tests/bench/tile/README.md`](../tests/bench/tile/README.md).
+projections and on `ffn_gate_up_exps` once the padded row tail is not packed;
+`ffn_down_exps` still pads at the chain quantum but is faster from the finer
+tile. The 26B head is `Q6_K` and stays on the 256-row path. See
+[`../tests/bench/tile/README.md`](../tests/bench/tile/README.md).
 
 ## ISTA Qwen3.8-Flash-Next GSQ-RCO `Q2_0`
 

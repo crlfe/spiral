@@ -333,6 +333,14 @@ the same per-band live tiles as the 256-row path. The stream kernel has a local
 `flow_tile_64` that dequantizes one record pair; the production header and the
 256-row transport are unchanged.
 
+The padded row tail is not packed. `live_row_bands` maps `rows` to the number
+of live row bands in each chain position, and each group's config carries its
+own full/tail input-object counts. Input and weight taps move only the live
+bands; a position entirely past the live rows gets no fill but still runs the
+zero/reduce step and forwards a zero partial. The stream kernel is unchanged;
+only the per-group config and the host taps differ. `--no-row-tail` restores
+the old full-padding layout for A/B.
+
 Formats with a 256-element superblock (`QK = 256`) cannot use 64-row tiles
 because their block spans the whole tile height. The 32- and 64-element formats
 (`q4_0`, `q8_0`, `iq4_nl`, `q2_0`) can.
@@ -342,21 +350,23 @@ Measured on 2026-12-03, same settings as the 256-row table, useful weight GB/s:
 | shape      | 256x16 | 64x16 | notes                                         |
 | :--------- | -----: | ----: | :-------------------------------------------- |
 | 512x2048   |   10.2 |  15.7 | finer chain uses all groups                   |
-| 704x2816   |   19.2 |  21.6 | `L=8`; `L=4` within run noise                 |
+| 704x2816   |   19.2 |  21.7 | `L=8`; `L=4` within run noise                 |
 | 1536x12288 |   42.7 |  45.7 | row-exact, still faster                       |
 | 12288x1536 |   48.5 |  49.7 | row-exact, near tie                           |
 | 5376x21504 |   48.9 |  55.6 | row padding removed                           |
 | 21504x5376 |   48.5 |  56.9 | row and column exact                          |
-| 2816x1408  |   29.3 |  24.3 | 64 rows need six row bands vs two             |
-| 2816x2112  |   30.7 |  38.6 | 256-row quantum pads rows to 4096             |
-| 2112x2816  |   25.3 |  35.3 | 256-row quantum pads rows to 3072             |
+| 2816x1408  |   29.3 |  33.7 | row tail dropped; was 24.3 with full tail     |
+| 2816x2112  |   30.7 |  39.6 | 256-row quantum pads rows to 4096             |
+| 2112x2816  |   25.3 |  36.7 | 256-row quantum pads rows to 3072             |
 
-The 64-row path wins on most shapes, including the row-exact ones. It loses on
-2816x1408, where the 256-row chain covers 1408 columns in one band with two row
-bands and 64 rows need six; the extra segments cost more than the traffic they
-save. The 26B head is `Q6_K`, so it stays on the 256-row path. The earlier
-bf16 object-size model overstated the benefit because it ignored the planner's
-chain and block-rounding costs.
+The 64-row path now wins on every measured shape. Dropping the row tail moved
+704x2816 from 13.63 MB to 9.37 MB per call and 2816x1408 from 22.02 MB to
+20.19 MB, which turned the latter's earlier loss into a win. The 64-row dequant
+body is 3280 B of `.text` with a 4160 B stack frame; the 256-row `unpack_mmul`
+body in the same build is 3200 B with a 2688 B stack frame, and the stream
+object grows by 12 B. The 26B head is `Q6_K`, so it stays on the 256-row path.
+The earlier bf16 object-size model overstated the benefit because it ignored
+the planner's chain and block-rounding costs.
 
 The 262144-column head is not measured here: at the default band it needs 64
 column bands, over the host submission limit, so it stays on the 256-row path.
@@ -400,11 +410,13 @@ python tests/bench/tile/flow.py --mlir out.mlir # emit the design MLIR
 python tests/bench/tile/flow.py --rows 1536 --cols 12288 --reps 4
 python tests/bench/tile/flow.py --rows 704 --cols 2816 --reduce-mask 0x7F
 python tests/bench/tile/flow.py --tile-rows 64 --rows 704 --cols 2816
+python tests/bench/tile/flow.py --tile-rows 64 --rows 704 --cols 2816 --no-row-tail
 python tests/bench/tile/tile_sizes.py   # offline tile-size comparison
 ```
 
 `--tile-rows 64` uses 576 B weight tiles, an 8-row-tile input object, and 4 KiB
 of input; the 256-row path keeps its 2304 B tiles and 4 KiB input object.
+`--no-row-tail` packs the padded row tail, which is only useful for A/B.
 
 `--warmup` and `--iters` control the timed calls, `--reps` the sequence repeats
 per call. `--no-cache` bypasses the aiecc build cache. The 262144-column head

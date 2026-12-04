@@ -210,6 +210,22 @@ UNIFORM_CHAINS = (1, 2, 4, 8)
 UNIFORM_MASKS = {1: 0x00, 2: 0x55, 4: 0x77, 8: 0x7F}
 
 
+def live_row_bands(rows, tile_rows, chain, row_bands):
+    """Return the row bands that hold real K rows in each chain position.
+
+    A chain position owns `row_bands` consecutive row tiles, so the padded tail
+    lands on the last positions. `rows <= 0` means "no live row information";
+    every band is live, which is the old full-padding behaviour.
+    """
+    if rows <= 0:
+        return [row_bands] * GROUPS
+    live_tiles = min(-(-rows // tile_rows), chain * row_bands)
+    return [
+        max(0, min(row_bands, live_tiles - (g % chain) * row_bands))
+        for g in range(GROUPS)
+    ]
+
+
 def band_cols(band_elems, tokens, chain):
     """Cols the whole array covers in one band for a uniform chain."""
     return (
@@ -217,13 +233,13 @@ def band_cols(band_elems, tokens, chain):
     )
 
 
-def plan_shape(rows, cols, band_elems, tokens):
+def plan_shape(rows, cols, band_elems, tokens, tile_rows=256):
     """Pick the uniform chain with the smallest padded weight matrix.
 
     The band and the output object stay fixed across shapes, so only the chain
-    length is free. Padded rows are a multiple of `256 * chain` and padded cols
-    a multiple of `band_cols`; minimize their product, breaking ties toward the
-    shorter chain.
+    length is free. Padded rows are a multiple of `tile_rows * chain` and
+    padded cols a multiple of `band_cols`; minimize their product, breaking
+    ties toward the shorter chain.
     """
     best = None
     for chain in UNIFORM_CHAINS:
@@ -298,13 +314,14 @@ def plan_stream(rows, cols, band_elems, tokens, tile_rows=256):
 
 
 def stream_band_layout(col_bands, stream_cols, band_cols_stream, group_cols,
-                       full_col_tiles, chain, row_bands, tile_bytes,
-                       block_bytes, l2_words):
+                       full_col_tiles, chain, row_bands, live_bands,
+                       tile_bytes, block_bytes, l2_words):
     """Per-band group column tiles, blocks, and stream offsets.
 
     The last column band may be partial, so its groups carry fewer tiles than
     earlier bands. `band_words` keeps one maximum-sized slot per group per
-    band so the stream offset is a simple `c * band_words[g]`.
+    band so the stream offset is a simple `c * band_words[g]`. Row bands past
+    `live_bands[g]` are not packed, so a group with no live rows has no slot.
     """
     group_col_tiles = []
     group_blocks = []
@@ -324,7 +341,9 @@ def stream_band_layout(col_bands, stream_cols, band_cols_stream, group_cols,
         group_col_tiles.append(tiles)
         group_blocks.append(blocks)
     band_words = [
-        row_bands * max(group_blocks[c][g] for c in range(col_bands)) * l2_words
+        live_bands[g]
+        * max(group_blocks[c][g] for c in range(col_bands))
+        * l2_words
         for g in range(GROUPS)
     ]
     weight_prefix = [0] * GROUPS
@@ -366,6 +385,7 @@ def program(
     row_bands: iron.CompileTime[np.int32],
     row_tiles: iron.CompileTime[np.int32],
     tile_rows: iron.CompileTime[np.int32],
+    rows: iron.CompileTime[np.int32],
     col_bands: iron.CompileTime[np.int32],
     col_tiles: iron.CompileTime[np.int32],
     reduce_mask: iron.CompileTime[np.int32],
@@ -388,6 +408,7 @@ def program(
     row_bands = int(row_bands)
     row_tiles = int(row_tiles)
     tile_rows = int(tile_rows)
+    rows = int(rows)
     col_bands = int(col_bands)
     col_tiles = int(col_tiles)
     reduce_mask = int(reduce_mask)
@@ -491,6 +512,7 @@ def program(
                 f"gives {lengths}"
             )
         chain = lengths[0]
+        live_bands = live_row_bands(rows, tile_rows, chain, row_bands)
         band_cols_stream = band_cols(band_elems, tokens, chain)
         full_col_tiles = band_elems // (tokens * 16)
         if col_tiles != full_col_tiles:
@@ -513,8 +535,8 @@ def program(
             total_stream_words,
         ) = stream_band_layout(
             col_bands, layout_cols, band_cols_stream, group_cols,
-            full_col_tiles, chain, row_bands, stream_tile_bytes,
-            stream_block_bytes, l2_words,
+            full_col_tiles, chain, row_bands, live_bands,
+            stream_tile_bytes, stream_block_bytes, l2_words,
         )
         weight_ty = np.ndarray[(stream_block_bytes,), np.dtype[np.uint8]]
         group_weight_ty = np.ndarray[
@@ -536,6 +558,7 @@ def program(
         group_weight_ty = np.ndarray[(group_weight_elems,), BF16]
         carry_ty = None
         state_ty = None
+        live_bands = [row_bands] * GROUPS
 
     input_ty = np.ndarray[(input_elems,), BF16]
     accum_ty = np.ndarray[(band_elems,), np.dtype[np.float32]]
@@ -853,13 +876,13 @@ def program(
                         [total_stream_words],
                         weight_prefix[g] * col_bands + c * band_words[g],
                         [
-                            row_bands * group_blocks[c][g],
+                            live_bands[g] * group_blocks[c][g],
                             COMPUTES_PER_GROUP,
                             block_words,
                         ],
                         [l2_words, block_words, 1],
                     )
-                    if group_blocks[c][g]
+                    if group_blocks[c][g] and live_bands[g]
                     else None
                 )
                 for g in range(GROUPS)
@@ -882,14 +905,22 @@ def program(
             ]
             for c in range(col_bands)
         ]
-    n_input_objects = -(-row_bands // row_tiles)
+    n_input_objects = [
+        -(-live_bands[g] // row_tiles) for g in range(GROUPS)
+    ]
+    input_prefix = [0] * GROUPS
+    for g in range(1, GROUPS):
+        input_prefix[g] = input_prefix[g - 1] + n_input_objects[g - 1]
+    total_input_objects = sum(n_input_objects)
     input_taps = [
         TensorAccessPattern(
-            [GROUPS * n_input_objects * input_elems],
-            g * n_input_objects * input_elems,
-            [n_input_objects, input_elems],
+            [total_input_objects * input_elems],
+            input_prefix[g] * input_elems,
+            [n_input_objects[g], input_elems],
             [input_elems, 1],
         )
+        if n_input_objects[g]
+        else None
         for g in range(GROUPS)
     ]
     config_taps = [
@@ -931,12 +962,20 @@ def program(
                 )
             for c in range(col_bands):
                 for g in range(GROUPS):
+                    if not n_input_objects[g]:
+                        continue
                     input_prods[g].fill(
                         input_src, tap=input_taps[g], group=tg,
                         wait=True,
                     )
                 for g in range(GROUPS):
-                    if weight_stream and group_blocks[c][g] == 0:
+                    if (
+                        weight_stream
+                        and (
+                            group_blocks[c][g] == 0
+                            or live_bands[g] == 0
+                        )
+                    ):
                         continue
                     weight_prods[g].fill(
                         weight_src, tap=weight_taps[c][g], group=tg,
@@ -966,7 +1005,7 @@ def program(
         sequence,
         [
             weight_words_ty,
-            np.ndarray[(GROUPS * n_input_objects * input_elems,), BF16],
+            np.ndarray[(total_input_objects * input_elems,), BF16],
             np.ndarray[(GROUPS * input_elems,), BF16],
             np.ndarray[(GROUPS * col_bands * group_output_elems,), BF16],
             [weight_l2[g].prod(tile=shims[g]) for g in range(GROUPS)],
@@ -978,10 +1017,10 @@ def program(
 
 
 def build_stream_case(row_bands, row_tiles, col_bands, band_elems, tokens,
-                      tile_rows, chain, group_cols, group_col_tiles,
-                      group_blocks, weight_prefix, l2_words, block_words,
-                      tile_bytes, block_bytes, total_stream_words, cols=None,
-                      col_start=0, seed=1):
+                      tile_rows, rows, chain, live_bands, group_cols,
+                      group_col_tiles, group_blocks, weight_prefix, l2_words,
+                      block_words, tile_bytes, block_bytes,
+                      total_stream_words, cols=None, col_start=0, seed=1):
     """Pack real Q4_0 weights, the mmul input order and the reference.
 
     Returns the stream words, the per-group input objects and the f32 band
@@ -990,14 +1029,20 @@ def build_stream_case(row_bands, row_tiles, col_bands, band_elems, tokens,
     then takes 256-row tiles whole or extracts one 64-row record pair. One
     input object holds `row_tiles` row bands of one group's chunk. Multi-band
     shapes pack only the live tiles in each band and take `cols` as the actual
-    width.
+    width; `live_bands` also drops the padded row tail.
     """
     if tokens % 4:
         raise ValueError("the mmul consumes four tokens at a time")
     token_groups = tokens // 4
     row_elems = tokens * tile_rows
     input_elems = row_tiles * row_elems
-    n_input_objects = -(-row_bands // row_tiles)
+    n_input_objects = [
+        -(-live_bands[g] // row_tiles) for g in range(GROUPS)
+    ]
+    input_prefix = [0] * GROUPS
+    for g in range(1, GROUPS):
+        input_prefix[g] = input_prefix[g - 1] + n_input_objects[g - 1]
+    total_input_objects = sum(n_input_objects)
     quants_tests = SRC_ROOT / "quants" / "tests"
     if str(quants_tests) not in sys.path:
         sys.path.insert(0, str(quants_tests))
@@ -1005,6 +1050,9 @@ def build_stream_case(row_bands, row_tiles, col_bands, band_elems, tokens,
 
     fmt = qcommon.load_format("q4_0")
     eff_rows = chain * row_bands * tile_rows
+    live_rows = eff_rows if rows <= 0 else min(rows, eff_rows)
+    live_row_tiles = -(-live_rows // tile_rows)
+    packed_rows = live_row_tiles * tile_rows
     if cols is None:
         repack_cols = max(
             (
@@ -1042,34 +1090,32 @@ def build_stream_case(row_bands, row_tiles, col_bands, band_elems, tokens,
         .reshape(repack_cols // fmt.TILE_COLS, host_rows, fmt.TILE_COLS)
         .transpose(1, 0, 2)
         .reshape(host_rows, repack_cols)
-    )[:eff_rows]
+    )[:packed_rows]
 
     cols_pairs = repack_cols // 16
     if tile_rows == 256:
-        tiles = packed.reshape(-1, tile_bytes)
+        tiles = packed.reshape(-1, tile_bytes)[:live_row_tiles * cols_pairs]
     else:
         transport = packed.reshape(-1, 2304)
-        rows64 = eff_rows // 64
         record_bytes = tile_bytes // 2
-        tiles = np.empty((rows64 * cols_pairs, tile_bytes), dtype=np.uint8)
-        for row64 in range(rows64):
-            rows_tile = row64 // 4
-            local_row = row64 % 4
-            for col_pair in range(cols_pairs):
-                source = transport[rows_tile * cols_pairs + col_pair]
-                first = local_row * record_bytes
-                second = (4 + local_row) * record_bytes
-                out = row64 * cols_pairs + col_pair
-                tiles[out, :record_bytes] = source[
-                    first : first + record_bytes
-                ]
-                tiles[out, record_bytes:] = source[
-                    second : second + record_bytes
-                ]
+        tiles = np.empty(
+            (live_row_tiles * cols_pairs, tile_bytes), dtype=np.uint8
+        )
+        for rt in range(live_row_tiles):
+            transport_row = rt // 4
+            local_row = rt % 4
+            for cp in range(cols_pairs):
+                tile = transport[transport_row * cols_pairs + cp]
+                off0 = local_row * 288
+                off1 = (4 + local_row) * 288
+                tiles[rt * cols_pairs + cp, :288] = tile[off0 : off0 + 288]
+                tiles[rt * cols_pairs + cp, 288:] = tile[off1 : off1 + 288]
     stream = np.zeros(total_stream_words * 4, dtype=np.uint8)
     band_cols_stream = (GROUPS // chain) * group_cols
     band_words = [
-        row_bands * max(group_blocks[c][g] for c in range(col_bands)) * l2_words
+        live_bands[g]
+        * max(group_blocks[c][g] for c in range(col_bands))
+        * l2_words
         for g in range(GROUPS)
     ]
     for c in range(col_bands):
@@ -1079,7 +1125,7 @@ def build_stream_case(row_bands, row_tiles, col_bands, band_elems, tokens,
                 continue
             chain_pos = g % chain
             col_group = g // chain
-            for r in range(row_bands):
+            for r in range(live_bands[g]):
                 for comp in range(COMPUTES_PER_GROUP):
                     buf = np.zeros(
                         group_blocks[c][g] * block_bytes, dtype=np.uint8
@@ -1108,19 +1154,20 @@ def build_stream_case(row_bands, row_tiles, col_bands, band_elems, tokens,
                         ] = buf[b * block_bytes : (b + 1) * block_bytes]
     weight_np = stream.view(np.uint32)
 
-    inputs_rows = np.random.default_rng(seed + 1000).integers(
-        -4, 5, (tokens, eff_rows), dtype=np.int32
+    inputs_rows = np.zeros((tokens, packed_rows), dtype=np.float32)
+    inputs_rows[:, :live_rows] = np.random.default_rng(seed + 1000).integers(
+        -4, 5, (tokens, live_rows), dtype=np.int32
     ).astype(np.float32)
     inputs_np = np.zeros(
-        GROUPS * n_input_objects * input_elems, dtype=bfloat16
+        total_input_objects * input_elems, dtype=bfloat16
     )
     for g in range(GROUPS):
         row_start = (g % chain) * row_bands
-        for io in range(n_input_objects):
+        for io in range(n_input_objects[g]):
             obj = np.zeros(input_elems, dtype=np.float32)
             for rt in range(row_tiles):
                 local_band = io * row_tiles + rt
-                if local_band >= row_bands:
+                if local_band >= live_bands[g]:
                     continue
                 band = row_start + local_band
                 band_rows = inputs_rows[
@@ -1137,7 +1184,7 @@ def build_stream_case(row_bands, row_tiles, col_bands, band_elems, tokens,
                             tg * 4 : (tg + 1) * 4,
                             row_tile * 8 : (row_tile + 1) * 8,
                         ].reshape(-1)
-            base = (g * n_input_objects + io) * input_elems
+            base = (input_prefix[g] + io) * input_elems
             inputs_np[base : base + input_elems] = obj.astype(bfloat16)
 
     slice_elems = tokens * 16
@@ -1193,6 +1240,7 @@ def report(
     row_bands,
     row_tiles,
     tile_rows,
+    rows,
     col_bands,
     col_tiles,
     reduce_mask,
@@ -1252,6 +1300,9 @@ def report(
     if weight_stream:
         tokens = (input_bytes // 2) // (row_tiles * tile_rows)
         group_cols = band_elems * COMPUTES_PER_GROUP // tokens
+        chain = chain_lengths(reduce_mask)[0]
+        live = live_row_bands(rows, tile_rows, chain, row_bands)
+        n_objects = sum(-(-b // row_tiles) for b in live)
         print(
             f"weight stream      : {stream_tile_bytes} B tiles, "
             f"{stream_block_bytes} B blocks, "
@@ -1260,8 +1311,8 @@ def report(
         )
         print(
             f"tokens/row tiles   : {tokens}/{row_tiles}; "
-            f"{row_bands // row_tiles} full + "
-            f"{row_bands % row_tiles} tail input objects; "
+            f"{n_objects} input objects; "
+            f"live row bands {sum(live)} of {GROUPS * row_bands}; "
             f"{group_cols} cols per group",
             file=sys.stderr,
         )
@@ -1380,6 +1431,10 @@ def main(argv=None):
         help="L1 stream block bytes (default: 2048)",
     )
     parser.add_argument(
+        "--no-row-tail", action="store_true",
+        help="pack the padded row tail instead of only live row bands",
+    )
+    parser.add_argument(
         "--reps", type=int, default=64,
         help="sequence repeats per call (default: 64)",
     )
@@ -1444,6 +1499,7 @@ def main(argv=None):
         parser.error("--tile-rows must be 64 or 256")
     if not args.weight_stream and tile_rows != 256:
         parser.error("--tile-rows 64 is only available with --weight-stream")
+    live_rows_arg = 0 if args.no_row_tail else (args.rows or 0)
     if args.stream_tile_bytes is None:
         args.stream_tile_bytes = 576 if tile_rows == 64 else 2304
     row_tiles = args.row_tiles
@@ -1514,7 +1570,9 @@ def main(argv=None):
                 (
                     reduce_mask, chain, row_bands, col_bands,
                     padded_rows, padded_cols,
-                ) = plan_shape(args.rows, args.cols, band_elems, tokens)
+                ) = plan_shape(
+                    args.rows, args.cols, band_elems, tokens, tile_rows
+                )
             else:
                 lengths = chain_lengths(reduce_mask)
                 if len(set(lengths)) != 1:
@@ -1561,6 +1619,7 @@ def main(argv=None):
         "row_bands": row_bands,
         "row_tiles": row_tiles,
         "tile_rows": tile_rows,
+        "rows": live_rows_arg,
         "col_bands": col_bands,
         "col_tiles": col_tiles,
         "reduce_mask": reduce_mask,
@@ -1597,9 +1656,6 @@ def main(argv=None):
 
     group_col_tiles_main = [col_tiles] * GROUPS
     group_blocks = [0] * GROUPS
-    n_full = row_bands // row_tiles
-    row_tail = row_bands % row_tiles
-    n_input_objects = n_full + (1 if row_tail else 0)
     group_cols = band_elems * COMPUTES_PER_GROUP // tokens
     if args.weight_stream:
         lengths = chain_lengths(reduce_mask)
@@ -1609,6 +1665,9 @@ def main(argv=None):
                 f"gives {lengths}"
             )
         chain = lengths[0]
+        live_bands = live_row_bands(
+            live_rows_arg, tile_rows, chain, row_bands
+        )
         tile_bytes = args.stream_tile_bytes
         block_bytes = args.stream_block_bytes
         block_words = block_bytes // 4
@@ -1623,10 +1682,11 @@ def main(argv=None):
             total_stream_words,
         ) = stream_band_layout(
             col_bands, layout_cols, band_cols_stream, group_cols,
-            col_tiles, chain, row_bands, tile_bytes, block_bytes, l2_words,
+            col_tiles, chain, row_bands, live_bands, tile_bytes, block_bytes,
+            l2_words,
         )
         actual_stream_words = sum(
-            row_bands * group_blocks[c][g] * l2_words
+            live_bands[g] * group_blocks[c][g] * l2_words
             for c in range(col_bands)
             for g in range(GROUPS)
         )
@@ -1638,7 +1698,9 @@ def main(argv=None):
             band_elems,
             tokens,
             tile_rows,
+            live_rows_arg,
             chain,
+            live_bands,
             group_cols,
             group_col_tiles_main,
             group_blocks,
@@ -1684,8 +1746,10 @@ def main(argv=None):
             config_words[base + CFG_COL_TILES] = tiles_max
             config_words[base + CFG_BLOCKS] = blocks_max
             config_words[base + CFG_TILE_BYTES] = args.stream_tile_bytes
-            config_words[base + CFG_FULL_GROUPS] = n_full
-            config_words[base + CFG_ROW_TAIL] = row_tail
+            config_words[base + CFG_FULL_GROUPS] = (
+                live_bands[g] // row_tiles
+            )
+            config_words[base + CFG_ROW_TAIL] = live_bands[g] % row_tiles
             for c in range(col_bands):
                 config_words[base + CFG_TILES_BASE + c] = (
                     group_col_tiles_main[c][g]
@@ -1714,8 +1778,14 @@ def main(argv=None):
             useful_weight_bytes = args.reps * element_bytes * (
                 effective[0] * effective[1]
             )
+    if args.weight_stream:
+        total_input_objects = sum(
+            -(-b // row_tiles) for b in live_bands
+        )
+    else:
+        total_input_objects = GROUPS * (-(-row_bands // row_tiles))
     input_bytes_total = args.reps * element_bytes * (
-        col_bands * GROUPS * n_input_objects * input_elems
+        col_bands * total_input_objects * input_elems
         + GROUPS * input_elems
     )
     output_bytes_total = args.reps * element_bytes * (

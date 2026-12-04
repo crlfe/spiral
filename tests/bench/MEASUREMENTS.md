@@ -416,31 +416,47 @@ The fixed max removes the per-shape input capacity and the need to make
 ### 64x16 stream
 
 `--tile-rows 64` uses one 64-row record pair (576 B) per weight tile and eight
-64-row input bands per 4 KiB object. Measured 2026-12-03, `--reps 8`, warmup 5,
-20 iterations; Tctl about 77-97 C, fans 2600-3300 RPM. Useful weight GB/s:
+64-row input bands per 4 KiB object. Measured 2026-12-03, `--reps 8`, warmup
+5-10, 20-30 iterations; Tctl about 77-97 C, fans 2600-3300 RPM. Useful weight
+GB/s:
 
 | shape      | 256x16 | 64x16 | 64x16 chain |
 | :--------- | -----: | ----: | ----------: |
 | 512x2048   |   10.2 |  15.7 |           8 |
-| 704x2816   |   19.2 |  21.6 |           8 |
+| 704x2816   |   19.2 |  21.7 |           8 |
 | 1536x12288 |   42.7 |  45.7 |           8 |
 | 12288x1536 |   48.5 |  49.7 |           8 |
 | 5376x21504 |   48.9 |  55.6 |           4 |
 | 21504x5376 |   48.5 |  56.9 |           8 |
-| 2816x1408  |   29.3 |  24.3 |           8 |
-| 2816x2112  |   30.7 |  38.6 |           8 |
-| 2112x2816  |   25.3 |  35.3 |           8 |
+| 2816x1408  |   29.3 |  33.7 |           8 |
+| 2816x2112  |   30.7 |  39.6 |           8 |
+| 2112x2816  |   25.3 |  36.7 |           8 |
 
-The last three rows are the Gemma 4 26B FFN Q4_0 shapes. The 2112-row shapes
-gain 26-40% because the 256-row quantum pads them to 4096 and 3072 rows and
-64-row tiles cut that to 3072 and 2560. 704x2816 is exact at 64 rows in
-principle, but the planner picks `L=8`, so it pads to 1024 rows at either tile
-shape; its gain comes from tile granularity, not row padding.
+The last three rows are the Gemma 4 26B FFN Q4_0 shapes; 704x2816 is also a
+26B expert tensor. The 64-row path wins on all four once the padded row tail
+is not packed. 704x2816 moves 9.37 MB per call instead of 13.63, and 64x16
+gains 4% over the full-tail layout; 2816x1408 moves 20.19 instead of 22.02 and
+gains 6%, which turns its earlier 17% loss into a win. 2112x2816 gains 12%.
+The 26B head is `Q6_K`, so it stays on the 256-row path.
 
-The path does not win everywhere. 2816x1408 loses 17%: at 256 rows the chain
-fits the 1408 columns in one band with two row bands, while 64 rows need six,
-and the extra segments cost more than the 16% traffic they save. The 26B head
-is `Q6_K`, so it stays on the 256-row path.
+### Row-tail packing
+
+The padded row tail is not packed. `live_row_bands` maps `rows` to the number
+of live `tile_rows` bands per chain position, and each group's config carries
+its own full and tail input-object counts. Input and weight taps move only
+the live bands; a chain position that lies entirely past the live rows gets no
+fill, still runs the zero/reduce step and forwards its (zero) partial sum.
+`--no-row-tail` restores the old full-padding layout for A/B.
+
+Same boot, alternating tail/full, `--reps 8`, warmup 10, 30 iterations, Tctl
+82-86 C: 704x2816 406/423 us, 2816x1408 516/547 us, 2112x2816 735/833 us, and
+the 256-row 704x2816 451/490 us. The 256-row 2112x2816 is a tie (1059/1061
+us) even though it moves 25% fewer weight bytes.
+
+The 64-row dequant body is 3280 B of `.text` with a 4160 B stack frame; the
+256-row `unpack_mmul` body in the same build is 3200 B with a 2688 B stack
+frame. The whole `flow_stream.o` is 4172 B against 4160 B (+12 B), so the finer
+tile costs 1.5 KiB of stack, not text.
 
 On 704x2816, forcing `L=4` gives 768 padded rows. Its first run was 22.3 GB/s
 against 20.5 for `L=8`, but three interleaved A/B pairs gave overlapping means
