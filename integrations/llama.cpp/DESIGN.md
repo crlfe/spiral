@@ -51,9 +51,13 @@ must not recreate the old bf16 prototype.
    block-major stream assembly and end padding.
 8. **Internal CPU fallback.** The backend claims host-compatible ops in
    `supports_op` and executes consecutive runs through `ggml_backend_cpu` graph
-   views. This reduces the Gemma prompt graph to one scheduler split. The
-   fallback defaults to one thread because it runs many small graph views
-   without a persistent threadpool; `SPIRAL_CPU_THREADS` overrides it.
+   views. It also claims `MUL_MAT`s that cannot be packed as Q4_0/Q6_K
+   (F16/F32/BF16 weights and KV-cache views): those run in the same fallback,
+   so the decode graph is one Spiral split. Do not claim a Q4_0/Q6_K `MUL_MAT`
+   whose weight is still in a host buffer — llama.cpp's loader uses
+   `supports_op` to choose the weight buft, and claiming it would keep the
+   weight on the host. The fallback defaults to one thread for decode because
+   it runs many small graph views; `SPIRAL_CPU_THREADS` overrides it.
 
 ## Matchers
 
@@ -155,6 +159,7 @@ epilogue and logs the device-vs-host GELU error.
 | `SPIRAL_NO_GEGLU_FUSE=1` | restore the CPU GLU |
 | `SPIRAL_GEGLU_CHECK=1` | log device-vs-host GELU error |
 | `SPIRAL_NO_PAIR=1` | disable parallel-column chaining (A/B) |
+| `SPIRAL_NO_CLAIM_CPU_MATMUL=1` | A/B: leave F16/F32 host matmuls to the scheduler |
 | `SPIRAL_CPU_THREADS=N` | fallback thread count for every graph (overrides the prefill policy) |
 | `SPIRAL_PREFILL_THREADS=N` | fallback threads for prefill graphs (default `min(8, cores)`); decode stays at one |
 | `SPIRAL_PIPELINE_SLOTS=N` | submit/finish depth (default 2) |
@@ -162,7 +167,7 @@ epilogue and logs the device-vs-host GELU error.
 | `SPIRAL_DMA_LATENCY=1` | hold `/dev/cpu_dma_latency` at 0 |
 | `SPIRAL_DMA_LATENCY_PATH` | override the latency node |
 | `SPIRAL_PROFILE=1` | totals at backend free |
-| `SPIRAL_PROFILE_GRAPH=1` | per-graph wall/CPU/NPU/pack/gather |
+| `SPIRAL_PROFILE_GRAPH=1` | per-graph wall/gap/CPU/NPU/pack/gather and first node |
 | `SPIRAL_PROFILE_NODES=1` | one line per `MUL_MAT` |
 | `SPIRAL_MATMUL_ONLY=1` | diagnostic: restrict the backend to `MUL_MAT` |
 

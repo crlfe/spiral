@@ -237,6 +237,8 @@ struct ggml_backend_spiral {
     double stats_npu_unpack_us = 0.0;
     double stats_pack_us = 0.0;
     double stats_gather_us = 0.0;
+    double stats_gap_us = 0.0;
+    double last_graph_end_us = 0.0;
 
     explicit ggml_backend_spiral(ggml_backend_spiral_device * dev) :
         base{
@@ -711,6 +713,8 @@ bool spiral_cpu_compatible(const ggml_backend_spiral_device * self,
 bool ggml_backend_spiral_device::supports_op(ggml_backend_dev_t dev,
                                              const ggml_tensor * op) {
     static const bool matmul_only = std::getenv("SPIRAL_MATMUL_ONLY") != nullptr;
+    static const bool claim_host_matmul =
+        std::getenv("SPIRAL_NO_CLAIM_CPU_MATMUL") == nullptr;
     auto * self = static_cast<ggml_backend_spiral_device *>(dev->context);
     auto host_owned = [&](const ggml_tensor * t) {
         if (t == nullptr || t->buffer == nullptr) {
@@ -739,8 +743,26 @@ bool ggml_backend_spiral_device::supports_op(ggml_backend_dev_t dev,
             // Returning true for a CPU-buffered weight would keep it on the
             // CPU buffer and prevent llama.cpp from selecting the Spiral
             // weights buft.  Only claim MUL_MAT when it is already in the
-            // Spiral weight buffer.
-            return spiral_supports_mul_mat(self, op);
+            // Spiral weight buffer.  Host matmuls that the NPU kernels cannot
+            // pack (F32/F16/BF16 weights, KV-cache views) are different: run
+            // them through the internal CPU fallback so the scheduler keeps
+            // them in the same Spiral split instead of fragmenting the graph.
+            if (spiral_supports_mul_mat(self, op)) {
+                return true;
+            }
+            if (claim_host_matmul &&
+                op->src[0] != nullptr &&
+                op->src[0]->type != GGML_TYPE_Q4_0 &&
+                op->src[0]->type != GGML_TYPE_Q6_K &&
+                spiral_cpu_compatible(self, op)) {
+                return true;
+            }
+            return false;
+        case GGML_OP_SOFT_MAX:
+            // Claim softmax only with the whole-graph host-matmul claim.  On
+            // its own it becomes a one-node Spiral split between CPU
+            // attention matmuls.
+            return claim_host_matmul && spiral_cpu_compatible(self, op);
         default:
             if (matmul_only) {
                 return false;
@@ -2036,6 +2058,10 @@ enum ggml_status spiral_graph_compute(ggml_backend_t backend, ggml_cgraph * cgra
         }
     }
     const double graph_start = spiral_now_us();
+    const double graph_gap_us =
+        self->profile_graph && self->last_graph_end_us > 0.0
+            ? graph_start - self->last_graph_end_us
+            : 0.0;
     const uint64_t calls0 = self->stats_mul_mats;
     const uint64_t cpu_nodes0 = self->stats_cpu_nodes;
     const uint64_t cpu_batches0 = self->stats_cpu_batches;
@@ -2521,21 +2547,27 @@ enum ggml_status spiral_graph_compute(ggml_backend_t backend, ggml_cgraph * cgra
         }
     }
     deferred.clear();
-    const double graph_us = spiral_now_us() - graph_start;
+    const double graph_end = spiral_now_us();
+    const double graph_us = graph_end - graph_start;
     self->stats_wall_us += graph_us;
+    self->stats_gap_us += graph_gap_us;
     self->stats_graphs++;
     if (self->profile_graph) {
-        GGML_LOG_INFO("spiral graph %llu: wall=%.3f ms cpu=%.3f npu=%.3f "
-                      "pack=%.3f gather=%.3f calls=%llu cpu_nodes=%llu cpu_batches=%llu\n",
+        self->last_graph_end_us = graph_end;
+        GGML_LOG_INFO("spiral graph %llu: wall=%.3f gap=%.3f ms cpu=%.3f "
+                      "npu=%.3f pack=%.3f gather=%.3f calls=%llu cpu_nodes=%llu "
+                      "cpu_batches=%llu first=%s\n",
                       (unsigned long long) self->stats_graphs,
                       graph_us / 1000.0,
+                      graph_gap_us / 1000.0,
                       (self->stats_cpu_us - cpu0) / 1000.0,
                       (self->stats_npu_us - npu0) / 1000.0,
                       (self->stats_pack_us - pack0) / 1000.0,
                       (self->stats_gather_us - gather0) / 1000.0,
                       (unsigned long long) (self->stats_mul_mats - calls0),
                       (unsigned long long) (self->stats_cpu_nodes - cpu_nodes0),
-                      (unsigned long long) (self->stats_cpu_batches - cpu_batches0));
+                      (unsigned long long) (self->stats_cpu_batches - cpu_batches0),
+                      cgraph->n_nodes > 0 ? cgraph->nodes[0]->name : "-");
     }
     return GGML_STATUS_SUCCESS;
 }
@@ -2550,6 +2582,7 @@ void spiral_backend_free(ggml_backend_t backend) {
             "  npu mulmat:   %.3f ms  calls=%llu chains=%llu fused_softcap=%llu fused_geglu=%llu ffn_chains=%llu prenorm=%llu prenorm_chains=%llu row_chunks=%llu col_chunks=%llu max_slots=%d\n"
             "  npu stages:   txn=%.3f input=%.3f kernel=%.3f unpack=%.3f ms\n"
             "  host:         pack=%.3f gather=%.3f ms\n"
+            "  graph gaps:   %.3f ms\n"
             "  cpu threads:  decode=%d prefill=%d fixed=%d\n"
             "  weight prep:  %.3f ms  tensors=%llu\n",
             (unsigned long long) self->stats_graphs,
@@ -2574,6 +2607,7 @@ void spiral_backend_free(ggml_backend_t backend) {
             self->stats_npu_unpack_us / 1000.0,
             self->stats_pack_us / 1000.0,
             self->stats_gather_us / 1000.0,
+            self->stats_gap_us / 1000.0,
             self->cpu_threads_decode,
             self->cpu_threads_prefill,
             self->cpu_threads_fixed ? 1 : 0,

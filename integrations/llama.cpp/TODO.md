@@ -30,9 +30,9 @@ steps in [`README.md`](README.md), numbers in
       garbage (and `gemma-4-E2B_q4_0-it.gguf --device Spiral0 -ngl 0` does the
       same); the identical command with `SPIRAL_MATMUL_ONLY=1`, which leaves
       the glue on the real CPU backend, is correct, and `--device none` is
-      correct. The fallback claims the whole 485-split graph and executes
-      thousands of nodes, so the defect is in the fallback graph views or the
-      mixed-device assignment, not in the model or the NPU path.
+      correct. The fallback claims the whole graph and executes thousands of
+      nodes, so the defect is in the fallback graph views or the mixed-device
+      assignment, not in the model or the NPU path.
 - [ ] Greedy divergence from the CPU starts late rather than never: on a
       24-token prompt and a 64-token completion, NPU and CPU agree to character
       112 (~25 tokens) and then differ (`inherent` vs `physical`).
@@ -56,10 +56,12 @@ steps in [`README.md`](README.md), numbers in
          can be respected (see the aliasing rule in `DESIGN.md`).
    - [ ] Keep the per-shape fallback for shared-KV layers (Q only).
 3. **Broader decode path.**
-   - [ ] Measure backend splits/token and the CPU segments between them.
-   - [ ] Decide whether to support more ggml ops on Spiral (RMS_NORM, GEGLU,
-         ROPE) or rely on the scheduler. Device-side links belong to
-         `src/program/TODO.md`; the backend only needs to stop splitting there.
+   - [x] Measure backend splits/token and the CPU segments between them. The
+         decode forward is one Spiral split; the current breakdown is in
+         `docs/measurements.md` § 2.
+   - [ ] Move RMS norm, RoPE and attention to the device. The backend no
+         longer splits at those ops; the remaining cost is CPU execution inside
+         the one graph. Device-side links belong to `src/program/TODO.md`.
    - [x] RMS-norm prelude matcher and dynamic switch (production only,
          `SPIRAL_NO_PRENORM=1` is the A/B switch). It covers the FFN gate+up
          chain. The attention norm stays on the host: Q/K/V are non-adjacent
@@ -108,6 +110,15 @@ steps in [`README.md`](README.md), numbers in
    (54.4 t/s at 67.2 C, ~2.8k RPM; iGPU 87.9 t/s at 60.9 C and ~3.6k RPM)
    shows the remaining heat is host work, so device-side norm/RoPE/attention
    is the next E2B lever before adding slots or A4B.
+   - [x] Claim host `MUL_MAT`s that cannot be packed as Q4_0/Q6_K (attention
+         matmuls, F16 `per_layer_model_proj`) so they run in the internal
+         fallback and the scheduler keeps the decode graph as one Spiral split.
+         `SPIRAL_NO_CLAIM_CPU_MATMUL=1` is the A/B; numbers are in
+         `docs/measurements.md` § 3. Do not claim Q4_0/Q6_K host weights: the
+         loader uses `supports_op` to choose the Spiral weights buft.
+   - [ ] Soak the one-graph path. It is +10% decode with identical output and
+         neutral prefill in short runs, but regresses sharply if the decode
+         fallback uses more than one thread.
 
 ## Open questions
 
