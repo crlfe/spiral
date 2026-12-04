@@ -96,4 +96,72 @@ inline void unpack_mmul(const uint8_t* packed,
   }
 }
 
+// Fused unpack and mmul for one 64-row record pair per 16-column tile: two
+// 288-byte records, the first for columns 0-7 and the second for 8-15. This is
+// the single-record form used when the host extracts 64-row tiles from the
+// canonical 256-row transport. The caller must zero outputs and select
+// `aie::rounding_mode::conv_even` before calling this.
+template <int weights_cols>
+inline void unpack_mmul_64(const uint8_t* packed,
+                           const bfloat16* inputs,
+                           float* outputs) {
+  static_assert(weights_cols % kTransportTileCols == 0,
+                "weights_cols must cover whole 16-column tiles");
+
+  constexpr int kColsPairs = weights_cols / kTransportTileCols;
+  constexpr int kTilesPerBlock = kBlockRows / spiral::quants::kMmulWeightsRows;
+  constexpr int kMmulInputsElems = spiral::quants::kMmulInputsElems;
+  constexpr int kMmulOutputsElems = spiral::quants::kMmulOutputsElems;
+  using InputVec = aie::vector<bfloat16, kMmulInputsElems>;
+  using OutputVec = aie::vector<float, kMmulOutputsElems>;
+
+  const auto input_tiles = reinterpret_cast<const InputVec*>(inputs);
+  auto output_tiles = reinterpret_cast<OutputVec*>(outputs);
+
+  for (int col_pair = 0; col_pair < kColsPairs; ++col_pair) {
+    const uint8_t* tile = packed + col_pair * 2 * kPackedRecordBytes;
+    const uint8_t* scales0 = tile;
+    const uint8_t* payloads0 = tile + kPackedScalesPerRecordBytes;
+    const uint8_t* scales1 = tile + kPackedRecordBytes;
+    const uint8_t* payloads1 = scales1 + kPackedScalesPerRecordBytes;
+
+    OutputVec* outputs_tile0 = output_tiles + 2 * col_pair;
+    OutputVec* outputs_tile1 = outputs_tile0 + 1;
+
+    MMUL accumulator0(*outputs_tile0);
+    MMUL accumulator1(*outputs_tile1);
+
+    aie::vector<bfloat16, 32> hi32;
+    aie::vector<bfloat16, 32> lo32;
+    split_fp16x32_exact(scales0, scales1, hi32, lo32);
+
+#pragma unroll
+    for (int block = 0; block < kBlocksPerRecord; ++block) {
+      aie::vector<bfloat16, kMmulWeightsElems> hi0;
+      aie::vector<bfloat16, kMmulWeightsElems> lo0;
+      aie::vector<bfloat16, kMmulWeightsElems> hi1;
+      aie::vector<bfloat16, kMmulWeightsElems> lo1;
+      detail::expand_scale64(hi32, block, hi0);
+      detail::expand_scale64(lo32, block, lo0);
+      detail::expand_scale64(hi32, kBlocksPerRecord + block, hi1);
+      detail::expand_scale64(lo32, kBlocksPerRecord + block, lo1);
+
+#pragma unroll
+      for (int tile_index = 0; tile_index < kTilesPerBlock; ++tile_index) {
+        const int absolute_tile = block * kTilesPerBlock + tile_index;
+        const InputVec& inputs_tile = input_tiles[absolute_tile];
+        spiral::quants::mmul_weights_tile(
+            accumulator0, inputs_tile,
+            detail::dequantize_tile(payloads0, block, tile_index, hi0, lo0));
+        spiral::quants::mmul_weights_tile(
+            accumulator1, inputs_tile,
+            detail::dequantize_tile(payloads1, block, tile_index, hi1, lo1));
+      }
+    }
+
+    *outputs_tile0 = accumulator0.template to_vector<float>();
+    *outputs_tile1 = accumulator1.template to_vector<float>();
+  }
+}
+
 }  // namespace spiral::quants::q4_0

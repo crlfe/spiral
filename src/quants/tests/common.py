@@ -184,16 +184,15 @@ def add_common_args(parser):
     parser.add_argument("--cols", type=int)
 
 
-def resolve_shape(fmt, format_name, rows, cols):
+def resolve_shape(fmt, format_name, rows, cols, rows_multiple=None):
     rows = rows if rows is not None else fmt.DEFAULT_ROWS
     cols = cols if cols is not None else fmt.DEFAULT_COLS
     constants = layout_constants(format_name)
     if rows <= 0 or cols <= 0:
         raise ValueError("rows and cols must be positive")
-    if rows % constants["kRowsMultiple"] != 0:
-        raise ValueError(
-            f"rows must be a multiple of {constants['kRowsMultiple']}"
-        )
+    multiple = rows_multiple or constants["kRowsMultiple"]
+    if rows % multiple != 0:
+        raise ValueError(f"rows must be a multiple of {multiple}")
     if cols % constants["kTileCols"] != 0:
         raise ValueError(
             f"cols must be a multiple of {constants['kTileCols']}"
@@ -371,12 +370,15 @@ def _write_shim(source, tag):
     return path
 
 
-def _npu_shim(format_name, body_path, weights_rows, weights_cols, tag):
+def _npu_shim(format_name, body_path, weights_rows, weights_cols, tag,
+              tile_rows=None):
     definitions = {
         "QUANTS_FORMAT": format_name,
         "QUANTS_WEIGHTS_ROWS": weights_rows,
         "QUANTS_WEIGHTS_COLS": weights_cols,
     }
+    if tile_rows is not None:
+        definitions["QUANTS_TILE_ROWS"] = tile_rows
     source = _shim_source(body_path, definitions)
     return _write_shim(source, tag)
 
@@ -571,6 +573,7 @@ def build_mmul_program(
     outputs_elems,
     weights_rows,
     weights_cols,
+    tile_rows=None,
 ):
     (
         iron,
@@ -584,12 +587,15 @@ def build_mmul_program(
         NPU2,
     ) = _require_iron()
     tag = f"quants_mmul_{format_name}_{weights_rows}x{weights_cols}"
+    if tile_rows is not None and tile_rows != weights_rows:
+        tag += f"_t{tile_rows}"
     shim = _npu_shim(
         format_name,
         MMUL_SHIM,
         weights_rows,
         weights_cols,
         tag,
+        tile_rows=tile_rows,
     )
     source_files = [
         str(shim),

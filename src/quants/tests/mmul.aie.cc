@@ -7,6 +7,9 @@
 #ifndef QUANTS_WEIGHTS_COLS
 #error "QUANTS_WEIGHTS_COLS must be defined"
 #endif
+#ifndef QUANTS_TILE_ROWS
+#define QUANTS_TILE_ROWS QUANTS_WEIGHTS_ROWS
+#endif
 
 #define QUANTS_STRINGIFY_(x) #x
 #define QUANTS_STRINGIFY(x) QUANTS_STRINGIFY_(x)
@@ -29,7 +32,11 @@ extern "C" void quants_unpack_mmul_all(const uint8_t* packed,
 
   aie::scoped_mode rounding{aie::rounding_mode::conv_even};
   event0();
+#if QUANTS_TILE_ROWS == 64
+  unpack_mmul_64<QUANTS_WEIGHTS_COLS>(packed, inputs, outputs);
+#else
   unpack_mmul<QUANTS_WEIGHTS_ROWS, QUANTS_WEIGHTS_COLS>(packed, inputs,
                                                         outputs);
+#endif
   event1();
 }
