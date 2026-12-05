@@ -113,7 +113,10 @@ def build_program(part_tiles):
             arg_types=[q_ty, kv_ty, state_ty],
             source_file=str(KERNEL_TILE),
             include_dirs=[str(COMMON), str(SRC_ROOT)],
-            compile_flags=COMPILE_FLAGS + ["-DATTN_DISABLE_EVENTS=1"],
+            compile_flags=COMPILE_FLAGS + [
+                "-DATTN_DISABLE_EVENTS=1",
+                "-DATTN_PRECISE_ACCUM=1",
+            ],
         )
         finish = ExternalFunction(
             "chain4_finish",

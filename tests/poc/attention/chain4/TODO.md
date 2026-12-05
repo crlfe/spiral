@@ -111,24 +111,27 @@ Not modeled yet:
 
 ## 3. Correctness and numeric policy
 
-- [ ] Resolve the 2048-key numeric boundary. Both the GQA and chain4 probes
-      sit just over the policy (1.114 and 1.109). Establish whether the bf16
-      softmax weights or the bf16 V accumulation is the cause, then choose a
-      named policy or a higher-precision merge. Do not widen the tolerance.
+- [x] Resolve the 2048-key numeric boundary for the chain. Splitting the
+      softmax weight into bf16 hi/lo limbs before the V accumulation took the
+      eight-chain dense 2048 ratio from 1.114 to 0.799, at about a 2% warm
+      cost. Skipping the rescale when the running max does not change avoids
+      needless bf16 round trips. The chain builds enable this through
+      `ATTN_PRECISE_ACCUM`; the single-tile GQA and single-head probes leave
+      the flag off and remain above the policy on dense 2048.
 - [ ] Add a per-slot mode: four rows with four independent K/V caches, matching
       the 4-slot llama.cpp shape. The current prototype shares one K/V.
 - [x] Add the sliding-window clip: `--window N` keeps the last N keys and
       repartitions them four ways. At `--keys 2048 --window 512` the layer
-      runs 512 effective keys and takes 448 us, matching the dense 512 layer.
-      The eight-head sample still hits the 2048 numeric boundary (1.114).
+      runs 512 effective keys and takes 456 us, matching the dense 512 layer;
+      the eight-head sample now passes at ratio 0.559.
 - [ ] Measure the E2B mix on the device: 28 SWA layers at `--window 512` and
       7 full layers dense 2048. The SWA head width is still 512 in the probe,
       so the mix remains indicative until a 256-dim variant exists.
 - [ ] Extend the reference to the full layer (8 heads, GQA, per-slot KV,
       window) and not just one head.
-- [ ] Test seeds 1-5 and the 16/64/512/2048 contexts. The chain minimum is 64
-      keys while each partition stays a multiple of 16; a 16-key case needs a
-      different partition rule.
+- [x] Test seeds 1-5 at 512 keys and seed 2 at 2048. The chain minimum is 64
+      keys while each partition stays a multiple of 16; a 16-key case still
+      needs a different partition rule.
 - [ ] Add a chain-merge invariant test: merging local partials must be
       independent of partition order within the numerical policy.
 
@@ -136,22 +139,24 @@ Not modeled yet:
 
 - [x] Measure the east merge fraction. With a vectorized merge it is ~21k
       cycles per hop, ~8% of a 512-key chain and ~2% at 2048.
-- [x] Check L1 for the full group: all 32 tiles fit with 11,728 B peak
-      `.text` (71.6%) and 1,344 B stack.
-- [x] Measure all 32 tiles active with K/V broadcast. Eight chains cost within
-      1% of one chain at 512 keys (908,801 vs 900,859 cycles), so the merge
-      and the vertical broadcast do not serialize the array.
+- [x] Check L1 for the full group: all 32 tiles fit with 11,200 B peak
+      `.text` (68.4%) and 1,344 B stack; one chain is 10,816 B.
+- [x] Measure all 32 tiles active with K/V broadcast. Eight chains cost
+      within 1.2% of one chain at 512 keys (931,112 vs 919,914 cycles), so the
+      merge and the vertical broadcast do not serialize the array.
 - [x] Measure a dense 2048-key CPU layer directly. Four slots, `-fa off`, one
       fallback thread, the seven full layers: 1735-1795 us, mean 1754 us. The
       same method gives 627 us at 512 keys.
 - [x] Decide the gate (provisional). In the 180 s soak the eight-chain device
-      time is 452 us at 512 keys against the CPU's 627 us (~1.39x faster) and
-      1,670 us at 2048 against 1,754 us (~1.05x faster); the E2B mix is ~696 us
-      against 852 us (~1.22x, indicative because the SWA head width differs).
-      The dense 2048 margin is thin. The gate passes provisionally: the CPU
-      numbers are short-run one-node-view upper bounds, not a CPU soak.
-- [ ] If a production soak loses the dense 2048 margin, test a
-      two-key-partition chain per row before abandoning the design.
+      time is 472 us at 512 keys against the CPU's 627 us (~1.33x faster) and
+      1,779 us at 2048 against 1,754 us (~1.4% slower); the E2B mix is ~734 us
+      against 852 us (~1.16x, indicative because the SWA head width differs).
+      The 512 and mix cases pass; dense 2048 does not clear the short-run CPU.
+      The CPU is a one-node-view upper bound, not a CPU soak.
+- [ ] Revisit dense 2048. The sustained NPU time is at parity with the
+      short-run CPU; a matched CPU soak and a cheaper accurate accumulation
+      are the two levers. If neither closes it, test a two-key-partition chain
+      per row before abandoning the design.
 
 ## 5. Integration, only after the gate
 

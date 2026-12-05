@@ -77,7 +77,26 @@ static inline void rescale_output(float* acc, float corr) {
   }
 }
 
-// accum += p * V[key], one native bf16 mac into the f32 accumulator.
+// accum += p * V[key].
+#ifdef ATTN_PRECISE_ACCUM
+// Split p into bf16 hi/lo limbs so the softmax weight keeps about 16 mantissa
+// bits; V is already bf16.
+static inline void add_output(float* acc, const bfloat16* v, float p) {
+  const bfloat16 p_hi = bfloat16(p);
+  const bfloat16 p_lo = bfloat16(p - float(p_hi));
+  const BfVec pv_hi = aie::broadcast<bfloat16, kLane>(p_hi);
+  const BfVec pv_lo = aie::broadcast<bfloat16, kLane>(p_lo);
+#pragma unroll 4
+  for (int d = 0; d < kHeadDim; d += kLane) {
+    aie::accum<accfloat, kLane> y;
+    y.from_vector(aie::load_v<kLane>(acc + d));
+    const BfVec vv = aie::load_v<kLane>(v + d);
+    y = aie::mac(y, vv, pv_hi);
+    y = aie::mac(y, vv, pv_lo);
+    aie::store_v(acc + d, y.template to_vector<float>());
+  }
+}
+#else
 static inline void add_output(float* acc, const bfloat16* v, float p) {
   const BfVec pv = aie::broadcast<bfloat16, kLane>(bfloat16(p));
 #pragma unroll 4
@@ -89,5 +108,6 @@ static inline void add_output(float* acc, const bfloat16* v, float p) {
     aie::store_v(acc + d, y.template to_vector<float>());
   }
 }
+#endif
 
 }  // namespace spiral::poc::attention

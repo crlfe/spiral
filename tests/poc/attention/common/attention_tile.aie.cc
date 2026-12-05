@@ -49,7 +49,16 @@ extern "C" void attention_tile(const bfloat16* q, const bfloat16* kv,
     state->m[r] = m_new;
 
     float* acc = state->acc + r * kHeadDim;
+#ifdef ATTN_PRECISE_ACCUM
+    // Most tiles do not raise the running max.  Skipping the rescale keeps
+    // the f32 accumulator exact instead of round-tripping it through bf16
+    // hi/lo limbs for corr == 1.
+    if (corr != 1.0f) {
+      rescale_output(acc, corr);
+    }
+#else
     rescale_output(acc, corr);
+#endif
 
     float sum_p = 0.0f;
 #pragma unroll 1

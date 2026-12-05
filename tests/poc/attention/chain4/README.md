@@ -67,69 +67,55 @@ whole device, so tracing all 32 tiles is rejected at lowering.
 
 ## Results
 
-One chain, four tiles:
+| keys | one-chain cycles | eight-chain cycles | eight-chain error | ratio |
+| ---: | ---------------: | -----------------: | ----------------: | ----: |
+|   64 |          177,073 |            183,720 |          0.003888 | 0.453 |
+|  512 |          919,914 |            931,112 |          0.001753 | 0.637 |
+| 2048 |        3,560,553 |          4,319,704 |          0.001093 | 0.799 |
 
-| keys | chain cycles | cycles/key | end-tile merge |
-| ---: | -----------: | ---------: | -------------: |
-|   64 |      173,969 |      2,718 |         72,196 |
-|  512 |      900,859 |      1,759 |         72,783 |
-| 2048 |    3,360,468 |      1,641 |         65,159 |
+One-chain errors are 0.003856, 0.001204 and 0.000773 at 64, 512 and 2048.
+Cycles vary by about 1% between runs; the table is one session. The
+eight-chain 2048 span includes cross-chain start/end skew; the one-chain
+column is the per-chain work.
 
-Eight chains, 32 tiles:
-
-| keys | layer cycles | cycles/key | max abs error | tolerance ratio |
-| ---: | -----------: | ---------: | ------------: | --------------: |
-|   64 |      180,456 |      2,820 |      0.004741 |           0.553 |
-|  512 |      908,801 |      1,775 |      0.002684 |           0.975 |
-| 2048 |    3,383,577 |      1,652 |      0.001525 |           1.114 |
-
-One-chain correctness:
-
-| keys | max abs error | tolerance ratio |
-| ---: | ------------: | --------------: |
-|   64 |      0.005188 |           0.796 |
-|  512 |      0.002390 |           0.912 |
-| 2048 |      0.001109 |           1.109 |
-
-Layer cycles are the span from the earliest chain start to the latest chain
-end. Cycle counts vary by about 1% between runs; the tables are one session,
-so compare values within a boot. Seeds 1-3 verify the one-chain probe at 64 and
-512 keys; seeds 1-5 verify the eight-chain probe at 512 keys with ratios
-0.59-0.98. The 2048 runs fail the `max(1e-3, 1e-2 * scale)` probe policy at
-1.109 and 1.114, the same bf16 softmax-weight boundary as the GQA probe. Do not
-widen the tolerance to hide it.
+Seeds 1-5 verify at 512 keys; seed 2 also verifies at 2048 (ratio 0.670). The
+2048 dense case now passes the `max(1e-3, 1e-2 * scale)` policy. The chain
+build defines `ATTN_PRECISE_ACCUM`: the softmax weight is split into bf16 hi/lo
+limbs before the V accumulation, and a tile whose running max does not change
+skips the rescaling round trip. The older single-tile GQA and single-head
+probes leave the flag off and remain above the policy on dense 2048; their
+one-state accumulation lacks the chain's partition plus f32 merge.
 
 ## Window
 
 `--window N` keeps only the last N keys and repartitions that window four
 ways. At `--keys 2048 --window 512` the layer runs 512 effective keys in
-4 x 128 partitions and takes 448 us on the NPU, the same as the dense 512
+4 x 128 partitions and takes 456 us on the NPU, the same as the dense 512
 layer. The reference is computed from the clipped K/V.
 
-The eight-head windowed sample still hits the 2048 numeric boundary
-(ratio 1.114); the one-head probe passes at 0.620. That is the known bf16
-softmax-weight limit, not the clip. E2B's SWA layers also use 256-wide heads,
-so a faithful mix still needs a 256-dim variant.
+The eight-head windowed sample passes at ratio 0.559. E2B's SWA layers also use
+256-wide heads while the probe uses 512, so a faithful mix still needs a
+256-dim variant.
 
 ## The eight chains are free
 
-| keys | one chain | eight chains | change |
-| ---: | --------: | -----------: | -----: |
-|   64 |   173,969 |      180,456 |  +3.7% |
-|  512 |   900,859 |      908,801 |  +0.9% |
-| 2048 | 3,360,468 |    3,383,577 |  +0.7% |
+| keys |  one chain | eight chains | change |
+| ---: | ---------: | -----------: | -----: |
+|  512 |   458.2 us |     459.2 us |  +0.2% |
+| 2048 | 1,734.2 us |   1,660.9 us |  -4.2% |
 
-The layer cycle count is essentially the one-chain count. Eight parallel
-chains, the
-vertical K/V broadcast, the duplicated column streams and the 32-tile
-occupancy do not add measurable serialization at these sizes.
+The wall-clock device time is essentially the one-chain time, and at 2048 the
+eight chains are a little faster. Eight parallel chains, the vertical K/V
+broadcast, the duplicated column streams and the 32-tile occupancy do not add
+measurable serialization.
 
 ## Merge cost
 
-Local attention is linear in keys: ~103k cycles per 16-key tile, so ~827k at
-512 keys and ~3.28M at 2048. The merge is not: each hop is ~21k cycles, and
-the chain-end merge is ~65-73k including the f32 accumulator transfer and the
-final store. The merge is 8% of a 512-key chain and 2% at 2048.
+Local attention is linear in keys: ~110k cycles per 16-key tile after the
+hi/lo weight split, so ~880k at 512 keys and ~3.5M at 2048. The merge is not:
+each hop is ~21k cycles, and the chain-end merge is ~65-73k including the f32
+accumulator transfer and the final store. The merge is ~8% of a 512-key chain
+and ~2% at 2048.
 
 The first merge version used a scalar 16-lane loop. That throttled the sender
 to ~460k cycles per hop and made the 512-key chain 2.49M cycles. Replacing the
@@ -137,37 +123,24 @@ lane loop with 16-lane `aie::load_v`/`aie::mul`/`aie::store_v` took the hop to
 ~21k and the chain to 0.90M. Vectorizing the final bf16 store removed a
 further ~240k constant from the end tile.
 
-Program memory:
-
-| probe        | peak `.text` |   stack |
-| :----------- | -----------: | ------: |
-| one chain    |     10,576 B | 1,344 B |
-| eight chains |     11,728 B | 1,344 B |
-
-The eight-chain peak is 71.6% of 16 KiB, on the chain-end cores in columns 3
-and 7.
+Program memory, no-trace builds: peak `.text` 11,200 B of 16 KiB (68.4%) on
+the eight-chain end cores; one chain is 10,816 B. Max stack frame is 1,344 B.
 
 ## Timing
 
-Cycles are the kernel comparison. Wall-clock comes from the same helper the
-other probes use: `run_iters` with five warm-up calls and twenty timed calls.
-The runtime returns a dispatch result, so `bench.npu` is submit-to-completion
-on the host clock, less the median empty-dispatch overhead (~50-60 us). That
-is a measured device time, not a clock conversion. `e2e` is the whole Python
-call and is dominated by host staging.
+Wall-clock comes from `run_iters` with five warm-up calls and twenty timed
+calls. The runtime returns a dispatch result, so `bench.npu` is
+submit-to-completion on the host clock, less the median empty-dispatch
+overhead (~50-60 us). That is a measured device time, not a clock conversion.
+`e2e` is the whole Python call and is dominated by host staging (~4-6 ms).
 
-| probe        | keys | NPU median |    NPU min | e2e median |
-| :----------- | ---: | ---------: | ---------: | ---------: |
-| one chain    |   64 |   100.4 us |    87.5 us |    4.87 ms |
-| eight chains |   64 |   110.5 us |    96.1 us |    4.05 ms |
-| one chain    |  512 |   445.5 us |   436.5 us |    6.36 ms |
-| eight chains |  512 |   450.6 us |   435.7 us |    4.39 ms |
-| one chain    | 2048 | 1,668.0 us | 1,634.7 us |    5.88 ms |
-| eight chains | 2048 | 1,627.3 us | 1,617.1 us |    5.60 ms |
-
-The one-chain and eight-chain NPU times agree within 3%, so the eight chains
-really do run in parallel. The e2e column is the per-call host cost that the
-old whole-call wall was mostly measuring; it is not the attention kernel.
+| probe        | keys | NPU median |    NPU min |
+| :----------- | ---: | ---------: | ---------: |
+| eight chains |   64 |   111.4 us |    99.1 us |
+| eight chains |  512 |   459.2 us |   452.9 us |
+| eight chains | 2048 | 1,660.9 us | 1,648.9 us |
+| one chain    |  512 |   458.2 us |   452.7 us |
+| one chain    | 2048 | 1,734.2 us | 1,666.7 us |
 
 CPU attention is a direct measurement, not a derived mix: four slots,
 `-fa off`, one fallback thread, summing `kq`, `kq_soft_max`, `kqv` and
@@ -177,22 +150,19 @@ llama.cpp `build-server` and `gemma-4-E2B_q4_0-it.gguf`: `llama-server -np 4
 -fa off -lv 4` with `SPIRAL_PROFILE_CPU=1`, `SPIRAL_CPU_THREADS=1` and four
 concurrent requests. The 2048 run uses a 2021-token prompt padded to 2048
 keys; its last decode batch is `ne=[2048,4,8,2]`, normalized by its eight
-rows. The 512 run pads to 512 keys. The 512 figure is close to the earlier
-661 us record.
+rows. The 512 run pads to 512 keys.
 
-| case       | keys |     time |
+| case       | keys |     warm |
 | :--------- | :--- | -------: |
-| 8 chains   | 512  |   451 us |
+| 8 chains   | 512  |   459 us |
 | CPU        | 512  |   627 us |
-| 8 chains   | 2048 | 1,627 us |
+| 8 chains   | 2048 | 1,661 us |
 | CPU        | 2048 | 1,754 us |
 
-The warm eight-chain layer is ~1.39x faster than the CPU at the 512 window
-and ~1.08x faster on a dense 2048 layer; the soak below shrinks the dense
-margin to ~1.05x. The E2B mix is ~686 us against the CPU's
-852 us (~1.24x), but it is indicative: E2B's SWA layers use 256-wide heads
-while this CPU run and the probe use 512. The 512 and dense 2048 rows are
-like-for-like.
+The warm layer is ~1.37x faster than the CPU at 512 and ~1.06x faster on a
+dense 2048 layer. The soak below changes the dense 2048 result. The E2B mix is
+indicative: E2B's SWA layers use 256-wide heads while this CPU run and the
+probe use 512.
 
 The CPU numbers are upper bounds because `SPIRAL_PROFILE_CPU` runs each node
 as a one-node view; they are short-run figures, not a CPU soak.
@@ -206,39 +176,22 @@ observed, not controlled. Last-60 s values:
 
 | keys | sustained per round |  warm 5+20 |   Tctl | fans | iGPU |
 | ---: | ------------------: | ---------: | -----: | ---: | ---: |
-|  512 |            452.2 us |   450.6 us | 67.2 C | 2607 | 44 C |
-| 2048 |          1,670.3 us | 1,627.3 us | 47.6 C |    0 | 43 C |
+|  512 |            472.2 us |   459.2 us | 71.0 C | 2796 | 47 C |
+| 2048 |          1,779.3 us | 1,660.9 us | 49.1 C |    0 | 44 C |
 
-Sustained performance holds within 0.4% at 512 and 2.6% at 2048. The 512 stress
-run is the hotter one: its host batch rate is ~2.7x the 2048 run's, so the CPU
-package heats even though the 2048 round does more NPU work. The 512 run
-reaches a fan-on plateau; the clean 2048 run stays fanless. This is a dense
-stress loop, not the production per-token layer rate.
+Sustained performance holds within 2.8% at 512 and 7.1% at 2048. The 512
+stress run is the hotter one: its host batch rate is ~2.7x the 2048 run's, so
+the CPU package heats even though the 2048 round does more NPU work. The 512
+run reaches a fan-on plateau; the clean 2048 run stays fanless. A second 2048
+soak measured 1,839.6 us, so the sustained range is 1,779-1,840 us. This is a
+dense stress loop, not the production per-token layer rate.
 
-With the soak values the gate is: 512 keys 452 us against the CPU's 627 us
-(~1.39x faster), 2048 keys 1,670 us against 1,754 us (~1.05x faster). The E2B
-mix is ~696 us against 852 us (~1.22x, indicative). The dense 2048 margin is
-thin but positive. The CPU side is not soaked, so treat the ratio as
-provisional pending a matched CPU run.
-
-## Scaling
-
-`--rounds N` repeats the fill/run/drain sequence inside one dispatch, so the
-per-call setup is paid once. `--reclaim-bds` lets it run eight rounds without
-exhausting the 16 buffer descriptors. This is a cross-check on the `run_iters`
-numbers:
-
-| keys | marginal per round (min) | marginal per round (late) |
-| ---: | -----------------------: | ------------------------: |
-|  512 |                   454 us |                   1086 us |
-| 2048 |                 1,619 us |                  2,083 us |
-
-The min-based marginal matches the `run_iters` NPU median (451 and 1,627 us),
-so the warm device time is consistent across two independent methods. The late
-marginal is an e2e number and includes host staging plus the power-limited
-state; it is not the device time and not a serialization bug.
-The no-compute wall delta was also tried, but the async fills overlap
-differently without the tile calls, so that baseline is not quoted.
+With the soak values the gate is: 512 keys 472 us against the CPU's 627 us
+(~1.33x faster) and the E2B mix ~734 us against 852 us (~1.16x, indicative).
+Dense 2048 is 1,779 us against 1,754 us, so the NPU is about 1.4% slower in
+the sustained soak; the warm 5+20 run is 1.06x faster. The dense 2048 margin
+is therefore gone, while the 512 and mix cases remain ahead. The CPU side is
+not soaked, so the ratios are provisional.
 
 ## Scope
 
@@ -250,23 +203,22 @@ Working:
   eight-chain probe;
 - east cascade carrying `(m,l,y)`;
 - chain-end output only;
-- chain-level cycles from the start and end tiles.
+- chain-level cycles from the start and end tiles;
+- the sliding-window clip.
 
 Not covered yet:
 
 - Q through the per-group split weight stream (Q is still a broadcast FIFO);
-- sliding-window key clipping;
 - per-slot KV caches;
 - KV append, Q/K norm, RoPE;
 - output projection;
-- production reconfiguration boundary.
+- production reconfiguration boundary;
+- a 256-wide SWA head variant for a faithful E2B mix.
 
 ## Next
 
-The wall-clock comparison now passes provisionally. The remaining work is in
-[`TODO.md`](TODO.md):
-
-1. resolve the 2048 numeric boundary before claiming an exact full layer;
-2. move Q to the per-group split weight stream;
-3. measure the E2B mix on the device with the new window clip;
-4. repeat the CPU comparison in a matched soak.
+1. Move Q to the per-group split weight stream.
+2. Measure the E2B mix on the device with the window clip.
+3. Soak the CPU side for a matched comparison.
+4. Revisit the dense 2048 margin: the sustained NPU time is at parity with the
+   short-run CPU island, so the gate for the seven full layers is open.
