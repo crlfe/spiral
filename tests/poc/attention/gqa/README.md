@@ -55,21 +55,21 @@ and one KV head. The CPU numbers are the sum of the `kq-*`, `kq_soft_max-*`,
 `kqv-*` and `kqv_out-*` nodes for the last decode step; `SPIRAL_PROFILE_CPU`
 runs each node as a one-node view, so these are upper bounds.
 
-| context | CPU per layer | NPU per layer | note |
-| --: | --: | --: | :-- |
-| 16 | 186 us | 67.6 us | NPU wins; 94,623 cycles at 1.4 GHz |
-| 512 | 661 us | ~2.16 ms | NPU estimate: 32 tiles x 94,623 cycles |
-| 2048 | 888 us | ~3.46 ms weighted | 28 SWA layers at 512 keys, 7 full layers at 2048 |
+| context | CPU per layer |    NPU cycles | note                            |
+| ------: | ------------: | ------------: | :------------------------------ |
+|      16 |        186 us |        94,623 | one 16-key tile                 |
+|     512 |        661 us |     3,027,936 | 32 tiles                        |
+|    2048 |        888 us |    ~4,845,000 | 28 SWA at 512, 7 full at 2048   |
 
-The crossover is between 16 and 512 keys. At 512 keys, where all 35 layers use
-the same 512-key extent, the NPU kernel is about **3.3x slower per layer** than
-the one-thread CPU island. E2B has 28 sliding-window layers capped at 512 and
-7 full layers; weighting the probe gives ~3.46 ms/layer at 2048, about **3.9x**
-slower than the CPU's 888 us.
+The CPU numbers are wall-clock node sums. The NPU column is cycles only.
+Under the repository time rule (`AGENTS.md`) those cycles are not converted to
+time; the earlier 1.4 GHz table and a later 2.11 GHz attempt are withdrawn. A
+wall-clock NPU kernel measurement is still needed, so this probe cannot place
+a crossover yet.
 
-The windowed run cuts the KV tiles from 128 to 32 for an SWA layer. Dense 2048
-would be ~8.65 ms/layer, so the window is essential to the comparison, but it
-does not rescue the current kernel.
+E2B has 28 sliding-window layers capped at 512 and 7 full layers. Weighting
+the per-tile cycle count gives ~4.85M cycles/layer at 2048. Dense 2048 is
+12.11M cycles; the window cuts the KV tiles from 128 to 32.
 
 The CPU numbers include per-node dispatch; the 512-key attention matmuls are
 633 us of the 661 us, so the conclusion is not a dispatch artifact.

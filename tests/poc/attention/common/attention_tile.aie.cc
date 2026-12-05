@@ -3,7 +3,9 @@
 extern "C" void attention_tile(const bfloat16* q, const bfloat16* kv,
                                float* state_buf) {
   using namespace spiral::poc::attention;
+#ifndef ATTN_DISABLE_EVENTS
   event0();
+#endif
   const bfloat16* k = kv;
   const bfloat16* v = kv + kTileKeys * kHeadDim;
   auto* state = reinterpret_cast<State*>(state_buf);
@@ -58,5 +60,7 @@ extern "C" void attention_tile(const bfloat16* q, const bfloat16* kv,
     }
     state->l[r] = state->l[r] * corr + sum_p;
   }
+#ifndef ATTN_DISABLE_EVENTS
   event1();
+#endif
 }

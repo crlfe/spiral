@@ -1,0 +1,536 @@
+"""Eight-chain east-cascade attention for one layer.
+
+Eight heads, one per chain. Each chain spans four columns in one compute row
+(columns 0-3 or 4-7) and cascades its `(m,l,y)` state east. K/V key partitions
+arrive through the eight column input streams, each broadcast down the four
+compute rows, so the same partition feeds every head at that chain position.
+Q is one broadcast stream per head.
+
+The device kernels are the sibling one-chain kernels; this entry point changes
+only the host topology and the number of live chains.
+"""
+
+import argparse
+import re
+import sys
+from pathlib import Path
+
+import numpy as np
+from ml_dtypes import bfloat16
+
+HERE = Path(__file__).resolve().parent
+ATTN = HERE.parent
+COMMON = ATTN / "common"
+SRC_ROOT = next(
+    path for path in (HERE, *HERE.parents)
+    if (path / "src" / "funcs" / "tests").is_dir()
+)
+FUNCS_TESTS = SRC_ROOT / "src" / "funcs" / "tests"
+if str(FUNCS_TESTS) not in sys.path:
+    sys.path.insert(0, str(FUNCS_TESTS))
+
+import common  # noqa: E402
+
+HEADS = 8
+ROWS = 4
+HEAD_DIM = 512
+COLUMNS = 8
+CHAIN_LEN = 4
+CORE_ROW0 = 2
+TILE_KEYS = int(
+    re.search(
+        r"constexpr int kTileKeys = (\d+);",
+        (COMMON / "attention_common.aie.h").read_text(),
+    ).group(1)
+)
+KERNEL_ZERO = COMMON / "attention_zero.aie.cc"
+KERNEL_TILE = COMMON / "attention_tile.aie.cc"
+KERNEL_FINISH = HERE / "chain4_finish.aie.cc"
+KERNEL_START = HERE / "chain4_start.aie.cc"
+KERNEL_MID = HERE / "chain4_mid.aie.cc"
+KERNEL_END = HERE / "chain4_end.aie.cc"
+KERNEL_EXCHANGE = HERE / "chain4_exchange.aie.h"
+KERNEL_COMMON = COMMON / "attention_common.aie.h"
+COMPILE_FLAGS = ["-Rpass-missed=loop-unroll"]
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="eight-chain attention layer")
+    parser.add_argument("--keys", type=int, default=512)
+    parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--warmup", type=int, default=5)
+    parser.add_argument("--iters", type=int, default=20)
+    parser.add_argument("--no-trace", action="store_true")
+    parser.add_argument(
+        "--no-compute",
+        action="store_true",
+        help="skip the attention tile calls for a wall-clock baseline",
+    )
+    parser.add_argument(
+        "--rounds",
+        type=int,
+        default=1,
+        help="sequence rounds inside one dispatch",
+    )
+    parser.add_argument(
+        "--sync-fills",
+        action="store_true",
+        help="wait for each fill; needed for many rounds",
+    )
+    parser.add_argument(
+        "--reclaim-bds",
+        action="store_true",
+        help="let aiecc reuse runtime-sequence BD ids across rounds",
+    )
+    return parser.parse_args()
+
+
+def reference(q, k, v):
+    scale = 1.0 / np.sqrt(HEAD_DIM)
+    scores = q.astype(np.float32) @ k.astype(np.float32).T * scale
+    scores -= scores.max(axis=1, keepdims=True)
+    weights = np.exp(scores)
+    weights /= weights.sum(axis=1, keepdims=True)
+    return weights @ v.astype(np.float32)
+
+
+def chain_cell(head):
+    """Return (tile row, base column) for a head's chain."""
+    return CORE_ROW0 + head % ROWS, (head // ROWS) * CHAIN_LEN
+
+
+def head_tap(head):
+    from aie.helpers.taplib import TensorAccessPattern
+
+    return TensorAccessPattern(
+        (HEADS * ROWS * HEAD_DIM,),
+        head * ROWS * HEAD_DIM,
+        [1, 1, 1, ROWS * HEAD_DIM],
+        [ROWS * HEAD_DIM, 0, 0, 1],
+    )
+
+
+def column_tap(column, part_tiles):
+    from aie.helpers.taplib import TensorAccessPattern
+
+    elems = part_tiles * 2 * TILE_KEYS * HEAD_DIM
+    return TensorAccessPattern(
+        (COLUMNS * elems,),
+        column * elems,
+        [part_tiles, 1, 1, 2 * TILE_KEYS * HEAD_DIM],
+        [2 * TILE_KEYS * HEAD_DIM, 0, 0, 1],
+    )
+
+
+def build_program(
+    part_tiles, compute=True, rounds=1, sync_fills=False, reclaim_bds=False
+):
+    from aie import iron
+    from aie.dialects._aie_enum_gen import AIETileType
+    from aie.iron import (
+        Buffer,
+        ExternalFunction,
+        In,
+        ObjectFifo,
+        Out,
+        Program,
+        Runtime,
+        Worker,
+    )
+    from aie.iron.controlflow import range_
+    from aie.iron.device import NPU2, Tile
+
+    q_ty = np.ndarray[(ROWS, HEAD_DIM), np.dtype[bfloat16]]
+    q_buf_ty = np.ndarray[(HEADS * ROWS * HEAD_DIM,), np.dtype[bfloat16]]
+    kv_ty = np.ndarray[(2, TILE_KEYS, HEAD_DIM), np.dtype[bfloat16]]
+    kv_buf_ty = np.ndarray[
+        (COLUMNS * part_tiles * 2 * TILE_KEYS * HEAD_DIM,), np.dtype[bfloat16]
+    ]
+    state_ty = np.ndarray[(16 + ROWS * HEAD_DIM,), np.dtype[np.float32]]
+
+    def build(
+        q: In,
+        kv: In,
+        out: Out,
+        *,
+        trace_size: iron.CompileTime[np.int32] = 0,
+        trace_config: iron.CompileTime[object] = None,
+    ):
+        zero = ExternalFunction(
+            "attention_zero",
+            arg_types=[state_ty],
+            source_file=str(KERNEL_ZERO),
+            include_dirs=[str(COMMON), str(SRC_ROOT)],
+            compile_flags=COMPILE_FLAGS + ["-DATTN_CHAIN_TRACE_BEGIN=1"],
+        )
+        tile = ExternalFunction(
+            "attention_tile",
+            arg_types=[q_ty, kv_ty, state_ty],
+            source_file=str(KERNEL_TILE),
+            include_dirs=[str(COMMON), str(SRC_ROOT)],
+            compile_flags=COMPILE_FLAGS + ["-DATTN_DISABLE_EVENTS=1"],
+        )
+        finish = ExternalFunction(
+            "chain4_finish",
+            arg_types=[],
+            source_file=str(KERNEL_FINISH),
+            include_dirs=[str(HERE), str(COMMON), str(SRC_ROOT)],
+            compile_flags=COMPILE_FLAGS,
+        )
+        start = ExternalFunction(
+            "chain4_start",
+            arg_types=[state_ty],
+            source_file=str(KERNEL_START),
+            include_dirs=[str(HERE), str(COMMON), str(SRC_ROOT)],
+            compile_flags=COMPILE_FLAGS,
+        )
+        mid = ExternalFunction(
+            "chain4_mid",
+            arg_types=[state_ty],
+            source_file=str(KERNEL_MID),
+            include_dirs=[str(HERE), str(COMMON), str(SRC_ROOT)],
+            compile_flags=COMPILE_FLAGS,
+        )
+        end = ExternalFunction(
+            "chain4_end",
+            arg_types=[state_ty, q_ty],
+            source_file=str(KERNEL_END),
+            include_dirs=[str(HERE), str(COMMON), str(SRC_ROOT)],
+            compile_flags=COMPILE_FLAGS,
+        )
+
+        q_fifos = [
+            ObjectFifo(q_ty, name=f"q{head}", depth=1) for head in range(HEADS)
+        ]
+        kv_fifos = [
+            ObjectFifo(kv_ty, name=f"kv{col}", depth=1) for col in range(COLUMNS)
+        ]
+        out_fifos = [
+            ObjectFifo(q_ty, name=f"out{head}", depth=1)
+            for head in range(HEADS)
+        ]
+        states = [
+            Buffer(state_ty, name=f"state{head}_{pos}")
+            for head in range(HEADS)
+            for pos in range(CHAIN_LEN)
+        ]
+
+        def local_body(q_cons, kv_cons, state, zero, tile):
+            q_buf = q_cons.acquire(1)
+            zero(state)
+            for _ in range_(part_tiles):
+                kv = kv_cons.acquire(1)
+                if compute:
+                    tile(q_buf, kv, state)
+                kv_cons.release(1)
+            return q_buf
+
+        def body_start(q_cons, kv_cons, state, zero, tile, start, finish):
+            q_buf = local_body(q_cons, kv_cons, state, zero, tile)
+            start(state)
+            finish()
+            q_cons.release(1)
+
+        def body_mid(q_cons, kv_cons, state, zero, tile, mid, finish):
+            q_buf = local_body(q_cons, kv_cons, state, zero, tile)
+            mid(state)
+            finish()
+            q_cons.release(1)
+
+        def body_end(q_cons, kv_cons, out_prod, state, zero, tile, end, finish):
+            q_buf = local_body(q_cons, kv_cons, state, zero, tile)
+            out_buf = out_prod.acquire(1)
+            end(state, out_buf)
+            out_prod.release(1)
+            finish()
+            q_cons.release(1)
+
+        workers = [[None] * CHAIN_LEN for _ in range(HEADS)]
+        for head in range(HEADS):
+            row, base_col = chain_cell(head)
+            for pos in range(CHAIN_LEN):
+                col = base_col + pos
+                if pos == 0:
+                    body, chain_fn = body_start, start
+                elif pos < CHAIN_LEN - 1:
+                    body, chain_fn = body_mid, mid
+                else:
+                    body, chain_fn = body_end, end
+                args = [
+                    q_fifos[head].cons(),
+                    kv_fifos[col].cons(),
+                    states[head * CHAIN_LEN + pos],
+                    zero,
+                    tile,
+                    chain_fn,
+                    finish,
+                ]
+                if pos == CHAIN_LEN - 1:
+                    args.insert(2, out_fifos[head].prod())
+                # The trace overlay has only 32 packet IDs for the whole
+                # device, so measure the chain start and end of each chain.
+                traced = pos in (0, CHAIN_LEN - 1)
+                workers[head][pos] = Worker(
+                    body,
+                    args,
+                    tile=Tile(
+                        col=col, row=row, tile_type=AIETileType.CoreTile
+                    ),
+                    while_true=trace_size == 0,
+                    trace=1 if traced else None,
+                    stack_size=8192,
+                )
+            for pos in range(CHAIN_LEN - 1):
+                iron.CascadeFlow(
+                    workers[head][pos], workers[head][pos + 1]
+                )
+
+        def sequence(
+            q_buf,
+            kv_buf,
+            out_buf,
+            qp0, qp1, qp2, qp3, qp4, qp5, qp6, qp7,
+            kp0, kp1, kp2, kp3, kp4, kp5, kp6, kp7,
+            oc0, oc1, oc2, oc3, oc4, oc5, oc6, oc7,
+        ):
+            q_prods = [qp0, qp1, qp2, qp3, qp4, qp5, qp6, qp7]
+            kv_prods = [kp0, kp1, kp2, kp3, kp4, kp5, kp6, kp7]
+            out_conss = [oc0, oc1, oc2, oc3, oc4, oc5, oc6, oc7]
+            for _ in range(rounds):
+                for head, prod in enumerate(q_prods):
+                    prod.fill(q_buf, tap=head_tap(head), wait=sync_fills)
+                for col, prod in enumerate(kv_prods):
+                    prod.fill(
+                        kv_buf,
+                        tap=column_tap(col, part_tiles),
+                        wait=sync_fills,
+                    )
+                for head, cons in enumerate(out_conss):
+                    cons.drain(out_buf, tap=head_tap(head), wait=True)
+
+        runtime_args = [q_buf_ty, kv_buf_ty, q_buf_ty]
+        runtime_args += [fifo.prod() for fifo in q_fifos]
+        runtime_args += [fifo.prod() for fifo in kv_fifos]
+        runtime_args += [fifo.cons() for fifo in out_fifos]
+        runtime = Runtime(sequence, runtime_args)
+        flat_workers = [w for chain in workers for w in chain]
+        program = Program(NPU2(), runtime, flat_workers)
+        if trace_size > 0:
+            from aie.utils.trace.events import CoreEvent
+
+            traced_workers = [
+                workers[head][pos]
+                for head in range(HEADS)
+                for pos in (0, CHAIN_LEN - 1)
+            ]
+            program.enable_trace(
+                trace_size,
+                workers=traced_workers,
+                coretile_events=[
+                    CoreEvent.INSTR_EVENT_0,
+                    CoreEvent.INSTR_EVENT_1,
+                ],
+            )
+        return program.resolve_program()
+
+    return iron.jit(
+        source_files=[
+            str(KERNEL_ZERO),
+            str(KERNEL_TILE),
+            str(KERNEL_FINISH),
+            str(KERNEL_START),
+            str(KERNEL_MID),
+            str(KERNEL_END),
+            str(KERNEL_COMMON),
+            str(KERNEL_EXCHANGE),
+        ],
+        compile_flags=COMPILE_FLAGS,
+        aiecc_flags=["--reclaim-runtime-bds"] if reclaim_bds else [],
+    )(build)
+
+
+def prepare(keys, seed):
+    """Build the host inputs and reference for one layer."""
+    part = keys // CHAIN_LEN
+    if keys <= 0 or keys % (CHAIN_LEN * TILE_KEYS) or part % TILE_KEYS:
+        raise SystemExit(
+            f"--keys must be a multiple of {CHAIN_LEN * TILE_KEYS}"
+        )
+    part_tiles = part // TILE_KEYS
+
+    rng = np.random.default_rng(seed)
+    q = (
+        rng.normal(0.0, 1.0, (HEADS, ROWS, HEAD_DIM))
+        .astype(np.float32)
+        .astype(bfloat16)
+    )
+    k = (
+        rng.normal(0.0, 1.0, (keys, HEAD_DIM))
+        .astype(np.float32)
+        .astype(bfloat16)
+    )
+    v = (
+        rng.normal(0.0, 1.0, (keys, HEAD_DIM))
+        .astype(np.float32)
+        .astype(bfloat16)
+    )
+    expected = np.stack([reference(q[h], k, v) for h in range(HEADS)])
+    scale = float(np.max(np.abs(expected)))
+    tolerance = max(1e-3, 1e-2 * scale)
+
+    kv_parts = []
+    for pos in range(CHAIN_LEN):
+        start = pos * part
+        kpart = k[start : start + part]
+        vpart = v[start : start + part]
+        kv_parts.append(
+            np.stack(
+                [
+                    kpart.reshape(part_tiles, TILE_KEYS, HEAD_DIM),
+                    vpart.reshape(part_tiles, TILE_KEYS, HEAD_DIM),
+                ],
+                axis=1,
+            ).reshape(-1)
+        )
+    # Each column owns one key partition; the two column sets duplicate them.
+    kv_cols = np.concatenate([kv_parts[col % CHAIN_LEN] for col in range(COLUMNS)])
+
+    return {
+        "keys": keys,
+        "part": part,
+        "part_tiles": part_tiles,
+        "q": q,
+        "kv_cols": kv_cols,
+        "expected": expected,
+        "tolerance": tolerance,
+    }
+
+
+def main():
+    args = parse_args()
+    if args.no_compute and not args.no_trace:
+        raise SystemExit("--no-compute requires --no-trace")
+    data = prepare(args.keys, args.seed)
+    part = data["part"]
+    part_tiles = data["part_tiles"]
+    q = data["q"]
+    kv_cols = data["kv_cols"]
+    expected = data["expected"]
+    tolerance = data["tolerance"]
+
+    print(
+        f"keys: {args.keys}, partitions: {CHAIN_LEN} x {part}, "
+        f"tiles/partition: {part_tiles}, heads: {HEADS}, columns: {COLUMNS}"
+    )
+    if not common.npu_available():
+        print("ERROR: no NPU device available")
+        return 1
+
+    program = build_program(
+        part_tiles,
+        compute=not args.no_compute,
+        rounds=args.rounds,
+        sync_fills=args.sync_fills,
+        reclaim_bds=args.reclaim_bds,
+    )
+    from aie import iron
+
+    out = iron.zeros((HEADS * ROWS * HEAD_DIM,), dtype=bfloat16)
+    args_in = [
+        iron.tensor(q.reshape(-1), dtype=bfloat16),
+        iron.tensor(kv_cols, dtype=bfloat16),
+        out,
+    ]
+    intervals = {}
+    kernel_dir = None
+    try:
+        if args.no_trace:
+            from aie.utils.benchmark import run_iters
+
+            bench = run_iters(
+                program, *args_in, warmup=args.warmup, iters=args.iters
+            )
+            stats = bench.npu or bench.dispatch or bench.e2e
+            source = (
+                "npu" if bench.npu else "dispatch" if bench.dispatch else "e2e"
+            )
+        else:
+            intervals, kernel_dir = common.run_traced(
+                program, args_in, f"attention_eight_chains_{args.keys}"
+            )
+            elapsed = 0.0
+    except common.NpuUnavailable as exc:
+        print(f"ERROR: {exc}")
+        return 1
+    except Exception as exc:
+        if common.is_device_error(exc):
+            print(f"ERROR: {exc}")
+            return 1
+        raise
+
+    if args.no_compute:
+        print(
+            f"{source}: median {stats.median_us:.1f} us, "
+            f"min {stats.min_us:.1f} us, p95 {stats.p95_us:.1f} us, "
+            f"n {stats.n}"
+        )
+        if bench.e2e is not stats:
+            print(f"e2e: median {bench.e2e.median_us:.1f} us")
+        print("no-compute baseline (output not checked)")
+        return 0
+
+    actual = np.asarray(out, dtype=np.float32).reshape(HEADS, ROWS, HEAD_DIM)
+    error = np.abs(actual - expected)
+    ratio = float(error.max()) / tolerance
+    if args.no_trace:
+        print(
+            f"{source}: median {stats.median_us:.1f} us, "
+            f"min {stats.min_us:.1f} us, p95 {stats.p95_us:.1f} us, "
+            f"n {stats.n}"
+        )
+        if bench.e2e is not stats:
+            print(f"e2e: median {bench.e2e.median_us:.1f} us")
+        if bench.dispatch_overhead is not None:
+            print(
+                f"dispatch overhead: median "
+                f"{bench.dispatch_overhead.median_us:.1f} us"
+            )
+    else:
+        import statistics
+
+        top = common.top_level_intervals(intervals)
+        cycles = common.total_cycles(top)
+        bodies = [
+            interval["cycles"]
+            for interval in top
+            if interval["depth"] == 0
+        ]
+        merges = [
+            interval["cycles"]
+            for intervals_by_tile in intervals.values()
+            for interval in intervals_by_tile
+            if interval["depth"] == 1
+        ]
+        print(f"layer cycles: {cycles}")
+        print(f"cycles/key: {cycles / args.keys:.3f}")
+        print(
+            f"workers: {len(top)}, body min/median/max: "
+            f"{min(bodies)}/{int(statistics.median(bodies))}/{max(bodies)}"
+        )
+        if merges:
+            print(
+                f"merge min/median/max: "
+                f"{min(merges)}/{int(statistics.median(merges))}/{max(merges)}"
+            )
+        common.print_program_size(kernel_dir)
+    print(f"max abs error: {error.max():.6f}")
+    print(f"worst tolerance ratio: {ratio:.3f}")
+    if ratio <= 1.0:
+        print("verified attention layer")
+        return 0
+    print("FAILED attention layer")
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
