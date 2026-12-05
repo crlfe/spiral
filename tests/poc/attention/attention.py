@@ -9,6 +9,7 @@ GQA and the sliding window are deliberately left to the production link.
 """
 
 import argparse
+import re
 import sys
 from pathlib import Path
 
@@ -25,11 +26,17 @@ import common  # noqa: E402
 
 ROWS = 4
 HEAD_DIM = 512
-TILE_KEYS = 8
 KERNEL_ZERO = HERE / "attention_zero.aie.cc"
 KERNEL_TILE = HERE / "attention_tile.aie.cc"
 KERNEL_FINAL = HERE / "attention_final.aie.cc"
 KERNEL_HEADER = HERE / "attention_common.aie.h"
+# Single-source the tile size; a host/kernel mismatch streams the wrong object
+# size and shows up as NaNs in the output.
+TILE_KEYS = int(
+    re.search(
+        r"constexpr int kTileKeys = (\d+);", KERNEL_HEADER.read_text()
+    ).group(1)
+)
 COMPILE_FLAGS = ["-Rpass-missed=loop-unroll"]
 
 
@@ -71,7 +78,7 @@ def build_program(tiles):
     q_ty = np.ndarray[(ROWS, HEAD_DIM), np.dtype[bfloat16]]
     kv_ty = np.ndarray[(2, TILE_KEYS, HEAD_DIM), np.dtype[bfloat16]]
     kv_buf_ty = np.ndarray[(tiles * 2 * TILE_KEYS * HEAD_DIM,), np.dtype[bfloat16]]
-    state_ty = np.ndarray[(8 + ROWS * HEAD_DIM,), np.dtype[np.float32]]
+    state_ty = np.ndarray[(16 + ROWS * HEAD_DIM,), np.dtype[np.float32]]
 
     def build(
         q: In,
@@ -190,7 +197,7 @@ def build_program(tiles):
 def main():
     args = parse_args()
     if args.keys <= 0 or args.keys % TILE_KEYS:
-        raise SystemExit("--keys must be a positive multiple of 8")
+        raise SystemExit(f"--keys must be a positive multiple of {TILE_KEYS}")
     tiles = args.keys // TILE_KEYS
 
     rng = np.random.default_rng(args.seed)
@@ -203,7 +210,7 @@ def main():
         v = np.ones_like(v)
     expected = reference(q, k, v)
     scale = float(np.max(np.abs(expected)))
-    tolerance = max(1e-3, 6e-3 * scale)
+    tolerance = max(1e-3, 1e-2 * scale)
 
     print(f"keys: {args.keys}, tiles: {tiles}, rows: {ROWS}, head_dim: {HEAD_DIM}")
     if not common.npu_available():

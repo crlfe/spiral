@@ -16,8 +16,9 @@ was `${VIRTUAL_ENV}/../my_install/mlir/bin`.
 ## Decode attention
 
 `attention/` is a one-head, four-row decode attention probe: streamed K/V, online
-softmax and a f32 reference. It establishes the dataflow and the scalar
-correctness baseline; the scalar `scores*V` update is not yet competitive. See
+softmax and a f32 reference. The vectorized bf16 hi/lo accumulator reaches
+~6.3k cycles/key, a 75x improvement over the scalar baseline, but a full
+8-head/layer comparison against the CPU is still open. See
 [`attention/README.md`](attention/README.md).
 
 ## Bulk Memory Bandwidth

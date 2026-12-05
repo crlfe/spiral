@@ -1,5 +1,5 @@
-> Role: record (proof of concept). The scalar kernel is a correctness and
-> dataflow baseline, not a performance result.
+> Role: record (proof of concept). The vectorized kernel is a decode-attention
+> feasibility probe, not a production policy.
 
 # Decode attention probe
 
@@ -15,58 +15,66 @@ are not included.
 
 ```text
 attention.py              host packing, JIT program, reference and timing
-attention_common.aie.h    constants, state, fast_exp, dot and output update
+attention_common.aie.h    constants, state, fast_exp, vector dot/update
 attention_zero.aie.cc     zero the running max/sum and f32 accumulator
 attention_tile.aie.cc     one 8-key tile: QK^T, online softmax, scores*V
 attention_final.aie.cc    divide by the softmax sum and store bf16
 ```
+
+The f32 accumulator is 64-byte aligned in `State`. A 64-lane vector store to a
+32-byte-aligned base silently corrupts the running max/sum; the padding is not
+optional.
 
 ## Run
 
 ```sh
 source tools/env.sh
 python tests/poc/attention/attention.py --keys 8
-python tests/poc/attention/attention.py --keys 64 --no-trace
+python tests/poc/attention/attention.py --keys 64
+python tests/poc/attention/attention.py --keys 512 --no-trace
 ```
 
 `--simple` uses zero Q/K and unit V to check the softmax/accumulator plumbing.
-`--no-trace` skips the per-tile trace and reports wall time; use it for contexts
-where the trace-event pairing is not reliable.
+`--no-trace` skips the per-tile trace and reports wall time; the trace event
+pairing is unreliable above 8 tiles.
 
 ## Result
 
-One head, four rows, head dim 512, seed 1, 8 keys (one tile):
+One head, four rows, head dim 512, seed 1:
 
-```text
-cycles        3,800,464
-cycles/key      475,058
-max abs error     0.007766
-tolerance ratio   0.799
-```
+| keys | tiles | mode | cycles | cycles/key | max abs error | ratio |
+| --: | --: | :-- | --: | --: | --: | --: |
+| 16 | 1 | trace | 94,346 | 5,897 | 0.006849 | 0.461 |
+| 64 | 4 | trace | 402,032 | 6,282 | 0.004686 | 0.719 |
+| 512 | 32 | no trace | — | — | 0.002390 | 0.912 |
 
-Larger contexts verify but are far too slow for this scalar output update:
+Program memory for the 4-tile build: 8112 B of 16384 (50%), stack 1344 B.
+The 16-key tile is the largest fit: K/V is 32 KB per object, plus 8 KB of state,
+4 KB Q and 4 KB output.
 
-| keys | mode | wall | max abs error | ratio |
-| ---: | :--- | ---: | ------------: | ----: |
-|   64 | no trace | 338 ms | 0.003856 | 0.986 |
-|  512 | no trace | 408 ms | 0.000976 | 0.744 |
+The earlier 16-key attempt failed because `attention.py` still declared an
+8-key tile while the kernel read 16. `TILE_KEYS` is now parsed from the kernel
+header, so a host/kernel mismatch fails loudly instead of producing NaNs.
 
-The QK^T tile is vectorized, but the `scores*V` accumulator is still a scalar
-loop. At ~475k cycles/key, 2048 keys is on the order of `10^9` cycles per head:
-this is not competitive with the CPU attention island.
+The tile now computes all scores first, reduces each row once per key, rescales
+the f32 accumulator once per row, and adds each key's contribution with one
+32-lane `mac`. The f32 accumulator uses bf16 hi/lo limbs for the rescale; the
+per-key `P*V` add is a single native bf16 mac into the f32 accumulator. This is
+about 75x faster than the scalar baseline (475k -> 6.3k cycles/key). Softmax
+weights are bf16; the probe uses a named `max(1e-3, 1e-2 * scale)` policy, not
+the production matmul tolerance.
 
-The probe therefore establishes the dataflow and the oracle, but not viability.
-The next iteration must vectorize the output accumulator with the same
-hi/lo-limb pattern as the mlir-aie flash-attention kernels
-(`aie_kernels/linalg/flash_attn_prefill.h`, `flm_gemma4/decode_attn_kv.cc`):
-exact f32 vector multiply is emulated, and a plain bf16 accumulator failed the
-tolerance at 64 keys.
+At ~6.3k cycles/key, 2048 keys is ~13M cycles per head. With 8 heads per layer
+and 35 layers, this probe does not yet establish an end-to-end win over the CPU
+attention island; it establishes the dataflow, the vector accumulator and a
+real per-head number to optimize against.
 
 ## Next
 
-1. Replace the scalar `update_output` with a vectorized hi/lo accumulator and
-   measure cycles/key at 512 and 2048 keys.
-2. Add GQA (8 query heads sharing one KV head), then RoPE, Q/K norm and KV
-   append.
-3. Only after a per-head cycle win, wire the decode attention into the backend
-   as one call per layer; prefill attention stays on the CPU.
+1. Add the 8-head GQA shape and measure aggregate cycles per layer, not one head.
+   The 16-key tile is the current L1 limit; 32 keys would need 64 KB just for
+   K/V.
+2. Add RoPE, Q/K norm and KV append.
+3. Compare the NPU per-layer cost with the CPU attention island at 512/2048
+   keys before backend integration.
+4. Prefill attention stays on the CPU for now.

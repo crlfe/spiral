@@ -3,12 +3,13 @@
 #include <stdint.h>
 
 #include <aie_api/aie.hpp>
+#include <aie_api/utils.hpp>
 
 namespace spiral::poc::attention {
 
 constexpr int kRows = 4;
 constexpr int kHeadDim = 512;
-constexpr int kTileKeys = 8;
+constexpr int kTileKeys = 16;
 constexpr int kLane = 32;
 constexpr float kScale = 0.04419417382415922f;  // 1 / sqrt(512)
 
@@ -17,6 +18,7 @@ using BfVec = aie::vector<bfloat16, kLane>;
 struct State {
   float m[kRows];
   float l[kRows];
+  float pad[8];
   float acc[kRows * kHeadDim];
 };
 
@@ -49,7 +51,7 @@ static inline float fast_exp(float x) {
 
 static inline float dot_row(const bfloat16* a, const bfloat16* b) {
   float sum = 0.0f;
-#pragma unroll
+#pragma unroll 4
   for (int d = 0; d < kHeadDim; d += kLane) {
     const BfVec av = aie::load_v<kLane>(a + d);
     const BfVec bv = aie::load_v<kLane>(b + d);
@@ -58,11 +60,33 @@ static inline float dot_row(const bfloat16* a, const bfloat16* b) {
   return sum;
 }
 
-static inline void update_output(float* acc, const bfloat16* v, float corr,
-                                 float p) {
-#pragma unroll 8
-  for (int d = 0; d < kHeadDim; ++d) {
-    acc[d] = acc[d] * corr + p * static_cast<float>(v[d]);
+// Rescale the f32 accumulator once per tile.  The accumulator is split into
+// bf16 hi/lo limbs because exact f32 vector multiplication is not native.
+static inline void rescale_output(float* acc, float corr) {
+  const BfVec ones = aie::broadcast<bfloat16, kLane>(bfloat16(1.0f));
+  const BfVec cv = aie::broadcast<bfloat16, kLane>(bfloat16(corr));
+#pragma unroll 4
+  for (int d = 0; d < kHeadDim; d += kLane) {
+    aie::accum<accfloat, kLane> y;
+    y.from_vector(aie::load_v<kLane>(acc + d));
+    const BfVec y_hi = y.template to_vector<bfloat16>();
+    const BfVec y_lo = aie::msc(y, y_hi, ones).template to_vector<bfloat16>();
+    aie::accum<accfloat, kLane> result = aie::mul(y_hi, cv);
+    result = aie::mac(result, y_lo, cv);
+    aie::store_v(acc + d, result.template to_vector<float>());
+  }
+}
+
+// accum += p * V[key], one native bf16 mac into the f32 accumulator.
+static inline void add_output(float* acc, const bfloat16* v, float p) {
+  const BfVec pv = aie::broadcast<bfloat16, kLane>(bfloat16(p));
+#pragma unroll 4
+  for (int d = 0; d < kHeadDim; d += kLane) {
+    aie::accum<accfloat, kLane> y;
+    y.from_vector(aie::load_v<kLane>(acc + d));
+    const BfVec vv = aie::load_v<kLane>(v + d);
+    y = aie::mac(y, vv, pv);
+    aie::store_v(acc + d, y.template to_vector<float>());
   }
 }
 
