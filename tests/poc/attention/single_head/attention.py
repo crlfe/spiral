@@ -17,7 +17,10 @@ import numpy as np
 from ml_dtypes import bfloat16
 
 HERE = Path(__file__).resolve().parent
-SRC_ROOT = HERE.parents[2]
+SRC_ROOT = next(
+    path for path in (HERE, *HERE.parents)
+    if (path / "src" / "funcs" / "tests").is_dir()
+)
 FUNCS_TESTS = SRC_ROOT / "src" / "funcs" / "tests"
 if str(FUNCS_TESTS) not in sys.path:
     sys.path.insert(0, str(FUNCS_TESTS))
@@ -26,10 +29,11 @@ import common  # noqa: E402
 
 ROWS = 4
 HEAD_DIM = 512
-KERNEL_ZERO = HERE / "attention_zero.aie.cc"
-KERNEL_TILE = HERE / "attention_tile.aie.cc"
-KERNEL_FINAL = HERE / "attention_final.aie.cc"
-KERNEL_HEADER = HERE / "attention_common.aie.h"
+COMMON = HERE.parent / "common"
+KERNEL_ZERO = COMMON / "attention_zero.aie.cc"
+KERNEL_TILE = COMMON / "attention_tile.aie.cc"
+KERNEL_FINAL = COMMON / "attention_final.aie.cc"
+KERNEL_HEADER = COMMON / "attention_common.aie.h"
 # Single-source the tile size; a host/kernel mismatch streams the wrong object
 # size and shows up as NaNs in the output.
 TILE_KEYS = int(
@@ -93,21 +97,21 @@ def build_program(tiles):
             "attention_zero",
             arg_types=[state_ty],
             source_file=str(KERNEL_ZERO),
-            include_dirs=[str(HERE), str(SRC_ROOT)],
+            include_dirs=[str(COMMON), str(SRC_ROOT)],
             compile_flags=COMPILE_FLAGS,
         )
         tile = ExternalFunction(
             "attention_tile",
             arg_types=[q_ty, kv_ty, state_ty],
             source_file=str(KERNEL_TILE),
-            include_dirs=[str(HERE), str(SRC_ROOT)],
+            include_dirs=[str(COMMON), str(SRC_ROOT)],
             compile_flags=COMPILE_FLAGS,
         )
         final = ExternalFunction(
             "attention_final",
             arg_types=[state_ty, q_ty],
             source_file=str(KERNEL_FINAL),
-            include_dirs=[str(HERE), str(SRC_ROOT)],
+            include_dirs=[str(COMMON), str(SRC_ROOT)],
             compile_flags=COMPILE_FLAGS,
         )
 
