@@ -116,9 +116,12 @@ steps in [`README.md`](README.md), numbers in
          `SPIRAL_NO_CLAIM_CPU_MATMUL=1` is the A/B; numbers are in
          `docs/measurements.md` § 3. Do not claim Q4_0/Q6_K host weights: the
          loader uses `supports_op` to choose the Spiral weights buft.
-   - [ ] Soak the one-graph path. It is +10% decode with identical output and
-         neutral prefill in short runs, but regresses sharply if the decode
-         fallback uses more than one thread.
+   - [x] Soak the one-graph path. Single-stream 3000-token: 17.09 t/s at
+         62.1 C. Four long-context slots: 53.66 t/s at 73.5 C, flat against
+         the old 54.44 but hotter and still rising; the single-threaded
+         internal attention is the limit.
+   - [ ] Move attention off the single-threaded fallback (device link or a
+         threaded CPU island) before adding slots.
 
 ## Open questions
 

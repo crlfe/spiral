@@ -23,14 +23,14 @@ The [FastFlowLM project](https://github.com/ROCm/FastFlowLM) is currently the
 best choice for running inference on the NPU. Testing on my laptop it is
 substantially slower than the Radeon 890M iGPU, but runs much cooler:
 
-| Engine             | Model                          | Size       | Decode |
-| :---               | :---                           | :---:      | :---:  |
-| FastFlowLM-1.0.7   | Qwen 3.6 35B-A3B Q4+MTP Aug26  | 20.6 GB    | 17 tps |
-| FastFlowLM-1.0.7   | Qwen 3.8 27B Q4+MTP Sep29      | 16.8 GB    |  2 tps |
-| llama-b10839 ROCm  | Qwen 3.6 35B-A3B UD-Q4_K_XL    | 21.3 GB    | 20 tps |
-| llama-b10839 ROCm  | Qwen 3.6 35B-A3B UD-Q8_K_XL    | 36.4 GB    | 18 tps |
-| llama-b10839 ROCm  | Qwen 3.8 27B UD-Q4_K_XL        | 16.4 GB    |  4 tps |
-| llama-b10839 ROCm  | Gemma 4 26B-A4B IT QAT Q4_0    | 13.4 GB    | 25 tps |
+| Engine            | Model                         |   Size  | Decode |
+| :---------------- | :---------------------------- | :-----: | :----: |
+| FastFlowLM-1.0.7  | Qwen 3.6 35B-A3B Q4+MTP Aug26 | 20.6 GB | 17 tps |
+| FastFlowLM-1.0.7  | Qwen 3.8 27B Q4+MTP Sep29     | 16.8 GB | 2 tps  |
+| llama-b10839 ROCm | Qwen 3.6 35B-A3B UD-Q4_K_XL   | 21.3 GB | 20 tps |
+| llama-b10839 ROCm | Qwen 3.6 35B-A3B UD-Q8_K_XL   | 36.4 GB | 18 tps |
+| llama-b10839 ROCm | Qwen 3.8 27B UD-Q4_K_XL       | 16.4 GB | 4 tps  |
+| llama-b10839 ROCm | Gemma 4 26B-A4B IT QAT Q4_0   | 13.4 GB | 25 tps |
 
 Interestingly, on the iGPU Qwen 3.6 35B-A3B runs as fast in Q8 as the smaller
 Q4 versions, suggesting that the bottleneck is not the system memory bandwidth.
@@ -47,17 +47,17 @@ share the same Q4_0 GGUF with its native Q6_K head; FastFlowLM uses its own
 quantisation and packing, so that row is a comparison of engines rather than of
 identical weights.
 
-| engine | decode |
-| :-- | :-- | --: |
+| engine                        |   decode |
+| :---------------------------- | -------: |
 | llama.cpp ROCm (gfx1150 iGPU) | 52.4 t/s |
-| FastFlowLM | 25.8 t/s |
-| llama.cpp CPU (12 threads) | 22.2 t/s |
-| Spiral NPU backend | 16.2 t/s |
+| FastFlowLM                    | 25.8 t/s |
+| llama.cpp CPU (12 threads)    | 22.2 t/s |
+| Spiral NPU backend            | 17.1 t/s |
 
-Temperature, fan and clock behaviour for these runs, including the NPU's
-per-fan comparison with FastFlowLM, are in
-[`src/program/NOTES.md`](src/program/NOTES.md) under "Efficiency acceptance".
-
+The Spiral row is the 2026-12-04 3000-token soak; the other rows are from the
+2026-11 baseline. Temperature, fan and clock behaviour is in
+[`docs/measurements.md`](docs/measurements.md) under "Device and engine
+comparison".
 
 ## Layout
 

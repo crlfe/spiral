@@ -94,25 +94,26 @@ gate.
 ## 2. Device and engine comparison
 
 `gemma-4-E2B_q4_0-it.gguf` (Gemma 4 E2B Q4_0, native Q6_K head). 3000-token
-greedy soaks, one submission thread, peaks after the 20 s plateau window,
-measured 2026-11 under the configuration baseline.
+greedy soaks, one submission thread, peaks after the 20 s plateau window.
+Other rows measured 2026-11; the Spiral row was re-measured 2026-12-04 after the
+one-graph and weight-first changes.
 
 | engine                       | tokens |   t/s | peak Tctl | peak iGPU | fan1 | fan2 |       plateau | cool-back |
 | :--------------------------- | -----: | ----: | --------: | --------: | ---: | ---: | ------------: | --------: |
 | iGPU (`ROCm0`, gfx1150)      |   3000 | 52.42 |    54.2 C |    54.0 C | 2793 | 2597 |  none in 59 s |     123 s |
 | FastFlowLM (`gemma4-it:e2b`) |   3000 | 25.75 |    54.0 C |    48.0 C | 2818 | 2626 | none in 117 s |     194 s |
 | CPU (12 threads)             |   3000 | 22.17 |    91.0 C |    56.0 C | 4845 | 4657 | none in 138 s |     126 s |
-| Spiral NPU                   |   3000 | 16.15 |    73.6 C |    56.0 C | 4834 | 4657 |          65 s |     121 s |
+| Spiral NPU                   |   3000 | 17.09 |    62.1 C |    48.0 C | 2793 | 2607 | none in 182 s |      87 s |
 
 FastFlowLM uses its own quantisation and packing, so that row compares engine
 classes; the other three share the GGUF. The CPU row varied 19.6-22.8 t/s
 between runs at the same settings.
 
-The NPU path's heat is mostly host work: an NPU-only busy loop
-(`src/program ./test --head-soak 20000`, 1% CPU busy) reaches `Tctl` 60.6 C,
-iGPU 49.0 C and 2818/2626 RPM over 152 s. The extra heat during decode is the
-CPU fallback and host submission. The same head loop runs ~4% faster under
-pmode `turbo` (152.3 s vs 155-159 s).
+The one-graph NPU path now peaks at Tctl 62.1 C, close to the NPU-only busy
+loop (`src/program ./test --head-soak 20000`, 1% CPU busy) at 60.6 C, iGPU
+49.0 C and 2818/2626 RPM over 152 s. Most of the earlier decode heat was
+graph-boundary and host work; the in-graph CPU work adds little. The same head
+loop runs ~4% faster under pmode `turbo` (152.3 s vs 155-159 s).
 
 ### Per-call path, 300-token answer
 
@@ -193,25 +194,30 @@ tensors. A build-time tile profile would recover the E2B 5% without losing the
 
 Same model and command shape, but long enough to plateau: `npp 64`, separate
 prompts, `-fa off`, `SPIRAL_CPU_THREADS=1`. NPU `ntg 2048`; iGPU `ntg 4096` in
-the ROCm build. Configuration baseline verified; measured 2026-11-24 after
-`4959ba1` and the production xclbin.
+the ROCm build. Configuration baseline verified. Rows measured 2026-11-24 after
+`4959ba1`; the Spiral 4-slot row was re-measured 2026-12-04 with the one-graph
+and weight-first build, at `-c 16384` for four 2112-token sequences.
 
-| engine         | slots | aggregate t/s | per-slot t/s | step ms | peak Tctl | peak iGPU | fan1/fan2 |             plateau | cool-back |
-| :------------- | ----: | ------------: | -----------: | ------: | --------: | --------: | --------: | ------------------: | --------: |
-| Spiral NPU     |     1 |         15.30 |        15.30 |    65.3 |    62.9 C |    47.0 C | 2837/2645 |       none in 139 s |      93 s |
-| Spiral NPU     |     4 |     **54.44** |        13.61 |    73.5 |    67.2 C |    48.0 C | 2782/2636 |  82 s (75 s steady) |     103 s |
-| iGPU (`ROCm0`) |     4 |     **87.88** |        21.97 |    45.5 |    60.9 C |    61.0 C | 3648/3348 | 57 s (131 s steady) |     100 s |
+| engine                  | slots | aggregate t/s | per-slot t/s | step ms | peak Tctl | peak iGPU | fan1/fan2 |             plateau | cool-back |
+| :---------------------- | ----: | ------------: | -----------: | ------: | --------: | --------: | --------: | ------------------: | --------: |
+| Spiral NPU              |     1 |         15.30 |        15.30 |    65.3 |    62.9 C |    47.0 C | 2837/2645 |       none in 139 s |      93 s |
+| Spiral NPU              |     4 |     **54.44** |        13.61 |    73.5 |    67.2 C |    48.0 C | 2782/2636 |  82 s (75 s steady) |     103 s |
+| Spiral NPU (one graph)  |     4 |     **53.66** |        13.42 |    74.5 |    73.5 C |    52.0 C | 2945/2746 |       none in 162 s |    >420 s |
+| iGPU (`ROCm0`)          |     4 |     **87.88** |        21.97 |    45.5 |    60.9 C |    61.0 C | 3648/3348 | 57 s (131 s steady) |     100 s |
 
-The NPU's four slots are a **3.56x** throughput gain over one slot for +4.3 C
-peak Tctl and essentially unchanged peak fan RPM; per-token heat drops sharply.
-The iGPU is 61% faster in aggregate but runs both itself and the fans hotter.
-Neither device meets the quiet acceptance bar: both ramp from 0 to roughly
-2.8k-3.6k RPM. The NPU row's Tctl is the host CPU, not the NPU: the iGPU stays
-near idle while the CPU fallback and submission raise Tctl.
+The old NPU build gained **3.56x** from four slots for +4.3 C peak Tctl. The
+one-graph build is flat on throughput (53.66 against 54.44 t/s, 3.14x over its
+17.09 t/s single-stream) but runs **6.3 C hotter** and has not plateaued after
+162 s. The difference is the long-context attention work: the one-graph path
+executes it inside the single-threaded internal fallback, whereas the split path
+used the scheduler's multi-threaded CPU segments. The iGPU remains 61% faster in
+aggregate and hotter than the old NPU row.
 
-The remaining E2B heat is therefore host work. Device-side RMS norm, RoPE and
-attention links are the next E2B lever; more slots or A4B would add work before
-that is addressed.
+This makes attention the first target for multi-slot and long-context use, not
+more slot concurrency. Device-side attention, or a properly threaded CPU
+attention island, is the next E2B lever. Single-stream heat is already close to
+the NPU-only floor (see the engine table above), but four long-context slots
+are not.
 
 #### Decode graph and cost
 

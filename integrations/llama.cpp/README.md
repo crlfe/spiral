@@ -22,15 +22,15 @@ open questions: [`TODO.md`](TODO.md). Throughput and thermal results:
   call.
 - Softcap fused into the bf16 epilogue.
 - FFN `gate+up -> GEGLU -> down` as one chained TXN by default.
-- Internal CPU fallback for every other op, which reduces the Gemma prompt
-  graph to one scheduler split.
+- Internal CPU fallback for every other op; the decode graph is one Spiral
+  scheduler split.
 
 Gemma 4 E2B Q4_0 with the native Q6_K head tracks the CPU greedy text and
 diverges only late from native-quant rounding (measured match points are in
 [`../../docs/measurements.md`](../../docs/measurements.md)). Current best decode
-is the chained-TXN path; the backend's CPU fallback is known to miscompute
-granular graphs that contain unsupported matmuls, so select it only for models
-whose weights it can offload.
+runs the whole forward as one Spiral graph; the FFN chain is part of it. The
+backend's CPU fallback is known to miscompute granular graphs that contain
+unsupported matmuls, so select it only for models whose weights it can offload.
 
 ## Attach and build
 
