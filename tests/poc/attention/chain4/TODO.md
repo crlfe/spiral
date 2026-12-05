@@ -47,8 +47,6 @@ this one-chain result, with all 32 tiles active.
 
 Not modeled yet:
 
-- Q through the per-group split weight stream (the eight chains still use one
-  broadcast Q FIFO per head);
 - per-slot KV caches;
 - sliding-window partitions;
 - KV append, Q/K norm and RoPE;
@@ -93,17 +91,18 @@ Not modeled yet:
 
 ## 2. Full static topology
 
-- [ ] Replace the one broadcast Q FIFO with the mmul-like per-group weight
-      split: each of the four compute rows in a group receives a different Q.
-      This is the one remaining transport difference from mmul.
+- [x] Replace the per-head Q broadcast with the mmul-like per-group split:
+      one group stream per column, split to the four compute rows through the
+      MemTile. Each row receives its head's Q.
 - [x] Put four compute tiles in each group; use the group input broadcast for
       the K/V key partition. See `attention_eight_chains.py`.
 - [x] Replicate the chain across all four compute rows, then add the second
       chain per row in columns 4-7: eight chains, 32 active tiles, measured.
 - [x] Route K/V partition `i` to the tile at chain position `i` across every
-      head. Q is still a per-head broadcast stream.
+      head.
 - [ ] Keep the static FIFO/NoC declaration identical for mmul and attention.
-      The Q stream is still a FIFO, so this is not yet true.
+      Q now uses the group MemTile split; the K/V column broadcast is still a
+      direct host FIFO rather than the mmul input path.
 - [x] Ensure only columns 3 and 7 send output to their DMA channels; no
       intermediate cascade state reaches main memory.
 - [ ] Verify the cascade order and the chain-end output mapping with a
@@ -147,12 +146,12 @@ Not modeled yet:
 - [x] Measure a dense 2048-key CPU layer directly. Four slots, `-fa off`, one
       fallback thread, the seven full layers: 1735-1795 us, mean 1754 us. The
       same method gives 627 us at 512 keys.
-- [x] Decide the gate (provisional). In the 180 s soak the eight-chain device
-      time is 472 us at 512 keys against the CPU's 627 us (~1.33x faster) and
-      1,779 us at 2048 against 1,754 us (~1.4% slower); the E2B mix is ~734 us
-      against 852 us (~1.16x, indicative because the SWA head width differs).
-      The 512 and mix cases pass; dense 2048 does not clear the short-run CPU.
-      The CPU is a one-node-view upper bound, not a CPU soak.
+- [x] Decide the gate (provisional). In the latest 180 s soak the eight-chain
+      device time is 449 us at 512 keys against the CPU's 627 us (~1.40x
+      faster), 1,626 us at 2048 against 1,754 us (~1.08x faster), and the E2B
+      mix ~685 us against 852 us (~1.24x, indicative because the SWA head
+      width differs). The soak-to-soak spread at 2048 is wide (1,626-1,840 us);
+      the CPU remains a one-node-view upper bound, not a CPU soak.
 - [ ] Revisit dense 2048. The sustained NPU time is at parity with the
       short-run CPU; a matched CPU soak and a cheaper accurate accumulation
       are the two levers. If neither closes it, test a two-key-partition chain

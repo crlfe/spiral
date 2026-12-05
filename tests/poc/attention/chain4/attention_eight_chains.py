@@ -111,6 +111,18 @@ def head_tap(head):
     )
 
 
+def q_column_tap(column):
+    from aie.helpers.taplib import TensorAccessPattern
+
+    block = CHAIN_LEN * ROWS * HEAD_DIM
+    return TensorAccessPattern(
+        (COLUMNS * block,),
+        column * block,
+        [1, 1, 1, block],
+        [block, 0, 0, 1],
+    )
+
+
 def column_tap(column, part_tiles):
     from aie.helpers.taplib import TensorAccessPattern
 
@@ -142,7 +154,15 @@ def build_program(
     from aie.iron.device import NPU2, Tile
 
     q_ty = np.ndarray[(ROWS, HEAD_DIM), np.dtype[bfloat16]]
-    q_buf_ty = np.ndarray[(HEADS * ROWS * HEAD_DIM,), np.dtype[bfloat16]]
+    group_q_ty = np.ndarray[
+        (CHAIN_LEN * ROWS * HEAD_DIM,), np.dtype[bfloat16]
+    ]
+    q_pack_ty = np.ndarray[
+        (COLUMNS * CHAIN_LEN * ROWS * HEAD_DIM,), np.dtype[bfloat16]
+    ]
+    out_buf_ty = np.ndarray[
+        (HEADS * ROWS * HEAD_DIM,), np.dtype[bfloat16]
+    ]
     kv_ty = np.ndarray[(2, TILE_KEYS, HEAD_DIM), np.dtype[bfloat16]]
     kv_buf_ty = np.ndarray[
         (COLUMNS * part_tiles * 2 * TILE_KEYS * HEAD_DIM,), np.dtype[bfloat16]
@@ -203,8 +223,27 @@ def build_program(
             compile_flags=COMPILE_FLAGS,
         )
 
-        q_fifos = [
-            ObjectFifo(q_ty, name=f"q{head}", depth=1) for head in range(HEADS)
+        mems = [
+            Tile(col=col, row=1, tile_type=AIETileType.MemTile)
+            for col in range(COLUMNS)
+        ]
+        # Q follows the mmul weight path: one group object per column, split
+        # across the four compute rows.
+        q_l2 = [
+            ObjectFifo(group_q_ty, name=f"q{col}", depth=1)
+            for col in range(COLUMNS)
+        ]
+        q_l1 = [
+            q_l2[col]
+            .cons(depth=1)
+            .split(
+                offsets=[row * ROWS * HEAD_DIM for row in range(ROWS)],
+                tile=mems[col],
+                obj_types=[q_ty] * ROWS,
+                depths=[1] * ROWS,
+                names=[f"q{col}_{row}" for row in range(ROWS)],
+            )
+            for col in range(COLUMNS)
         ]
         kv_fifos = [
             ObjectFifo(kv_ty, name=f"kv{col}", depth=1) for col in range(COLUMNS)
@@ -260,8 +299,9 @@ def build_program(
                     body, chain_fn = body_mid, mid
                 else:
                     body, chain_fn = body_end, end
+                q_row = row - CORE_ROW0
                 args = [
-                    q_fifos[head].cons(),
+                    q_l1[col][q_row].cons(depth=1),
                     kv_fifos[col].cons(),
                     states[head * CHAIN_LEN + pos],
                     zero,
@@ -301,8 +341,8 @@ def build_program(
             kv_prods = [kp0, kp1, kp2, kp3, kp4, kp5, kp6, kp7]
             out_conss = [oc0, oc1, oc2, oc3, oc4, oc5, oc6, oc7]
             for _ in range(rounds):
-                for head, prod in enumerate(q_prods):
-                    prod.fill(q_buf, tap=head_tap(head), wait=sync_fills)
+                for col, prod in enumerate(q_prods):
+                    prod.fill(q_buf, tap=q_column_tap(col), wait=sync_fills)
                 for col, prod in enumerate(kv_prods):
                     prod.fill(
                         kv_buf,
@@ -312,8 +352,8 @@ def build_program(
                 for head, cons in enumerate(out_conss):
                     cons.drain(out_buf, tap=head_tap(head), wait=True)
 
-        runtime_args = [q_buf_ty, kv_buf_ty, q_buf_ty]
-        runtime_args += [fifo.prod() for fifo in q_fifos]
+        runtime_args = [q_pack_ty, kv_buf_ty, out_buf_ty]
+        runtime_args += [fifo.prod() for fifo in q_l2]
         runtime_args += [fifo.prod() for fifo in kv_fifos]
         runtime_args += [fifo.cons() for fifo in out_fifos]
         runtime = Runtime(sequence, runtime_args)
@@ -416,6 +456,13 @@ def prepare(keys, seed, window=0):
         "part": part,
         "part_tiles": part_tiles,
         "q": q,
+        "q_cols": np.concatenate(
+            [
+                q[(col // CHAIN_LEN) * CHAIN_LEN + row].reshape(-1)
+                for col in range(COLUMNS)
+                for row in range(ROWS)
+            ]
+        ),
         "kv_cols": kv_cols,
         "expected": expected,
         "tolerance": tolerance,
@@ -455,7 +502,7 @@ def main():
 
     out = iron.zeros((HEADS * ROWS * HEAD_DIM,), dtype=bfloat16)
     args_in = [
-        iron.tensor(q.reshape(-1), dtype=bfloat16),
+        iron.tensor(data["q_cols"], dtype=bfloat16),
         iron.tensor(kv_cols, dtype=bfloat16),
         out,
     ]

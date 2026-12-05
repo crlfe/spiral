@@ -67,7 +67,7 @@ def main():
         (probe.HEADS * probe.ROWS * probe.HEAD_DIM,), dtype=bfloat16
     )
     args_in = [
-        iron.tensor(data["q"].reshape(-1), dtype=bfloat16),
+        iron.tensor(data["q_cols"], dtype=bfloat16),
         iron.tensor(data["kv_cols"], dtype=bfloat16),
         out,
     ]

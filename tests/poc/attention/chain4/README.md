@@ -40,8 +40,9 @@ row 2:  head 0 x4 | head 4 x4
 
 Each column owns one key partition and broadcasts it down the four compute
 rows, so the four heads in that column share the same K/V stream. The two
-column sets duplicate the four partitions. Q is one stream per head. The chain
-ends in columns 3 and 7 write the head outputs.
+column sets duplicate the four partitions. Q is one group stream per column,
+split to its four compute rows through the MemTile, matching the mmul weight
+path. The chain ends in columns 3 and 7 write the head outputs.
 
 ## Run
 
@@ -136,7 +137,7 @@ overhead (~50-60 us). That is a measured device time, not a clock conversion.
 
 | probe        | keys | NPU median |    NPU min |
 | :----------- | ---: | ---------: | ---------: |
-| eight chains |   64 |   111.4 us |    99.1 us |
+| eight chains |   64 |   116.1 us |   109.3 us |
 | eight chains |  512 |   459.2 us |   452.9 us |
 | eight chains | 2048 | 1,660.9 us | 1,648.9 us |
 | one chain    |  512 |   458.2 us |   452.7 us |
@@ -198,7 +199,8 @@ not soaked, so the ratios are provisional.
 Working:
 
 - one head on four tiles, and eight heads on all 32 tiles;
-- one Q stream per head;
+- Q through the per-group split: one group stream per column, split to the
+  four compute rows through the MemTile;
 - one K/V column stream per partition, broadcast down four rows in the
   eight-chain probe;
 - east cascade carrying `(m,l,y)`;
@@ -208,7 +210,6 @@ Working:
 
 Not covered yet:
 
-- Q through the per-group split weight stream (Q is still a broadcast FIFO);
 - per-slot KV caches;
 - KV append, Q/K norm, RoPE;
 - output projection;
@@ -217,8 +218,8 @@ Not covered yet:
 
 ## Next
 
-1. Move Q to the per-group split weight stream.
-2. Measure the E2B mix on the device with the window clip.
-3. Soak the CPU side for a matched comparison.
-4. Revisit the dense 2048 margin: the sustained NPU time is at parity with the
+1. Measure the E2B mix on the device with the window clip and a 256-wide SWA
+   variant.
+2. Soak the CPU side for a matched comparison.
+3. Revisit the dense 2048 margin: the sustained NPU time is at parity with the
    short-run CPU island, so the gate for the seven full layers is open.
