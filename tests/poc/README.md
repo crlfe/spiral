@@ -13,6 +13,13 @@ that MLIR-AIE installed to your PATH after following the MLIR-AIE instructions
 to enter their `ironenv` virtual environment. In my case, the default location
 was `${VIRTUAL_ENV}/../my_install/mlir/bin`.
 
+## Decode attention
+
+`attention/` is a one-head, four-row decode attention probe: streamed K/V, online
+softmax and a f32 reference. It establishes the dataflow and the scalar
+correctness baseline; the scalar `scores*V` update is not yet competitive. See
+[`attention/README.md`](attention/README.md).
+
 ## Bulk Memory Bandwidth
 
 `memory.py` reports the bulk transfer speed from host memory to the NPU in GB/s,
