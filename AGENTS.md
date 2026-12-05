@@ -10,6 +10,15 @@ a design only because it is slower than the CPU or iGPU, and never report a
 performance result without its temperature and fan context. Power is not
 measured; `Tctl` and fan RPM are the proxy.
 
+**Time rule.** Never estimate an execution time by predicting or assuming the
+NPU clock. Cycles are clock-independent and remain the right kernel
+comparison. For time, report measured wall-clock durations, or deltas between
+wall-clock runs whose only difference is the work being measured (for example
+a compute kernel against a no-compute kernel with the same host traffic). Do
+not convert cycles to time with a nominal clock, and do not use a clock
+inferred from one kernel to convert another kernel's cycles. A time figure
+without a wall-clock source is not evidence.
+
 ## Invariants
 
 1. **Exactness.** `q4_0`, `q6_k`, and `q8_0` are exact over the canonical

@@ -1,4 +1,4 @@
-> Role: reference (negative results). Current as of 2026-11-24. History: `git log -S '<keyword>'`.
+> Role: reference (negative results). Current as of 2026-12-05. History: `git log -S '<keyword>'`.
 
 # Rejected experiments
 
@@ -11,6 +11,15 @@ original change. Numbers, where they matter, are in
 [measurements.md](measurements.md),
 [../tests/bench/MEASUREMENTS.md](../tests/bench/MEASUREMENTS.md), or were left
 in the commit.
+
+## Measurement
+
+- **Trace-cycle clock calibration.** A two-iteration busy loop measured
+  2.11 GHz from the trace cycles and wall slope. That is above the device's
+  1.8 GHz clock ceiling and the marketed NPU spec, so either the trace timer
+  is not the core clock or the loop is not a clean reference. Do not convert
+  cycles to time with a nominal or inferred clock; measure wall-clock or a
+  no-compute wall delta instead. The rule is in `AGENTS.md`.
 
 ## Kernel loops and Peano
 
