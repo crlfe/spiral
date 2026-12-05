@@ -7,11 +7,19 @@
 
 namespace spiral::poc::attention {
 
+#ifndef ATTN_HEAD_DIM
+#define ATTN_HEAD_DIM 512
+#endif
+#ifndef ATTN_TILE_KEYS
+#define ATTN_TILE_KEYS 16
+#endif
+
 constexpr int kRows = 4;
-constexpr int kHeadDim = 512;
-constexpr int kTileKeys = 16;
+constexpr int kHeadDim = ATTN_HEAD_DIM;
+constexpr int kTileKeys = ATTN_TILE_KEYS;
 constexpr int kLane = 32;
-constexpr float kScale = 0.04419417382415922f;  // 1 / sqrt(512)
+static_assert(kHeadDim == 256 || kHeadDim == 512, "attention head dim");
+constexpr float kScale = kHeadDim == 256 ? 0.0625f : 0.04419417382415922f;
 
 using BfVec = aie::vector<bfloat16, kLane>;
 

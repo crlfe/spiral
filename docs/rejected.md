@@ -21,6 +21,18 @@ in the commit.
   cycles to time with a nominal or inferred clock; measure wall-clock or a
   no-compute wall delta instead. The rule is in `AGENTS.md`.
 
+## Attention
+
+- **32-key tiles at 256-wide SWA.** A 32-key tile fits the same 32 KiB K/V
+  object as the 16-key 512-wide tile, but it lost badly: 596-866 us against
+  396 us for 16 keys. The larger tile did not amortize the per-tile work; it
+  increased register pressure and the per-key output loop. Keep 16 keys.
+- **Single-bf16 softmax weight for the 256-wide SWA path.** Dropping the hi/lo
+  weight split gained only ~2% (390 vs 396 us) and moved the tolerance ratio
+  from 0.534 to 0.901. Not enough to catch the CPU's 335 us, so the precise
+  path stays. The remaining gap is per-tile softmax/output overhead, not the
+  weight rounding.
+
 ## Kernel loops and Peano
 
 - **bfp16 relaxed mmul for prefill.** `AIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16=1`

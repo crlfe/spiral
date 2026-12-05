@@ -38,7 +38,7 @@ KERNEL_HEADER = COMMON / "attention_common.aie.h"
 # size and shows up as NaNs in the output.
 TILE_KEYS = int(
     re.search(
-        r"constexpr int kTileKeys = (\d+);", KERNEL_HEADER.read_text()
+        r"#define ATTN_TILE_KEYS (\d+)", KERNEL_HEADER.read_text()
     ).group(1)
 )
 COMPILE_FLAGS = ["-Rpass-missed=loop-unroll"]

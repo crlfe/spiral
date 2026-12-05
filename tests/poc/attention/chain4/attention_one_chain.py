@@ -32,7 +32,7 @@ HEAD_DIM = 512
 CHAINS = 4
 TILE_KEYS = int(
     re.search(
-        r"constexpr int kTileKeys = (\d+);", (COMMON / "attention_common.aie.h").read_text()
+        r"#define ATTN_TILE_KEYS (\d+)", (COMMON / "attention_common.aie.h").read_text()
     ).group(1)
 )
 KERNEL_ZERO = COMMON / "attention_zero.aie.cc"

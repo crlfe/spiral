@@ -35,7 +35,7 @@ KERNEL_FINAL = COMMON / "attention_final.aie.cc"
 KERNEL_HEADER = COMMON / "attention_common.aie.h"
 TILE_KEYS = int(
     re.search(
-        r"constexpr int kTileKeys = (\d+);", KERNEL_HEADER.read_text()
+        r"#define ATTN_TILE_KEYS (\d+)", KERNEL_HEADER.read_text()
     ).group(1)
 )
 COMPILE_FLAGS = ["-Rpass-missed=loop-unroll"]

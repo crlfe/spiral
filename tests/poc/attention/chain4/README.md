@@ -94,9 +94,15 @@ ways. At `--keys 2048 --window 512` the layer runs 512 effective keys in
 4 x 128 partitions and takes 456 us on the NPU, the same as the dense 512
 layer. The reference is computed from the clipped K/V.
 
-The eight-head windowed sample passes at ratio 0.559. E2B's SWA layers also use
-256-wide heads while the probe uses 512, so a faithful mix still needs a
-256-dim variant.
+The eight-head windowed sample passes at ratio 0.534 with `--head-dim 256`,
+the E2B SWA head width. The 256-wide shape takes 396 us warm and 366 us in the
+soak, against 458 us for the 512-wide window.
+
+Two optimisation attempts did not close the remaining 9% gap to the CPU's
+335 us. A 32-key tile lost badly (596-866 us) because register pressure and
+the per-key output loop grew; 16 keys stays. Dropping the hi/lo weight split
+gained only ~2% (390 vs 396 us) and moved the tolerance ratio to 0.901, so the
+precise path stays. The gap is per-tile softmax and output overhead.
 
 ## The eight chains are free
 
@@ -135,13 +141,14 @@ submit-to-completion on the host clock, less the median empty-dispatch
 overhead (~50-60 us). That is a measured device time, not a clock conversion.
 `e2e` is the whole Python call and is dominated by host staging (~4-6 ms).
 
-| probe        | keys | NPU median |    NPU min |
-| :----------- | ---: | ---------: | ---------: |
-| eight chains |   64 |   116.1 us |   109.3 us |
-| eight chains |  512 |   459.2 us |   452.9 us |
-| eight chains | 2048 | 1,660.9 us | 1,648.9 us |
-| one chain    |  512 |   458.2 us |   452.7 us |
-| one chain    | 2048 | 1,734.2 us | 1,666.7 us |
+| probe        |          keys | NPU median |    NPU min |
+| :----------- | ------------: | ---------: | ---------: |
+| eight chains |            64 |   116.1 us |   109.3 us |
+| eight chains |           512 |   459.2 us |   452.9 us |
+| eight chains |          2048 | 1,660.9 us | 1,648.9 us |
+| one chain    |           512 |   458.2 us |   452.7 us |
+| one chain    |          2048 | 1,734.2 us | 1,666.7 us |
+| eight chains | 2048/512, 256 |   396.2 us |   390.0 us |
 
 CPU attention is a direct measurement, not a derived mix: four slots,
 `-fa off`, one fallback thread, summing `kq`, `kq_soft_max`, `kqv` and
@@ -153,17 +160,20 @@ concurrent requests. The 2048 run uses a 2021-token prompt padded to 2048
 keys; its last decode batch is `ne=[2048,4,8,2]`, normalized by its eight
 rows. The 512 run pads to 512 keys.
 
-| case       | keys |     warm |
-| :--------- | :--- | -------: |
-| 8 chains   | 512  |   459 us |
-| CPU        | 512  |   627 us |
-| 8 chains   | 2048 | 1,661 us |
-| CPU        | 2048 | 1,754 us |
+| case                    | shape             |     warm |
+| :---------------------- | :---------------- | -------: |
+| 8 chains                | full 2048, 512-d  | 1,661 us |
+| CPU                     | full 2048, 512-d  | 1,754 us |
+| 8 chains                | SWA 512, 256-d    |   396 us |
+| CPU                     | SWA 512, 256-d    |   335 us |
+| 8 chains                | E2B mix           |   618 us |
+| CPU                     | E2B mix           |   619 us |
 
-The warm layer is ~1.37x faster than the CPU at 512 and ~1.06x faster on a
-dense 2048 layer. The soak below changes the dense 2048 result. The E2B mix is
-indicative: E2B's SWA layers use 256-wide heads while this CPU run and the
-probe use 512.
+The full 512-dim layer is ~1.06x faster than the CPU at 2048. The production
+SWA shape is 256-wide, where the NPU is ~1.18x slower: 366 us soaked against
+335 us. The E2B mix (28 SWA at 512/256 plus 7 full at 2048/512) is therefore
+parity, 618 us against 619 us, not a win. The earlier 512-full-dimension row
+(459 vs 627 us) is not the production SWA shape.
 
 The CPU numbers are upper bounds because `SPIRAL_PROFILE_CPU` runs each node
 as a one-node view; they are short-run figures, not a CPU soak.
@@ -206,20 +216,20 @@ Working:
 - east cascade carrying `(m,l,y)`;
 - chain-end output only;
 - chain-level cycles from the start and end tiles;
-- the sliding-window clip.
+- the sliding-window clip and a 256-wide SWA head variant.
 
 Not covered yet:
 
 - per-slot KV caches;
 - KV append, Q/K norm, RoPE;
 - output projection;
-- production reconfiguration boundary;
-- a 256-wide SWA head variant for a faithful E2B mix.
+- production reconfiguration boundary.
 
 ## Next
 
-1. Measure the E2B mix on the device with the window clip and a 256-wide SWA
-   variant.
-2. Soak the CPU side for a matched comparison.
-3. Revisit the dense 2048 margin: the sustained NPU time is at parity with the
-   short-run CPU island, so the gate for the seven full layers is open.
+1. Optimize the 256-wide SWA layer: the NPU is 9% behind the CPU there, and it
+   is 28 of the 35 layers.
+2. Soak the CPU side for a matched comparison; the mix parity is inside the
+   short-run CPU uncertainty.
+3. Decide whether parity is enough for the NPU path, or keep CPU attention for
+   the SWA layers.

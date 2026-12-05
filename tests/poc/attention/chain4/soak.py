@@ -36,6 +36,9 @@ def parse_args():
     parser = argparse.ArgumentParser(description="eight-chain attention soak")
     parser.add_argument("--keys", type=int, default=512)
     parser.add_argument("--window", type=int, default=0)
+    parser.add_argument("--head-dim", type=int, default=probe.DEFAULT_HEAD_DIM)
+    parser.add_argument("--tile-keys", type=int, default=probe.TILE_KEYS)
+    parser.add_argument("--fast-accum", action="store_true")
     parser.add_argument("--seconds", type=float, default=180.0)
     parser.add_argument("--rounds", type=int, default=8)
     parser.add_argument("--iters", type=int, default=20)
@@ -59,12 +62,19 @@ def main():
     from aie.utils.benchmark import run_iters
     from ml_dtypes import bfloat16
 
-    data = probe.prepare(args.keys, args.seed, args.window)
+    data = probe.prepare(
+        args.keys, args.seed, args.window, args.head_dim, args.tile_keys
+    )
     program = probe.build_program(
-        data["part_tiles"], rounds=args.rounds, reclaim_bds=True
+        data["part_tiles"],
+        rounds=args.rounds,
+        reclaim_bds=True,
+        head_dim=args.head_dim,
+        tile_keys=args.tile_keys,
+        precise=not args.fast_accum,
     )
     out = iron.zeros(
-        (probe.HEADS * probe.ROWS * probe.HEAD_DIM,), dtype=bfloat16
+        (probe.HEADS * probe.ROWS * args.head_dim,), dtype=bfloat16
     )
     args_in = [
         iron.tensor(data["q_cols"], dtype=bfloat16),
@@ -118,7 +128,7 @@ def main():
         xdna.close()
 
     actual = np.asarray(out, dtype=np.float32).reshape(
-        probe.HEADS, probe.ROWS, probe.HEAD_DIM
+        probe.HEADS, probe.ROWS, args.head_dim
     )
     error = np.abs(actual - data["expected"])
     ratio = float(error.max()) / data["tolerance"]
@@ -137,6 +147,8 @@ def main():
     summary = {
         "keys": args.keys,
         "window": args.window,
+        "head_dim": args.head_dim,
+        "tile_keys": args.tile_keys,
         "effective": data["effective"],
         "rounds": args.rounds,
         "seconds": round(times[-1], 1),

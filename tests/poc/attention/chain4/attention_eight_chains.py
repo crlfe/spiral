@@ -33,13 +33,13 @@ import common  # noqa: E402
 
 HEADS = 8
 ROWS = 4
-HEAD_DIM = 512
+DEFAULT_HEAD_DIM = 512
 COLUMNS = 8
 CHAIN_LEN = 4
 CORE_ROW0 = 2
 TILE_KEYS = int(
     re.search(
-        r"constexpr int kTileKeys = (\d+);",
+        r"#define ATTN_TILE_KEYS (\d+)",
         (COMMON / "attention_common.aie.h").read_text(),
     ).group(1)
 )
@@ -58,6 +58,9 @@ def parse_args():
     parser = argparse.ArgumentParser(description="eight-chain attention layer")
     parser.add_argument("--keys", type=int, default=512)
     parser.add_argument("--window", type=int, default=0)
+    parser.add_argument("--head-dim", type=int, default=DEFAULT_HEAD_DIM)
+    parser.add_argument("--tile-keys", type=int, default=TILE_KEYS)
+    parser.add_argument("--fast-accum", action="store_true")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--iters", type=int, default=20)
@@ -86,8 +89,8 @@ def parse_args():
     return parser.parse_args()
 
 
-def reference(q, k, v):
-    scale = 1.0 / np.sqrt(HEAD_DIM)
+def reference(q, k, v, head_dim=DEFAULT_HEAD_DIM):
+    scale = 1.0 / np.sqrt(head_dim)
     scores = q.astype(np.float32) @ k.astype(np.float32).T * scale
     scores -= scores.max(axis=1, keepdims=True)
     weights = np.exp(scores)
@@ -100,21 +103,21 @@ def chain_cell(head):
     return CORE_ROW0 + head % ROWS, (head // ROWS) * CHAIN_LEN
 
 
-def head_tap(head):
+def head_tap(head, head_dim=DEFAULT_HEAD_DIM):
     from aie.helpers.taplib import TensorAccessPattern
 
     return TensorAccessPattern(
-        (HEADS * ROWS * HEAD_DIM,),
-        head * ROWS * HEAD_DIM,
-        [1, 1, 1, ROWS * HEAD_DIM],
-        [ROWS * HEAD_DIM, 0, 0, 1],
+        (HEADS * ROWS * head_dim,),
+        head * ROWS * head_dim,
+        [1, 1, 1, ROWS * head_dim],
+        [ROWS * head_dim, 0, 0, 1],
     )
 
 
-def q_column_tap(column):
+def q_column_tap(column, head_dim=DEFAULT_HEAD_DIM):
     from aie.helpers.taplib import TensorAccessPattern
 
-    block = CHAIN_LEN * ROWS * HEAD_DIM
+    block = CHAIN_LEN * ROWS * head_dim
     return TensorAccessPattern(
         (COLUMNS * block,),
         column * block,
@@ -123,20 +126,29 @@ def q_column_tap(column):
     )
 
 
-def column_tap(column, part_tiles):
+def column_tap(
+    column, part_tiles, tile_keys=TILE_KEYS, head_dim=DEFAULT_HEAD_DIM
+):
     from aie.helpers.taplib import TensorAccessPattern
 
-    elems = part_tiles * 2 * TILE_KEYS * HEAD_DIM
+    elems = part_tiles * 2 * tile_keys * head_dim
     return TensorAccessPattern(
         (COLUMNS * elems,),
         column * elems,
-        [part_tiles, 1, 1, 2 * TILE_KEYS * HEAD_DIM],
-        [2 * TILE_KEYS * HEAD_DIM, 0, 0, 1],
+        [part_tiles, 1, 1, 2 * tile_keys * head_dim],
+        [2 * tile_keys * head_dim, 0, 0, 1],
     )
 
 
 def build_program(
-    part_tiles, compute=True, rounds=1, sync_fills=False, reclaim_bds=False
+    part_tiles,
+    compute=True,
+    rounds=1,
+    sync_fills=False,
+    reclaim_bds=False,
+    head_dim=DEFAULT_HEAD_DIM,
+    tile_keys=TILE_KEYS,
+    precise=True,
 ):
     from aie import iron
     from aie.dialects._aie_enum_gen import AIETileType
@@ -153,21 +165,21 @@ def build_program(
     from aie.iron.controlflow import range_
     from aie.iron.device import NPU2, Tile
 
-    q_ty = np.ndarray[(ROWS, HEAD_DIM), np.dtype[bfloat16]]
+    q_ty = np.ndarray[(ROWS, head_dim), np.dtype[bfloat16]]
     group_q_ty = np.ndarray[
-        (CHAIN_LEN * ROWS * HEAD_DIM,), np.dtype[bfloat16]
+        (CHAIN_LEN * ROWS * head_dim,), np.dtype[bfloat16]
     ]
     q_pack_ty = np.ndarray[
-        (COLUMNS * CHAIN_LEN * ROWS * HEAD_DIM,), np.dtype[bfloat16]
+        (COLUMNS * CHAIN_LEN * ROWS * head_dim,), np.dtype[bfloat16]
     ]
     out_buf_ty = np.ndarray[
-        (HEADS * ROWS * HEAD_DIM,), np.dtype[bfloat16]
+        (HEADS * ROWS * head_dim,), np.dtype[bfloat16]
     ]
-    kv_ty = np.ndarray[(2, TILE_KEYS, HEAD_DIM), np.dtype[bfloat16]]
+    kv_ty = np.ndarray[(2, tile_keys, head_dim), np.dtype[bfloat16]]
     kv_buf_ty = np.ndarray[
-        (COLUMNS * part_tiles * 2 * TILE_KEYS * HEAD_DIM,), np.dtype[bfloat16]
+        (COLUMNS * part_tiles * 2 * tile_keys * head_dim,), np.dtype[bfloat16]
     ]
-    state_ty = np.ndarray[(16 + ROWS * HEAD_DIM,), np.dtype[np.float32]]
+    state_ty = np.ndarray[(16 + ROWS * head_dim,), np.dtype[np.float32]]
 
     def build(
         q: In,
@@ -182,45 +194,53 @@ def build_program(
             arg_types=[state_ty],
             source_file=str(KERNEL_ZERO),
             include_dirs=[str(COMMON), str(SRC_ROOT)],
-            compile_flags=COMPILE_FLAGS + ["-DATTN_CHAIN_TRACE_BEGIN=1"],
+            compile_flags=COMPILE_FLAGS
+            + [
+                "-DATTN_CHAIN_TRACE_BEGIN=1",
+                f"-DATTN_HEAD_DIM={head_dim}",
+                f"-DATTN_TILE_KEYS={tile_keys}",
+            ],
         )
         tile = ExternalFunction(
             "attention_tile",
             arg_types=[q_ty, kv_ty, state_ty],
             source_file=str(KERNEL_TILE),
             include_dirs=[str(COMMON), str(SRC_ROOT)],
-            compile_flags=COMPILE_FLAGS + [
+            compile_flags=COMPILE_FLAGS
+            + [
                 "-DATTN_DISABLE_EVENTS=1",
-                "-DATTN_PRECISE_ACCUM=1",
-            ],
+                f"-DATTN_HEAD_DIM={head_dim}",
+                f"-DATTN_TILE_KEYS={tile_keys}",
+            ]
+            + (["-DATTN_PRECISE_ACCUM=1"] if precise else []),
         )
         finish = ExternalFunction(
             "chain4_finish",
             arg_types=[],
             source_file=str(KERNEL_FINISH),
             include_dirs=[str(HERE), str(COMMON), str(SRC_ROOT)],
-            compile_flags=COMPILE_FLAGS,
+            compile_flags=COMPILE_FLAGS + [f"-DATTN_HEAD_DIM={head_dim}"],
         )
         start = ExternalFunction(
             "chain4_start",
             arg_types=[state_ty],
             source_file=str(KERNEL_START),
             include_dirs=[str(HERE), str(COMMON), str(SRC_ROOT)],
-            compile_flags=COMPILE_FLAGS,
+            compile_flags=COMPILE_FLAGS + [f"-DATTN_HEAD_DIM={head_dim}"],
         )
         mid = ExternalFunction(
             "chain4_mid",
             arg_types=[state_ty],
             source_file=str(KERNEL_MID),
             include_dirs=[str(HERE), str(COMMON), str(SRC_ROOT)],
-            compile_flags=COMPILE_FLAGS,
+            compile_flags=COMPILE_FLAGS + [f"-DATTN_HEAD_DIM={head_dim}"],
         )
         end = ExternalFunction(
             "chain4_end",
             arg_types=[state_ty, q_ty],
             source_file=str(KERNEL_END),
             include_dirs=[str(HERE), str(COMMON), str(SRC_ROOT)],
-            compile_flags=COMPILE_FLAGS,
+            compile_flags=COMPILE_FLAGS + [f"-DATTN_HEAD_DIM={head_dim}"],
         )
 
         mems = [
@@ -237,7 +257,7 @@ def build_program(
             q_l2[col]
             .cons(depth=1)
             .split(
-                offsets=[row * ROWS * HEAD_DIM for row in range(ROWS)],
+                offsets=[row * ROWS * head_dim for row in range(ROWS)],
                 tile=mems[col],
                 obj_types=[q_ty] * ROWS,
                 depths=[1] * ROWS,
@@ -342,15 +362,17 @@ def build_program(
             out_conss = [oc0, oc1, oc2, oc3, oc4, oc5, oc6, oc7]
             for _ in range(rounds):
                 for col, prod in enumerate(q_prods):
-                    prod.fill(q_buf, tap=q_column_tap(col), wait=sync_fills)
+                    prod.fill(
+                        q_buf, tap=q_column_tap(col, head_dim), wait=sync_fills
+                    )
                 for col, prod in enumerate(kv_prods):
                     prod.fill(
                         kv_buf,
-                        tap=column_tap(col, part_tiles),
+                        tap=column_tap(col, part_tiles, tile_keys, head_dim),
                         wait=sync_fills,
                     )
                 for head, cons in enumerate(out_conss):
-                    cons.drain(out_buf, tap=head_tap(head), wait=True)
+                    cons.drain(out_buf, tap=head_tap(head, head_dim), wait=True)
 
         runtime_args = [q_pack_ty, kv_buf_ty, out_buf_ty]
         runtime_args += [fifo.prod() for fifo in q_l2]
@@ -393,42 +415,46 @@ def build_program(
     )(build)
 
 
-def prepare(keys, seed, window=0):
+def prepare(
+    keys, seed, window=0, head_dim=DEFAULT_HEAD_DIM, tile_keys=TILE_KEYS
+):
     """Build the host inputs and reference for one layer.
 
     A non-zero window keeps only the last `window` keys, which is the decode
     sliding-window case; the chain still splits that window four ways.
     """
     effective = min(keys, window) if window > 0 else keys
-    if effective <= 0 or effective % (CHAIN_LEN * TILE_KEYS):
+    if effective <= 0 or effective % (CHAIN_LEN * tile_keys):
         raise SystemExit(
-            f"effective keys must be a multiple of {CHAIN_LEN * TILE_KEYS}"
+            f"effective keys must be a multiple of {CHAIN_LEN * tile_keys}"
         )
     part = effective // CHAIN_LEN
-    if part % TILE_KEYS:
-        raise SystemExit(f"partition must be a multiple of {TILE_KEYS}")
-    part_tiles = part // TILE_KEYS
+    if part % tile_keys:
+        raise SystemExit(f"partition must be a multiple of {tile_keys}")
+    part_tiles = part // tile_keys
 
     rng = np.random.default_rng(seed)
     q = (
-        rng.normal(0.0, 1.0, (HEADS, ROWS, HEAD_DIM))
+        rng.normal(0.0, 1.0, (HEADS, ROWS, head_dim))
         .astype(np.float32)
         .astype(bfloat16)
     )
     k = (
-        rng.normal(0.0, 1.0, (keys, HEAD_DIM))
+        rng.normal(0.0, 1.0, (keys, head_dim))
         .astype(np.float32)
         .astype(bfloat16)
     )
     v = (
-        rng.normal(0.0, 1.0, (keys, HEAD_DIM))
+        rng.normal(0.0, 1.0, (keys, head_dim))
         .astype(np.float32)
         .astype(bfloat16)
     )
     if effective < keys:
         k = k[-effective:]
         v = v[-effective:]
-    expected = np.stack([reference(q[h], k, v) for h in range(HEADS)])
+    expected = np.stack(
+        [reference(q[h], k, v, head_dim) for h in range(HEADS)]
+    )
     scale = float(np.max(np.abs(expected)))
     tolerance = max(1e-3, 1e-2 * scale)
 
@@ -440,8 +466,8 @@ def prepare(keys, seed, window=0):
         kv_parts.append(
             np.stack(
                 [
-                    kpart.reshape(part_tiles, TILE_KEYS, HEAD_DIM),
-                    vpart.reshape(part_tiles, TILE_KEYS, HEAD_DIM),
+                    kpart.reshape(part_tiles, tile_keys, head_dim),
+                    vpart.reshape(part_tiles, tile_keys, head_dim),
                 ],
                 axis=1,
             ).reshape(-1)
@@ -471,9 +497,13 @@ def prepare(keys, seed, window=0):
 
 def main():
     args = parse_args()
+    head_dim = args.head_dim
+    tile_keys = args.tile_keys
     if args.no_compute and not args.no_trace:
         raise SystemExit("--no-compute requires --no-trace")
-    data = prepare(args.keys, args.seed, args.window)
+    data = prepare(
+        args.keys, args.seed, args.window, head_dim, tile_keys
+    )
     part = data["part"]
     part_tiles = data["part_tiles"]
     q = data["q"]
@@ -485,7 +515,9 @@ def main():
         f"keys: {args.keys}, window: {args.window}, "
         f"effective: {data['effective']}, "
         f"partitions: {CHAIN_LEN} x {part}, "
-        f"tiles/partition: {part_tiles}, heads: {HEADS}, columns: {COLUMNS}"
+        f"tiles/partition: {part_tiles}, heads: {HEADS}, "
+        f"columns: {COLUMNS}, head_dim: {head_dim}, "
+        f"tile_keys: {tile_keys}"
     )
     if not common.npu_available():
         print("ERROR: no NPU device available")
@@ -497,10 +529,13 @@ def main():
         rounds=args.rounds,
         sync_fills=args.sync_fills,
         reclaim_bds=args.reclaim_bds,
+        head_dim=head_dim,
+        tile_keys=tile_keys,
+        precise=not args.fast_accum,
     )
     from aie import iron
 
-    out = iron.zeros((HEADS * ROWS * HEAD_DIM,), dtype=bfloat16)
+    out = iron.zeros((HEADS * ROWS * head_dim,), dtype=bfloat16)
     args_in = [
         iron.tensor(data["q_cols"], dtype=bfloat16),
         iron.tensor(kv_cols, dtype=bfloat16),
@@ -544,7 +579,7 @@ def main():
         print("no-compute baseline (output not checked)")
         return 0
 
-    actual = np.asarray(out, dtype=np.float32).reshape(HEADS, ROWS, HEAD_DIM)
+    actual = np.asarray(out, dtype=np.float32).reshape(HEADS, ROWS, head_dim)
     error = np.abs(actual - expected)
     ratio = float(error.max()) / tolerance
     if args.no_trace:

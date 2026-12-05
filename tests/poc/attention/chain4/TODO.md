@@ -24,31 +24,15 @@ Working today:
 - verified at 64, 512 and 2048 keys against the f32 reference, seeds 1-3 at
   64 and 512 for one chain, seeds 1-5 at 512 for eight chains.
 
-Measured chain cycles, one head, four tiles:
-
-| keys | chain cycles | cycles/key | end-tile merge |
-| ---: | -----------: | ---------: | -------------: |
-|   64 |      173,969 |      2,718 |         72,196 |
-|  512 |      900,859 |      1,759 |         72,783 |
-| 2048 |    3,360,468 |      1,641 |         65,159 |
-
-Chain cycles vary by about 1% between runs; compare within a boot. The merge
-is now ~21k cycles per hop and ~8% of a 512-key chain. Local
-attention is linear at ~103k cycles per 16-key tile. Peak `.text` is 10,576 B
-of 16 KiB (64.6%) on the chain-end core; max stack frame 1,344 B.
-
-The 2048 run fails the `max(1e-3, 1e-2 * scale)` probe policy at ratio 1.109,
-the same boundary as the GQA probe (1.114).
-
-The eight-chain layer is now measured in
-[`attention_eight_chains.py`](attention_eight_chains.py): 908,801 cycles at
-512 keys, within 1% of
-this one-chain result, with all 32 tiles active.
+Current results are in [`README.md`](README.md): one-chain and eight-chain
+cycles, the warm `run_iters` wall times, and the 180 s soak. The chain passes
+dense 2048 at ratio 0.799. The 256-wide SWA shape takes 396 us warm and 366 us
+soaked against the CPU's 335 us, so the E2B mix is parity: 618 us against
+619 us.
 
 Not modeled yet:
 
 - per-slot KV caches;
-- sliding-window partitions;
 - KV append, Q/K norm and RoPE;
 - output projection consumption;
 - production integration.
@@ -119,13 +103,13 @@ Not modeled yet:
       the flag off and remain above the policy on dense 2048.
 - [ ] Add a per-slot mode: four rows with four independent K/V caches, matching
       the 4-slot llama.cpp shape. The current prototype shares one K/V.
-- [x] Add the sliding-window clip: `--window N` keeps the last N keys and
-      repartitions them four ways. At `--keys 2048 --window 512` the layer
-      runs 512 effective keys and takes 456 us, matching the dense 512 layer;
-      the eight-head sample now passes at ratio 0.559.
-- [ ] Measure the E2B mix on the device: 28 SWA layers at `--window 512` and
-      7 full layers dense 2048. The SWA head width is still 512 in the probe,
-      so the mix remains indicative until a 256-dim variant exists.
+- [x] Add the sliding-window clip and the 256-wide SWA variant:
+      `--window 512 --head-dim 256` runs 512 effective keys in the E2B SWA
+      shape at 396 us warm and 366 us soaked (ratio 0.534).
+- [x] Measure the E2B mix: 28 SWA layers at 512/256 plus 7 full layers at
+      2048/512. The NPU mix is 618 us against the CPU's 619 us, so the mix is
+      parity, not a win. The full 2048 layer is ~7% faster; the 256-wide SWA
+      layer is ~9% slower and is 28 of the 35 layers.
 - [ ] Extend the reference to the full layer (8 heads, GQA, per-slot KV,
       window) and not just one head.
 - [x] Test seeds 1-5 at 512 keys and seed 2 at 2048. The chain minimum is 64
@@ -146,16 +130,19 @@ Not modeled yet:
 - [x] Measure a dense 2048-key CPU layer directly. Four slots, `-fa off`, one
       fallback thread, the seven full layers: 1735-1795 us, mean 1754 us. The
       same method gives 627 us at 512 keys.
-- [x] Decide the gate (provisional). In the latest 180 s soak the eight-chain
-      device time is 449 us at 512 keys against the CPU's 627 us (~1.40x
-      faster), 1,626 us at 2048 against 1,754 us (~1.08x faster), and the E2B
-      mix ~685 us against 852 us (~1.24x, indicative because the SWA head
-      width differs). The soak-to-soak spread at 2048 is wide (1,626-1,840 us);
-      the CPU remains a one-node-view upper bound, not a CPU soak.
-- [ ] Revisit dense 2048. The sustained NPU time is at parity with the
-      short-run CPU; a matched CPU soak and a cheaper accurate accumulation
-      are the two levers. If neither closes it, test a two-key-partition chain
-      per row before abandoning the design.
+- [x] Decide the gate (provisional). The full 2048 layer is 1,626 us against
+      the CPU's 1,754 us (~7% faster). The production 256-wide SWA layer is
+      366 us against 335 us (~9% slower). Weighted 28/7, the E2B mix is 618 us
+      against 619 us: parity. The 512 full-dimension comparison (449 vs 627 us)
+      is not the SWA shape. The CPU remains a one-node-view upper bound, not a
+      CPU soak.
+- [ ] Optimize the 256-wide SWA layer. It is 9% behind the CPU and accounts
+      for 28 of the 35 layers, so it decides the mix. A 32-key tile lost
+      (596-866 us); a single-bf16 weight gained ~2% (390 us, ratio 0.901).
+      The remaining lever is vectorising the per-tile softmax/output path, not
+      the weight precision or tile height.
+- [ ] Soak the CPU side for a matched comparison; the mix parity is inside the
+      short-run CPU uncertainty.
 
 ## 5. Integration, only after the gate
 
@@ -172,10 +159,10 @@ The prototype is ready for production wiring when:
 - eight heads run as eight east chains on all 32 tiles;
 - the static configuration is the same one used by mmul, with no per-call
   ObjectFifo/NoC reconfiguration;
-- 512-key per-layer wall-clock time is at or below the CPU attention island
-  (provisional: 451 vs 627 us);
-- the 2048 SWA/full mix wall-clock time is at or below the CPU equivalent
-  (provisional: ~686 vs 852 us);
+- the production 256-wide SWA layer is at or below the CPU attention island
+  (currently 366 vs 335 us, not met);
+- the 2048 SWA/full mix is at or below the CPU equivalent (currently parity:
+  618 vs 619 us, not met);
 - no time figure is derived from an assumed or inferred NPU clock;
 - the reference matches within a named policy and greedy text is unchanged;
 - there are no hangs or AMD-Vi faults;
