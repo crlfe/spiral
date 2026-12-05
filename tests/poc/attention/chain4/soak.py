@@ -35,6 +35,7 @@ from xdna import Xdna  # noqa: E402
 def parse_args():
     parser = argparse.ArgumentParser(description="eight-chain attention soak")
     parser.add_argument("--keys", type=int, default=512)
+    parser.add_argument("--window", type=int, default=0)
     parser.add_argument("--seconds", type=float, default=180.0)
     parser.add_argument("--rounds", type=int, default=8)
     parser.add_argument("--iters", type=int, default=20)
@@ -58,7 +59,7 @@ def main():
     from aie.utils.benchmark import run_iters
     from ml_dtypes import bfloat16
 
-    data = probe.prepare(args.keys, args.seed)
+    data = probe.prepare(args.keys, args.seed, args.window)
     program = probe.build_program(
         data["part_tiles"], rounds=args.rounds, reclaim_bds=True
     )
@@ -135,6 +136,8 @@ def main():
 
     summary = {
         "keys": args.keys,
+        "window": args.window,
+        "effective": data["effective"],
         "rounds": args.rounds,
         "seconds": round(times[-1], 1),
         "batches": len(batch_rows),

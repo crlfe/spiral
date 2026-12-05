@@ -57,6 +57,7 @@ COMPILE_FLAGS = ["-Rpass-missed=loop-unroll"]
 def parse_args():
     parser = argparse.ArgumentParser(description="eight-chain attention layer")
     parser.add_argument("--keys", type=int, default=512)
+    parser.add_argument("--window", type=int, default=0)
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--iters", type=int, default=20)
@@ -349,13 +350,20 @@ def build_program(
     )(build)
 
 
-def prepare(keys, seed):
-    """Build the host inputs and reference for one layer."""
-    part = keys // CHAIN_LEN
-    if keys <= 0 or keys % (CHAIN_LEN * TILE_KEYS) or part % TILE_KEYS:
+def prepare(keys, seed, window=0):
+    """Build the host inputs and reference for one layer.
+
+    A non-zero window keeps only the last `window` keys, which is the decode
+    sliding-window case; the chain still splits that window four ways.
+    """
+    effective = min(keys, window) if window > 0 else keys
+    if effective <= 0 or effective % (CHAIN_LEN * TILE_KEYS):
         raise SystemExit(
-            f"--keys must be a multiple of {CHAIN_LEN * TILE_KEYS}"
+            f"effective keys must be a multiple of {CHAIN_LEN * TILE_KEYS}"
         )
+    part = effective // CHAIN_LEN
+    if part % TILE_KEYS:
+        raise SystemExit(f"partition must be a multiple of {TILE_KEYS}")
     part_tiles = part // TILE_KEYS
 
     rng = np.random.default_rng(seed)
@@ -374,6 +382,9 @@ def prepare(keys, seed):
         .astype(np.float32)
         .astype(bfloat16)
     )
+    if effective < keys:
+        k = k[-effective:]
+        v = v[-effective:]
     expected = np.stack([reference(q[h], k, v) for h in range(HEADS)])
     scale = float(np.max(np.abs(expected)))
     tolerance = max(1e-3, 1e-2 * scale)
@@ -397,6 +408,8 @@ def prepare(keys, seed):
 
     return {
         "keys": keys,
+        "window": window,
+        "effective": effective,
         "part": part,
         "part_tiles": part_tiles,
         "q": q,
@@ -410,7 +423,7 @@ def main():
     args = parse_args()
     if args.no_compute and not args.no_trace:
         raise SystemExit("--no-compute requires --no-trace")
-    data = prepare(args.keys, args.seed)
+    data = prepare(args.keys, args.seed, args.window)
     part = data["part"]
     part_tiles = data["part_tiles"]
     q = data["q"]
@@ -419,7 +432,9 @@ def main():
     tolerance = data["tolerance"]
 
     print(
-        f"keys: {args.keys}, partitions: {CHAIN_LEN} x {part}, "
+        f"keys: {args.keys}, window: {args.window}, "
+        f"effective: {data['effective']}, "
+        f"partitions: {CHAIN_LEN} x {part}, "
         f"tiles/partition: {part_tiles}, heads: {HEADS}, columns: {COLUMNS}"
     )
     if not common.npu_available():

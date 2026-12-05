@@ -49,6 +49,7 @@ COMPILE_FLAGS = ["-Rpass-missed=loop-unroll"]
 def parse_args():
     parser = argparse.ArgumentParser(description="four-tile attention chain")
     parser.add_argument("--keys", type=int, default=512)
+    parser.add_argument("--window", type=int, default=0)
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--iters", type=int, default=20)
@@ -275,17 +276,23 @@ def build_program(part_tiles):
 
 def main():
     args = parse_args()
-    part = args.keys // CHAINS
-    if args.keys <= 0 or args.keys % (CHAINS * TILE_KEYS) or part % TILE_KEYS:
+    effective = min(args.keys, args.window) if args.window > 0 else args.keys
+    if effective <= 0 or effective % (CHAINS * TILE_KEYS):
         raise SystemExit(
-            f"--keys must be a multiple of {CHAINS * TILE_KEYS}"
+            f"effective keys must be a multiple of {CHAINS * TILE_KEYS}"
         )
+    part = effective // CHAINS
+    if part % TILE_KEYS:
+        raise SystemExit(f"partition must be a multiple of {TILE_KEYS}")
     part_tiles = part // TILE_KEYS
 
     rng = np.random.default_rng(args.seed)
     q = rng.normal(0.0, 1.0, (ROWS, HEAD_DIM)).astype(np.float32).astype(bfloat16)
     k = rng.normal(0.0, 1.0, (args.keys, HEAD_DIM)).astype(np.float32).astype(bfloat16)
     v = rng.normal(0.0, 1.0, (args.keys, HEAD_DIM)).astype(np.float32).astype(bfloat16)
+    if effective < args.keys:
+        k = k[-effective:]
+        v = v[-effective:]
     expected = reference(q, k, v)
     scale = float(np.max(np.abs(expected)))
     tolerance = max(1e-3, 1e-2 * scale)
@@ -308,8 +315,8 @@ def main():
     ]
 
     print(
-        f"keys: {args.keys}, partitions: {CHAINS} x {part}, "
-        f"tiles/partition: {part_tiles}"
+        f"keys: {args.keys}, window: {args.window}, effective: {effective}, "
+        f"partitions: {CHAINS} x {part}, tiles/partition: {part_tiles}"
     )
     if not common.npu_available():
         print("ERROR: no NPU device available")

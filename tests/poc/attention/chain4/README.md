@@ -50,6 +50,8 @@ source tools/env.sh
 python tests/poc/attention/chain4/attention_one_chain.py --keys 64
 python tests/poc/attention/chain4/attention_one_chain.py --keys 512
 python tests/poc/attention/chain4/attention_eight_chains.py --keys 512
+python tests/poc/attention/chain4/attention_eight_chains.py \
+    --keys 2048 --window 512
 ```
 
 The probes default to traced. `--no-trace` runs `run_iters` with five warm-up
@@ -96,6 +98,18 @@ so compare values within a boot. Seeds 1-3 verify the one-chain probe at 64 and
 0.59-0.98. The 2048 runs fail the `max(1e-3, 1e-2 * scale)` probe policy at
 1.109 and 1.114, the same bf16 softmax-weight boundary as the GQA probe. Do not
 widen the tolerance to hide it.
+
+## Window
+
+`--window N` keeps only the last N keys and repartitions that window four
+ways. At `--keys 2048 --window 512` the layer runs 512 effective keys in
+4 x 128 partitions and takes 448 us on the NPU, the same as the dense 512
+layer. The reference is computed from the clipped K/V.
+
+The eight-head windowed sample still hits the 2048 numeric boundary
+(ratio 1.114); the one-head probe passes at 0.620. That is the known bf16
+softmax-weight limit, not the clip. E2B's SWA layers also use 256-wide heads,
+so a faithful mix still needs a 256-dim variant.
 
 ## The eight chains are free
 
@@ -252,7 +266,7 @@ Not covered yet:
 The wall-clock comparison now passes provisionally. The remaining work is in
 [`TODO.md`](TODO.md):
 
-1. repeat the measurement in a sustained soak with Tctl and fan RPM recorded;
-2. resolve the 2048 numeric boundary before claiming an exact full layer;
-3. move Q to the per-group split weight stream;
-4. add the window clip and measure the mix on the device.
+1. resolve the 2048 numeric boundary before claiming an exact full layer;
+2. move Q to the per-group split weight stream;
+3. measure the E2B mix on the device with the new window clip;
+4. repeat the CPU comparison in a matched soak.

@@ -117,9 +117,13 @@ Not modeled yet:
       named policy or a higher-precision merge. Do not widen the tolerance.
 - [ ] Add a per-slot mode: four rows with four independent K/V caches, matching
       the 4-slot llama.cpp shape. The current prototype shares one K/V.
-- [ ] Add sliding-window partitions: 28 E2B layers read 512 keys, 7 full
-      layers read the current context. The chain partition must stop at the
-      window boundary.
+- [x] Add the sliding-window clip: `--window N` keeps the last N keys and
+      repartitions them four ways. At `--keys 2048 --window 512` the layer
+      runs 512 effective keys and takes 448 us, matching the dense 512 layer.
+      The eight-head sample still hits the 2048 numeric boundary (1.114).
+- [ ] Measure the E2B mix on the device: 28 SWA layers at `--window 512` and
+      7 full layers dense 2048. The SWA head width is still 512 in the probe,
+      so the mix remains indicative until a 256-dim variant exists.
 - [ ] Extend the reference to the full layer (8 heads, GQA, per-slot KV,
       window) and not just one head.
 - [ ] Test seeds 1-5 and the 16/64/512/2048 contexts. The chain minimum is 64
