@@ -89,15 +89,14 @@ Not modeled yet:
       chain per row in columns 4-7: eight chains, 32 active tiles, measured.
 - [x] Route K/V partition `i` to the tile at chain position `i` across every
       head.
-- [ ] Keep the static FIFO/NoC declaration identical for mmul and attention.
-      Q uses the group MemTile split and K/V uses the column MemTile forward.
-      The chain role is a compile-time mode in one step kernel; a runtime
-      per-group config would have to ride the K/V input object or a scratchpad
-      parameter, because a third input DMA channel is not available.
-- [ ] Watch program memory. The uniform step kernel puts the eight-chain end
-      core at 14,080 B of 16 KiB (85.9%) with a 3,008 B stack. The split
-      kernels were 11,200 B / 1,344 B. The prelude and output link need the
-      remaining 2.3 KiB or an overlay.
+- [x] Keep the static FIFO/NoC declaration identical for mmul and attention.
+      Q uses the group MemTile split, K/V uses the column MemTile forward, and
+      the mode rides a config prelude as the first input object. All four
+      computes in a group share it. The cascade mask/boundary edge remains the
+      one static difference from mmul.
+- [x] Watch program memory. The uniform step kernel puts the eight-chain end
+      core at 12,992 B of 16 KiB (79.3%) with a 3,008 B stack. The split
+      kernels were 11,200 B / 1,344 B.
 - [x] Ensure only columns 3 and 7 send output to their DMA channels; no
       intermediate cascade state reaches main memory.
 - [x] Join the four chain-end outputs per side at the column MemTile, matching

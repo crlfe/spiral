@@ -42,10 +42,11 @@ Each column owns one key partition. The Shim stream is forwarded through the
 column MemTile to the four compute rows, matching the flow input path, so the
 four heads in that column share the same K/V stream. The chain role is a mode
 word in one `chain4_step` kernel (`FROM_LEFT`, `TO_RIGHT`); the chain end calls
-`chain4_write`. The mode is a compile-time per-column constant. A separate
-config FIFO would need a third input DMA channel, and the compute tile has only
-two; the flow sends its config through the input object, which is the path to
-follow if dynamic modes are needed. The two
+`chain4_write`. The first object of each column's input stream is a config
+prelude; the MemTile forwards it to the four compute rows, which share the mode.
+`chain4_read_mode` copies the word into a per-tile buffer. A separate config
+FIFO would need a third input DMA channel, and the compute tile has only two;
+the prelude is the flow's config path. The two
 column sets duplicate the four partitions. Q is one group stream per column,
 split to its four compute rows through the MemTile, matching the mmul weight
 path. The four chain ends in column 3 and the four in column 7 write into a
@@ -155,10 +156,9 @@ lane loop with 16-lane `aie::load_v`/`aie::mul`/`aie::store_v` took the hop to
 further ~240k constant from the end tile.
 
 Program memory, no-trace builds: the uniform eight-chain build peaks at
-14,080 B of 16 KiB (85.9%) with a 3,008 B stack frame; the one-chain build is
+12,992 B of 16 KiB (79.3%) with a 3,008 B stack frame; the one-chain build is
 10,816 B with a 1,344 B stack. The uniform step kernel carries both recv and
-send paths on every core; it is 2.9 KiB larger than the split start/mid/end
-kernels.
+send paths on every core.
 
 ## Timing
 
@@ -239,8 +239,8 @@ Working:
 - one head on four tiles, and eight heads on all 32 tiles;
 - Q through the per-group split: one group stream per column, split to the
   four compute rows through the MemTile;
-- K/V through the column MemTile forward, L2 depth 2 and L1 depth 2 when the
-  tile fits;
+- K/V through the column MemTile forward, with the config prelude as the
+  first object; L2 depth 2 and L1 depth 2 when the tile fits;
 - east cascade carrying `(m,l,y)`;
 - chain-end output only, joined per side at the MemTile (two host drains);
 - chain-level cycles from the start and end tiles;

@@ -46,6 +46,7 @@ TILE_KEYS = int(
 KERNEL_ZERO = COMMON / "attention_zero.aie.cc"
 KERNEL_TILE = COMMON / "attention_tile.aie.cc"
 KERNEL_FINISH = HERE / "chain4_finish.aie.cc"
+KERNEL_READ_MODE = HERE / "chain4_read_mode.aie.cc"
 KERNEL_STEP = HERE / "chain4_step.aie.cc"
 KERNEL_WRITE = HERE / "chain4_write.aie.cc"
 KERNEL_EXCHANGE = HERE / "chain4_exchange.aie.h"
@@ -162,12 +163,13 @@ def column_tap(
 ):
     from aie.helpers.taplib import TensorAccessPattern
 
-    elems = part_tiles * 2 * tile_keys * head_dim
+    obj = 2 * tile_keys * head_dim
+    elems = (1 + part_tiles) * obj
     return TensorAccessPattern(
         (COLUMNS * elems,),
         column * elems,
-        [part_tiles, 1, 1, 2 * tile_keys * head_dim],
-        [2 * tile_keys * head_dim, 0, 0, 1],
+        [1 + part_tiles, 1, 1, obj],
+        [obj, 0, 0, 1],
     )
 
 
@@ -215,8 +217,10 @@ def build_program(
     ]
     kv_ty = np.ndarray[(2, tile_keys, head_dim), np.dtype[bfloat16]]
     kv_buf_ty = np.ndarray[
-        (COLUMNS * part_tiles * 2 * tile_keys * head_dim,), np.dtype[bfloat16]
+        (COLUMNS * (1 + part_tiles) * 2 * tile_keys * head_dim,),
+        np.dtype[bfloat16],
     ]
+    config_ty = np.ndarray[(1,), np.dtype[np.int32]]
     state_ty = np.ndarray[(16 + ROWS * head_dim,), np.dtype[np.float32]]
 
     def build(
@@ -260,9 +264,16 @@ def build_program(
             include_dirs=[str(HERE), str(COMMON), str(SRC_ROOT)],
             compile_flags=COMPILE_FLAGS + [f"-DATTN_HEAD_DIM={head_dim}"],
         )
+        read_mode = ExternalFunction(
+            "chain4_read_mode",
+            arg_types=[kv_ty, config_ty],
+            source_file=str(KERNEL_READ_MODE),
+            include_dirs=[str(COMMON), str(SRC_ROOT)],
+            compile_flags=COMPILE_FLAGS,
+        )
         step = ExternalFunction(
             "chain4_step",
-            arg_types=[state_ty, np.int32],
+            arg_types=[state_ty, config_ty],
             source_file=str(KERNEL_STEP),
             include_dirs=[str(HERE), str(COMMON), str(SRC_ROOT)],
             compile_flags=COMPILE_FLAGS + [f"-DATTN_HEAD_DIM={head_dim}"],
@@ -340,6 +351,11 @@ def build_program(
             for head in range(HEADS)
             for pos in range(CHAIN_LEN)
         ]
+        mode_buffers = [
+            Buffer(config_ty, name=f"mode{head}_{pos}")
+            for head in range(HEADS)
+            for pos in range(CHAIN_LEN)
+        ]
 
         def local_body(q_cons, kv_cons, state, zero, tile):
             q_buf = q_cons.acquire(1)
@@ -351,16 +367,23 @@ def build_program(
                 kv_cons.release(1)
             return q_buf
 
-        def body_chain(q_cons, kv_cons, mode, state, zero, tile, step, finish):
+        def body_chain(q_cons, kv_cons, mode_buf, state, zero, tile,
+                       read_mode, step, finish):
+            cfg = kv_cons.acquire(1)
+            read_mode(cfg, mode_buf)
+            kv_cons.release(1)
             q_buf = local_body(q_cons, kv_cons, state, zero, tile)
-            step(state, mode)
+            step(state, mode_buf)
             finish()
             q_cons.release(1)
 
-        def body_write(q_cons, kv_cons, out_prod, mode, state, zero, tile,
-                       step, write, finish):
+        def body_write(q_cons, kv_cons, out_prod, mode_buf, state, zero, tile,
+                       read_mode, step, write, finish):
+            cfg = kv_cons.acquire(1)
+            read_mode(cfg, mode_buf)
+            kv_cons.release(1)
             q_buf = local_body(q_cons, kv_cons, state, zero, tile)
-            step(state, mode)
+            step(state, mode_buf)
             out_buf = out_prod.acquire(1)
             write(state, out_buf)
             out_prod.release(1)
@@ -379,10 +402,11 @@ def build_program(
                         q_l1[col][q_row].cons(depth=1),
                         kv_l1[col].cons(depth=l1_depth),
                         out_l1[col // CHAIN_LEN][row - CORE_ROW0].prod(),
-                        CONFIG_MODES[col],
+                        mode_buffers[head * CHAIN_LEN + pos],
                         states[head * CHAIN_LEN + pos],
                         zero,
                         tile,
+                        read_mode,
                         step,
                         write,
                         finish,
@@ -392,10 +416,11 @@ def build_program(
                     args = [
                         q_l1[col][q_row].cons(depth=1),
                         kv_l1[col].cons(depth=l1_depth),
-                        CONFIG_MODES[col],
+                        mode_buffers[head * CHAIN_LEN + pos],
                         states[head * CHAIN_LEN + pos],
                         zero,
                         tile,
+                        read_mode,
                         step,
                         finish,
                     ]
@@ -475,6 +500,7 @@ def build_program(
             str(KERNEL_ZERO),
             str(KERNEL_TILE),
             str(KERNEL_FINISH),
+            str(KERNEL_READ_MODE),
             str(KERNEL_STEP),
             str(KERNEL_WRITE),
             str(KERNEL_COMMON),
@@ -542,8 +568,21 @@ def prepare(
                 axis=1,
             ).reshape(-1)
         )
-    # Each column owns one key partition; the two column sets duplicate them.
-    kv_cols = np.concatenate([kv_parts[col % CHAIN_LEN] for col in range(COLUMNS)])
+    # Each column starts with a config prelude object (the mode word) and then
+    # its key partition; the two column sets duplicate the partition.
+    def config_object(mode):
+        obj = np.zeros(2 * tile_keys * head_dim, dtype=bfloat16)
+        obj.view(np.int32)[0] = mode
+        return obj
+
+    kv_cols = np.concatenate(
+        [
+            np.concatenate(
+                [config_object(CONFIG_MODES[col]), kv_parts[col % CHAIN_LEN]]
+            )
+            for col in range(COLUMNS)
+        ]
+    )
 
     return {
         "keys": keys,
