@@ -129,6 +129,24 @@ so that shape is not useful until an 8-key vector exponential exists.
 
 `--kv-l1-depth` and `--kv-l2-depth` override the automatic choice.
 
+## Independent slot caches
+
+The production 4-slot shape gives each query row its own K/V cache. Each
+column input stream is now `[config][slot 0 tiles][slot 1][slot 2][slot 3]`,
+and the four heads in the column share those four caches. The tile kernel is
+one row at a time (`attention_tile_row`), so the K/V data is four times larger
+and the per-tile program is smaller.
+
+| case             |     warm |     soak | ratio | thermal      |
+| :--------------- | -------: | -------: | ----: | :----------- |
+| full 2048, 512-d | 914.4 us | 873.6 us | 0.645 | 68.5 C, 2933 |
+| SWA 512, 256-d   | 163.4 us | 128.3 us | 0.618 | 83.6 C, 3337 |
+| E2B mix          |   314 us |   277 us |     — | —            |
+
+Against the old CPU numbers (1,754/335/619 us) that is ~2.0x full, ~2.6x SWA
+and ~2.2x mix. The CPU numbers are not the 4-slot shape yet; the matched CPU
+run is the next gate.
+
 ## The eight chains are free
 
 | keys |  one chain | eight chains | change |
@@ -155,10 +173,10 @@ lane loop with 16-lane `aie::load_v`/`aie::mul`/`aie::store_v` took the hop to
 ~21k and the chain to 0.90M. Vectorizing the final bf16 store removed a
 further ~240k constant from the end tile.
 
-Program memory, no-trace builds: the uniform eight-chain build peaks at
-12,992 B of 16 KiB (79.3%) with a 3,008 B stack frame; the one-chain build is
-10,816 B with a 1,344 B stack. The uniform step kernel carries both recv and
-send paths on every core.
+Program memory, no-trace builds: the independent-slot eight-chain build peaks
+at 11,632 B of 16 KiB (71.0%) with a 1,856 B stack frame; the one-chain build
+is 10,816 B with a 1,344 B stack. The one-row tile kernel is smaller than the
+four-row kernel.
 
 ## Timing
 
@@ -255,7 +273,7 @@ Not covered yet:
 
 ## Next
 
-1. Make the vector softmax the default and re-run the one-chain baseline
-   through the same path.
-2. Soak the CPU side for a matched comparison.
-3. Start the integration path: KV append, RoPE, and the attn_output link.
+1. Measure and soak the CPU at the actual 4-slot shape (`1 token x 4
+   sequences`); the old 1,754/335/619 us are not that shape.
+2. Start the integration path: KV append, RoPE, and the attn_output link.
+3. Keep the 4x K/V volume in mind for L1 and for the next tile-height change.

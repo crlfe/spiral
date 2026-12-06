@@ -44,7 +44,7 @@ TILE_KEYS = int(
     ).group(1)
 )
 KERNEL_ZERO = COMMON / "attention_zero.aie.cc"
-KERNEL_TILE = COMMON / "attention_tile.aie.cc"
+KERNEL_TILE_ROW = COMMON / "attention_tile_row.aie.cc"
 KERNEL_FINISH = HERE / "chain4_finish.aie.cc"
 KERNEL_READ_MODE = HERE / "chain4_read_mode.aie.cc"
 KERNEL_STEP = HERE / "chain4_step.aie.cc"
@@ -164,11 +164,12 @@ def column_tap(
     from aie.helpers.taplib import TensorAccessPattern
 
     obj = 2 * tile_keys * head_dim
-    elems = (1 + part_tiles) * obj
+    objects = 1 + ROWS * part_tiles
+    elems = objects * obj
     return TensorAccessPattern(
         (COLUMNS * elems,),
         column * elems,
-        [1 + part_tiles, 1, 1, obj],
+        [objects, 1, 1, obj],
         [obj, 0, 0, 1],
     )
 
@@ -217,7 +218,7 @@ def build_program(
     ]
     kv_ty = np.ndarray[(2, tile_keys, head_dim), np.dtype[bfloat16]]
     kv_buf_ty = np.ndarray[
-        (COLUMNS * (1 + part_tiles) * 2 * tile_keys * head_dim,),
+        (COLUMNS * (1 + ROWS * part_tiles) * 2 * tile_keys * head_dim,),
         np.dtype[bfloat16],
     ]
     config_ty = np.ndarray[(1,), np.dtype[np.int32]]
@@ -243,10 +244,10 @@ def build_program(
                 f"-DATTN_TILE_KEYS={tile_keys}",
             ],
         )
-        tile = ExternalFunction(
-            "attention_tile",
-            arg_types=[q_ty, kv_ty, state_ty],
-            source_file=str(KERNEL_TILE),
+        tile_row = ExternalFunction(
+            "attention_tile_row",
+            arg_types=[q_ty, kv_ty, state_ty, np.int32],
+            source_file=str(KERNEL_TILE_ROW),
             include_dirs=[str(COMMON), str(SRC_ROOT)],
             compile_flags=COMPILE_FLAGS
             + [
@@ -357,32 +358,33 @@ def build_program(
             for pos in range(CHAIN_LEN)
         ]
 
-        def local_body(q_cons, kv_cons, state, zero, tile):
+        def local_body(q_cons, kv_cons, state, zero, tile_row):
             q_buf = q_cons.acquire(1)
             zero(state)
-            for _ in range_(part_tiles):
-                kv = kv_cons.acquire(1)
-                if compute:
-                    tile(q_buf, kv, state)
-                kv_cons.release(1)
+            for slot in range_(ROWS):
+                for _ in range_(part_tiles):
+                    kv = kv_cons.acquire(1)
+                    if compute:
+                        tile_row(q_buf, kv, state, slot)
+                    kv_cons.release(1)
             return q_buf
 
-        def body_chain(q_cons, kv_cons, mode_buf, state, zero, tile,
+        def body_chain(q_cons, kv_cons, mode_buf, state, zero, tile_row,
                        read_mode, step, finish):
             cfg = kv_cons.acquire(1)
             read_mode(cfg, mode_buf)
             kv_cons.release(1)
-            q_buf = local_body(q_cons, kv_cons, state, zero, tile)
+            q_buf = local_body(q_cons, kv_cons, state, zero, tile_row)
             step(state, mode_buf)
             finish()
             q_cons.release(1)
 
-        def body_write(q_cons, kv_cons, out_prod, mode_buf, state, zero, tile,
-                       read_mode, step, write, finish):
+        def body_write(q_cons, kv_cons, out_prod, mode_buf, state, zero,
+                       tile_row, read_mode, step, write, finish):
             cfg = kv_cons.acquire(1)
             read_mode(cfg, mode_buf)
             kv_cons.release(1)
-            q_buf = local_body(q_cons, kv_cons, state, zero, tile)
+            q_buf = local_body(q_cons, kv_cons, state, zero, tile_row)
             step(state, mode_buf)
             out_buf = out_prod.acquire(1)
             write(state, out_buf)
@@ -405,7 +407,7 @@ def build_program(
                         mode_buffers[head * CHAIN_LEN + pos],
                         states[head * CHAIN_LEN + pos],
                         zero,
-                        tile,
+                        tile_row,
                         read_mode,
                         step,
                         write,
@@ -419,7 +421,7 @@ def build_program(
                         mode_buffers[head * CHAIN_LEN + pos],
                         states[head * CHAIN_LEN + pos],
                         zero,
-                        tile,
+                        tile_row,
                         read_mode,
                         step,
                         finish,
@@ -498,7 +500,7 @@ def build_program(
     return iron.jit(
         source_files=[
             str(KERNEL_ZERO),
-            str(KERNEL_TILE),
+            str(KERNEL_TILE_ROW),
             str(KERNEL_FINISH),
             str(KERNEL_READ_MODE),
             str(KERNEL_STEP),
@@ -536,38 +538,47 @@ def prepare(
         .astype(bfloat16)
     )
     k = (
-        rng.normal(0.0, 1.0, (keys, head_dim))
+        rng.normal(0.0, 1.0, (ROWS, keys, head_dim))
         .astype(np.float32)
         .astype(bfloat16)
     )
     v = (
-        rng.normal(0.0, 1.0, (keys, head_dim))
+        rng.normal(0.0, 1.0, (ROWS, keys, head_dim))
         .astype(np.float32)
         .astype(bfloat16)
     )
     if effective < keys:
-        k = k[-effective:]
-        v = v[-effective:]
+        k = k[:, -effective:, :]
+        v = v[:, -effective:, :]
     expected = np.stack(
-        [reference(q[h], k, v, head_dim) for h in range(HEADS)]
+        [
+            np.stack(
+                [
+                    reference(
+                        q[h][slot : slot + 1], k[slot], v[slot], head_dim
+                    )[0]
+                    for slot in range(ROWS)
+                ]
+            )
+            for h in range(HEADS)
+        ]
     )
     scale = float(np.max(np.abs(expected)))
     tolerance = max(1e-3, 1e-2 * scale)
 
-    kv_parts = []
-    for pos in range(CHAIN_LEN):
-        start = pos * part
-        kpart = k[start : start + part]
-        vpart = v[start : start + part]
-        kv_parts.append(
-            np.stack(
+    kv_parts = [[None] * CHAIN_LEN for _ in range(ROWS)]
+    for slot in range(ROWS):
+        for pos in range(CHAIN_LEN):
+            start = pos * part
+            kpart = k[slot, start : start + part]
+            vpart = v[slot, start : start + part]
+            kv_parts[slot][pos] = np.stack(
                 [
                     kpart.reshape(part_tiles, tile_keys, head_dim),
                     vpart.reshape(part_tiles, tile_keys, head_dim),
                 ],
                 axis=1,
             ).reshape(-1)
-        )
     # Each column starts with a config prelude object (the mode word) and then
     # its key partition; the two column sets duplicate the partition.
     def config_object(mode):
@@ -578,7 +589,11 @@ def prepare(
     kv_cols = np.concatenate(
         [
             np.concatenate(
-                [config_object(CONFIG_MODES[col]), kv_parts[col % CHAIN_LEN]]
+                [config_object(CONFIG_MODES[col])]
+                + [
+                    kv_parts[slot][col % CHAIN_LEN]
+                    for slot in range(ROWS)
+                ]
             )
             for col in range(COLUMNS)
         ]

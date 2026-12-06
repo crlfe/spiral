@@ -1,56 +1,6 @@
 #include "attention_common.aie.h"
 
-#ifdef ATTN_VECTOR_EXP
-// exp(x) for 32 f32 lanes.  x is split into bf16 hi/lo limbs so the exponent
-// keeps f32 precision; the polynomial and the 2^f split follow the bf16 exp
-// kernel.  x <= 0 in the attention softmax.
-static inline aie::vector<bfloat16, 32> exp_f32_vec(
-    aie::vector<float, 32> x) {
-  using acc_t = aie::accum<accfloat, 32>;
-  using bf_t = aie::vector<bfloat16, 32>;
-  auto bf = [](int16_t bits) {
-    return aie::broadcast<int16_t, 32>(bits).cast_to<bfloat16>();
-  };
-  auto acc = [](float c) {
-    return acc_t(aie::broadcast<float, 32>(c));
-  };
-  const bf_t one = bf(0x3f80);
 
-  acc_t xa;
-  xa.from_vector(x);
-  const bf_t xh = xa.to_vector<bfloat16>();
-  const bf_t xl = aie::msc(xa, xh, one).to_vector<bfloat16>();
-
-  // t = x * log2(e), with the x_hi/x_lo limbs.
-  acc_t t = aie::mul(xh, bf(0x36ec));
-  t = aie::mac(t, xh, bf(0xbb2c));
-  t = aie::mac(t, xh, bf(0x3fb9));
-  t = aie::mac(t, xl, bf(0x3fb9));
-
-  const auto magic = aie::broadcast<float, 32>(12582912.0f);
-  const auto tv = t.to_vector<float>();
-  const auto tm = aie::add(tv, magic);
-  const acc_t f(aie::sub(tv, aie::sub(tm, magic)));
-  const bf_t f_hi = f.to_vector<bfloat16>();
-  const bf_t f_lo = aie::msc(f, f_hi, one).to_vector<bfloat16>();
-
-  acc_t p = aie::mac(acc(0.05590642f), f_hi, bf(0x3c1d));
-  auto step = [&](float c) {
-    const bf_t hi = p.to_vector<bfloat16>();
-    const bf_t lo = aie::msc(p, hi, one).to_vector<bfloat16>();
-    acc_t q = aie::mac(acc(c), hi, f_hi);
-    q = aie::mac(q, hi, f_lo);
-    p = aie::mac(q, lo, f_hi);
-  };
-  p = aie::mac(acc(0.24024099f), p.to_vector<bfloat16>(), f_hi);
-  step(0.69312419f);
-  step(1.0f);
-
-  const auto bits = p.to_vector<float>().cast_to<int32_t>();
-  const auto scaled = aie::add(bits, aie::upshift(tm.cast_to<int32_t>(), 23));
-  return acc_t(scaled.cast_to<float>()).to_vector<bfloat16>();
-}
-#endif
 
 extern "C" void attention_tile(const bfloat16* q, const bfloat16* kv,
                                float* state_buf) {

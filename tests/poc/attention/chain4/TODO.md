@@ -32,7 +32,6 @@ soaked against the CPU's 335 us, so the E2B mix is parity: 618 us against
 
 Not modeled yet:
 
-- per-slot KV caches;
 - KV append, Q/K norm and RoPE;
 - output projection consumption;
 - production integration.
@@ -65,8 +64,10 @@ Not modeled yet:
       fans 2607) and 1,670 us at 2048 (Tctl 47.6 C, fans 0). Performance holds
       within 3% of the warm 5+20 runs; the 512 host batch rate is the hotter
       case.
-- [ ] Soak the CPU attention island with the same 4-slot shape so the gate
-      ratio has a matched thermal baseline.
+- [ ] Measure and soak the CPU attention island at the actual 4-slot shape
+      (`1 token x 4 sequences`). The recorded 1,754/335/619 us are a 4-token
+      one/two-sequence batch, not the four independent caches the NPU now
+      models.
 - [ ] Count bytes explicitly: header 64 B + `4 * 512 * 4` B accumulator per
       hop, plus the final 4 KiB bf16 output. Confirm the hop time against the
       cascade rate instead of inferring it.
@@ -94,9 +95,9 @@ Not modeled yet:
       the mode rides a config prelude as the first input object. All four
       computes in a group share it. The cascade mask/boundary edge remains the
       one static difference from mmul.
-- [x] Watch program memory. The uniform step kernel puts the eight-chain end
-      core at 12,992 B of 16 KiB (79.3%) with a 3,008 B stack. The split
-      kernels were 11,200 B / 1,344 B.
+- [x] Watch program memory. The independent-slot eight-chain build peaks at
+      11,632 B of 16 KiB (71.0%) with a 1,856 B stack; the one-row tile kernel
+      is smaller than the four-row kernel.
 - [x] Ensure only columns 3 and 7 send output to their DMA channels; no
       intermediate cascade state reaches main memory.
 - [x] Join the four chain-end outputs per side at the column MemTile, matching
@@ -114,8 +115,10 @@ Not modeled yet:
       needless bf16 round trips. The chain builds enable this through
       `ATTN_PRECISE_ACCUM`; the single-tile GQA and single-head probes leave
       the flag off and remain above the policy on dense 2048.
-- [ ] Add a per-slot mode: four rows with four independent K/V caches, matching
-      the 4-slot llama.cpp shape. The current prototype shares one K/V.
+- [x] Add the per-slot mode: four independent K/V caches, one per query row,
+      with `attention_tile_row` processing one slot at a time. The column
+      input stream is `[config][slot 0][slot 1][slot 2][slot 3]`; the four
+      heads in the column share those caches.
 - [x] Add the sliding-window clip and the 256-wide SWA variant:
       `--window 512 --head-dim 256` runs 512 effective keys in the E2B SWA
       shape at 396 us warm and 366 us soaked (ratio 0.534).
@@ -143,12 +146,11 @@ Not modeled yet:
 - [x] Measure a dense 2048-key CPU layer directly. Four slots, `-fa off`, one
       fallback thread, the seven full layers: 1735-1795 us, mean 1754 us. The
       same method gives 627 us at 512 keys.
-- [x] Decide the gate (provisional). With the vector softmax the full 2048
-      layer is 626 us against the CPU's 1,754 us (~2.8x faster), the
-      production 256-wide SWA layer is 139 us against 335 us (~2.4x), and the
-      28/7 mix is ~236 us against 619 us (~2.6x). The scalar baseline was
-      parity; the softmax was the whole difference. The CPU remains a
-      one-node-view upper bound, not a CPU soak.
+- [x] Decide the gate (provisional). With independent slot caches the full
+      2048 layer is 874 us against the old CPU's 1,754 us (~2.0x faster), the
+      production 256-wide SWA layer is 128 us against 335 us (~2.6x), and the
+      28/7 mix is ~277 us against 619 us (~2.2x). The CPU rows are not the
+      4-slot shape yet; the matched CPU run is the next gate.
 - [x] Optimize the 256-wide SWA layer. The vector softmax (now the default)
       evaluates 32-lane exponents with the bf16 exp polynomial and an f32
       hi/lo exponent. The SWA layer is 143 us warm / 139 us soaked at ratio
