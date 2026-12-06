@@ -137,15 +137,14 @@ and the four heads in the column share those four caches. The tile kernel is
 one row at a time (`attention_tile_row`), so the K/V data is four times larger
 and the per-tile program is smaller.
 
-| case             |     warm |     soak | ratio | thermal      |
+| case             |     warm |     soak |   tol | thermal      |
 | :--------------- | -------: | -------: | ----: | :----------- |
 | full 2048, 512-d | 914.4 us | 873.6 us | 0.645 | 68.5 C, 2933 |
 | SWA 512, 256-d   | 163.4 us | 128.3 us | 0.618 | 83.6 C, 3337 |
 | E2B mix          |   314 us |   277 us |     — | —            |
 
-Against the old CPU numbers (1,754/335/619 us) that is ~2.0x full, ~2.6x SWA
-and ~2.2x mix. The CPU numbers are not the 4-slot shape yet; the matched CPU
-run is the next gate.
+Against the matched CPU rows below, that is ~2.5x on the full 2048 layer,
+~3.1x on the SWA 512/256 layer and ~2.8x on the 28/7 mix.
 
 ## The eight chains are free
 
@@ -195,36 +194,34 @@ overhead (~50-60 us). That is a measured device time, not a clock conversion.
 | one chain    |          2048 | 1,734.2 us | 1,666.7 us |
 | eight chains | 2048/512, 256 |   396.2 us |   390.0 us |
 
-CPU attention is a direct measurement, not a derived mix: four slots,
-`-fa off`, one fallback thread, summing `kq`, `kq_soft_max`, `kqv` and
-`kqv_out` for the last decode batch on the seven full layers
-(4, 9, 14, 19, 24, 29, 34), normalized to four rows. Measured 2026-12-05 with
-llama.cpp `build-server` and `gemma-4-E2B_q4_0-it.gguf`: `llama-server -np 4
--fa off -lv 4` with `SPIRAL_PROFILE_CPU=1`, `SPIRAL_CPU_THREADS=1` and four
-concurrent requests. The 2048 run uses a 2021-token prompt padded to 2048
-keys; its last decode batch is `ne=[2048,4,8,2]`, normalized by its eight
-rows. The 512 run pads to 512 keys.
+CPU attention is a direct measurement, not a derived mix. Four concurrent
+slots decode one token each, so the batch is `ne=[n_kv,1,8,4]`; `-fa off` and
+`SPIRAL_CPU_THREADS=1` put the attention island on one CPU thread. The probe
+restarts a 64-token prompt and decodes to 2048 keys, so each sweep passes the
+512- and 2048-key points; per-node `kq`, `kq_soft_max` and `kqv` times are
+summed per local (256-wide) or global (512-wide) layer. The 300 s run samples
+Tctl and fans every 0.5 s; the late-60 s medians are the hot values. Measured
+2026-12-05 with llama.cpp `build-server` and `gemma-4-E2B_q4_0-it.gguf`:
 
-Vector softmax (default, production):
+| case             | NPU soak |   tol |   CPU soak | CPU/NPU |
+| :--------------- | -------: | ----: | ---------: | ------: |
+| full 2048, 512-d | 873.6 us | 0.645 | 2,226.8 us |    2.5x |
+| SWA 512, 256-d   | 128.3 us | 0.618 |   400.4 us |    3.1x |
+| E2B mix (28/7)   |   277 us |     — |   765.7 us |    2.8x |
 
-| case                    | shape             | vector exp |
-| :---------------------- | :---------------- | ---------: |
-| 8 chains                | full 2048, 512-d  |     691 us |
-| CPU                     | full 2048, 512-d  |   1,754 us |
-| 8 chains                | SWA 512, 256-d    |     149 us |
-| CPU                     | SWA 512, 256-d    |     335 us |
-| 8 chains                | E2B mix           |     220 us |
-| CPU                     | E2B mix           |     619 us |
+The CPU soak reached 71.5 C peak (late-60 s median 68.0 C), fan peak 3583
+(late-60 s max 2902) and iGPU 49 C; the host configuration check passed. The
+matched CPU rows are ~20-27% slower than the old 4-token-batch figures because
+a one-token batch amortizes less, so the NPU margin improves from the old
+~2.0/2.6/2.2x.
 
-The vector-softmax layer is ~2.8x faster than the CPU at full 2048 (626 us
-soaked against 1,754 us) and ~2.4x at SWA 512/256 (139 us against 335 us).
-Weighted 28/7, the E2B mix is ~236 us against 619 us, ~2.6x. The scalar
-baseline was parity; the softmax was the whole difference.
+Caveat: with `-fa off` at 2048 keys the CPU masks the SWA layers but still
+computes the full 2048 score vector. The local layer costs 1,143 us at 2048
+keys, not 400 us. The table charges both sides for the 512-key window, which
+is the symmetric comparison. If the CPU is charged its actual `-fa off` cost,
+the 28/7 mix is 1,360 us and the NPU win is ~4.9x.
 
-The CPU numbers are upper bounds because `SPIRAL_PROFILE_CPU` runs each node
-as a one-node view; they are short-run figures, not a CPU soak.
-
-## Soak
+## Soak (shared-K/V baseline)
 
 `soak.py` runs the eight-chain probe back to back for 180 s with
 `--rounds 8`, takes `run_iters` batches, and samples Tctl, iGPU, fans and NPU
@@ -243,12 +240,8 @@ run reaches a fan-on plateau; the clean 2048 run stays fanless. A second 2048
 soak measured 1,839.6 us, so the sustained range is 1,779-1,840 us. This is a
 dense stress loop, not the production per-token layer rate.
 
-With the soak values the gate is: 512 keys 472 us against the CPU's 627 us
-(~1.33x faster) and the E2B mix ~734 us against 852 us (~1.16x, indicative).
-Dense 2048 is 1,779 us against 1,754 us, so the NPU is about 1.4% slower in
-the sustained soak; the warm 5+20 run is 1.06x faster. The dense 2048 margin
-is therefore gone, while the 512 and mix cases remain ahead. The CPU side is
-not soaked, so the ratios are provisional.
+This table is the shared-K/V baseline. The independent-slot NPU soak and the
+matched CPU soak are above; the production gate is the matched table there.
 
 ## Scope
 
@@ -266,14 +259,12 @@ Working:
 
 Not covered yet:
 
-- per-slot KV caches;
 - KV append, Q/K norm, RoPE;
 - output projection;
 - production reconfiguration boundary.
 
 ## Next
 
-1. Measure and soak the CPU at the actual 4-slot shape (`1 token x 4
-   sequences`); the old 1,754/335/619 us are not that shape.
-2. Start the integration path: KV append, RoPE, and the attn_output link.
-3. Keep the 4x K/V volume in mind for L1 and for the next tile-height change.
+1. Start the integration path: KV append, Q/K norm, RoPE, and the
+   `attn_output` link.
+2. Keep the 4x K/V volume in mind for L1 and for the next tile-height change.

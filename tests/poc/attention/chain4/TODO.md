@@ -25,10 +25,9 @@ Working today:
   64 and 512 for one chain, seeds 1-5 at 512 for eight chains.
 
 Current results are in [`README.md`](README.md): one-chain and eight-chain
-cycles, the warm `run_iters` wall times, and the 180 s soak. The chain passes
-dense 2048 at ratio 0.799. The 256-wide SWA shape takes 396 us warm and 366 us
-soaked against the CPU's 335 us, so the E2B mix is parity: 618 us against
-619 us.
+cycles, the warm `run_iters` wall times, the 180 s NPU soak, and the matched
+four-slot CPU soak. With independent slot caches the production layer is ~2.5x
+the CPU at full 2048, ~3.1x at SWA 512/256 and ~2.8x on the 28/7 mix.
 
 Not modeled yet:
 
@@ -64,10 +63,14 @@ Not modeled yet:
       fans 2607) and 1,670 us at 2048 (Tctl 47.6 C, fans 0). Performance holds
       within 3% of the warm 5+20 runs; the 512 host batch rate is the hotter
       case.
-- [ ] Measure and soak the CPU attention island at the actual 4-slot shape
-      (`1 token x 4 sequences`). The recorded 1,754/335/619 us are a 4-token
-      one/two-sequence batch, not the four independent caches the NPU now
-      models.
+- [x] Measure and soak the CPU attention island at the actual 4-slot shape
+      (`1 token x 4 sequences`). Four concurrent slots give `ne=[n_kv,1,8,4]`;
+      `-fa off`, one fallback thread. The 300 s sweep restarts a 64-token
+      prompt so each pass crosses 512 and 2048 keys. Late-60 s medians:
+      global 2048 2,226.8 us, local 512 400.4 us, local 2048 1,143.4 us.
+      Thermal: 71.5 C peak (68.0 C late median), 3583 fan peak (2902 late),
+      iGPU 49 C. The old 1,754/335/619 us were a 4-token batch and normalized
+      by rows.
 - [ ] Count bytes explicitly: header 64 B + `4 * 512 * 4` B accumulator per
       hop, plus the final 4 KiB bf16 output. Confirm the hop time against the
       cascade rate instead of inferring it.
@@ -123,9 +126,8 @@ Not modeled yet:
       `--window 512 --head-dim 256` runs 512 effective keys in the E2B SWA
       shape at 396 us warm and 366 us soaked (ratio 0.534).
 - [x] Measure the E2B mix: 28 SWA layers at 512/256 plus 7 full layers at
-      2048/512. The NPU mix is 618 us against the CPU's 619 us, so the mix is
-      parity, not a win. The full 2048 layer is ~7% faster; the 256-wide SWA
-      layer is ~9% slower and is 28 of the 35 layers.
+      2048/512. The early scalar/shared-K/V mix was parity; the vector softmax
+      and independent caches moved it to the matched gate below.
 - [ ] Extend the reference to the full layer (8 heads, GQA, per-slot KV,
       window) and not just one head.
 - [x] Test seeds 1-5 at 512 keys and seed 2 at 2048. The chain minimum is 64
@@ -143,21 +145,23 @@ Not modeled yet:
 - [x] Measure all 32 tiles active with K/V broadcast. Eight chains cost
       within 1.2% of one chain at 512 keys (931,112 vs 919,914 cycles), so the
       merge and the vertical broadcast do not serialize the array.
-- [x] Measure a dense 2048-key CPU layer directly. Four slots, `-fa off`, one
-      fallback thread, the seven full layers: 1735-1795 us, mean 1754 us. The
-      same method gives 627 us at 512 keys.
-- [x] Decide the gate (provisional). With independent slot caches the full
-      2048 layer is 874 us against the old CPU's 1,754 us (~2.0x faster), the
-      production 256-wide SWA layer is 128 us against 335 us (~2.6x), and the
-      28/7 mix is ~277 us against 619 us (~2.2x). The CPU rows are not the
-      4-slot shape yet; the matched CPU run is the next gate.
+- [x] Measure a dense 2048-key CPU layer directly (4-token batch). Four
+      slots, `-fa off`, one fallback thread, the seven full layers: 1735-1795
+      us, mean 1754 us. The same method gives 627 us at 512 keys. These are
+      superseded by the matched one-token four-slot rows above.
+- [x] Decide the gate (matched CPU). With independent slot caches the full
+      2048 layer is 874 us against the matched CPU's 2,227 us (~2.5x faster),
+      the production 256-wide SWA layer is 128 us against 400 us (~3.1x), and
+      the 28/7 mix is ~277 us against 766 us (~2.8x). Charging the CPU its
+      actual `-fa off` full-cache cost for the SWA layers (1,143 us) makes the
+      mix gate ~4.9x, but the 2.8x row is the symmetric-window comparison.
 - [x] Optimize the 256-wide SWA layer. The vector softmax (now the default)
       evaluates 32-lane exponents with the bf16 exp polynomial and an f32
       hi/lo exponent. The SWA layer is 143 us warm / 139 us soaked at ratio
       0.535; the full 2048 layer is 640 / 626 us at 0.799. The scalar
       `fast_exp` was the bottleneck, not the output or tile height.
-- [ ] Soak the CPU side for a matched comparison; the CPU's 335/1,754/619 us
-      are short-run one-node-view figures.
+- [x] Soak the CPU side for a matched comparison: 300 s at the four-slot,
+      one-token shape, late-60 s medians, Tctl 71.5 C peak, 3583 fan peak.
 - [x] Make the vector softmax the default and re-run the one-chain baseline
       through it: 75.6 / 201.9 / 648.8 us at 64 / 512 / 2048. The scalar path
       remains behind `--scalar-exp` for comparison and for the older probes.
@@ -178,14 +182,14 @@ The prototype is ready for production wiring when:
 - the static configuration is the same one used by mmul, with no per-call
   ObjectFifo/NoC reconfiguration;
 - the production 256-wide SWA layer is at or below the CPU attention island
-  (met provisionally: 120 vs 335 us);
-- the 2048 SWA/full mix is at or below the CPU equivalent (met provisionally:
-  220 vs 619 us);
+  (met: 128 vs 400 us);
+- the 2048 SWA/full mix is at or below the CPU equivalent (met: 277 vs
+  766 us symmetric, or 1,360 us as CPU `-fa off` actually runs at 2048);
 - no time figure is derived from an assumed or inferred NPU clock;
 - the reference matches within a named policy and greedy text is unchanged;
 - there are no hangs or AMD-Vi faults;
-- the measured numbers and thermal context are recorded here (NPU soak done;
-  CPU soak still open).
+- the measured numbers and thermal context are recorded here (NPU and CPU
+  soaks both done).
 
 ## Risks
 

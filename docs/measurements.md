@@ -217,7 +217,9 @@ This makes attention the first target for multi-slot and long-context use, not
 more slot concurrency. Device-side attention, or a properly threaded CPU
 attention island, is the next E2B lever. Single-stream heat is already close to
 the NPU-only floor (see the engine table above), but four long-context slots
-are not.
+are not. [`tests/poc/attention/chain4/`](../tests/poc/attention/chain4/README.md)
+is the device-side prototype for that lever; it is not integrated into these
+engine rows.
 
 #### Decode graph and cost
 
