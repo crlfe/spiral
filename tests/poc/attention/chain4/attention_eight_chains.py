@@ -46,12 +46,17 @@ TILE_KEYS = int(
 KERNEL_ZERO = COMMON / "attention_zero.aie.cc"
 KERNEL_TILE = COMMON / "attention_tile.aie.cc"
 KERNEL_FINISH = HERE / "chain4_finish.aie.cc"
-KERNEL_START = HERE / "chain4_start.aie.cc"
-KERNEL_MID = HERE / "chain4_mid.aie.cc"
-KERNEL_END = HERE / "chain4_end.aie.cc"
+KERNEL_STEP = HERE / "chain4_step.aie.cc"
+KERNEL_WRITE = HERE / "chain4_write.aie.cc"
 KERNEL_EXCHANGE = HERE / "chain4_exchange.aie.h"
 KERNEL_COMMON = COMMON / "attention_common.aie.h"
 COMPILE_FLAGS = ["-Rpass-missed=loop-unroll"]
+MODE_FROM_LEFT = 1
+MODE_TO_RIGHT = 2
+MODE_WRITE = 4
+CONFIG_MODES = [MODE_TO_RIGHT, MODE_FROM_LEFT | MODE_TO_RIGHT,
+                MODE_FROM_LEFT | MODE_TO_RIGHT,
+                MODE_FROM_LEFT | MODE_WRITE] * 2
 
 
 def parse_args():
@@ -112,6 +117,17 @@ def head_tap(head, head_dim=DEFAULT_HEAD_DIM):
         head * ROWS * head_dim,
         [1, 1, 1, ROWS * head_dim],
         [ROWS * head_dim, 0, 0, 1],
+    )
+
+
+def config_tap(column):
+    from aie.helpers.taplib import TensorAccessPattern
+
+    return TensorAccessPattern(
+        (COLUMNS,),
+        column,
+        [1, 1, 1, 1],
+        [1, 0, 0, 1],
     )
 
 
@@ -225,24 +241,17 @@ def build_program(
             include_dirs=[str(HERE), str(COMMON), str(SRC_ROOT)],
             compile_flags=COMPILE_FLAGS + [f"-DATTN_HEAD_DIM={head_dim}"],
         )
-        start = ExternalFunction(
-            "chain4_start",
-            arg_types=[state_ty],
-            source_file=str(KERNEL_START),
+        step = ExternalFunction(
+            "chain4_step",
+            arg_types=[state_ty, np.int32],
+            source_file=str(KERNEL_STEP),
             include_dirs=[str(HERE), str(COMMON), str(SRC_ROOT)],
             compile_flags=COMPILE_FLAGS + [f"-DATTN_HEAD_DIM={head_dim}"],
         )
-        mid = ExternalFunction(
-            "chain4_mid",
-            arg_types=[state_ty],
-            source_file=str(KERNEL_MID),
-            include_dirs=[str(HERE), str(COMMON), str(SRC_ROOT)],
-            compile_flags=COMPILE_FLAGS + [f"-DATTN_HEAD_DIM={head_dim}"],
-        )
-        end = ExternalFunction(
-            "chain4_end",
+        write = ExternalFunction(
+            "chain4_write",
             arg_types=[state_ty, q_ty],
-            source_file=str(KERNEL_END),
+            source_file=str(KERNEL_WRITE),
             include_dirs=[str(HERE), str(COMMON), str(SRC_ROOT)],
             compile_flags=COMPILE_FLAGS + [f"-DATTN_HEAD_DIM={head_dim}"],
         )
@@ -311,22 +320,18 @@ def build_program(
                 kv_cons.release(1)
             return q_buf
 
-        def body_start(q_cons, kv_cons, state, zero, tile, start, finish):
+        def body_chain(q_cons, kv_cons, mode, state, zero, tile, step, finish):
             q_buf = local_body(q_cons, kv_cons, state, zero, tile)
-            start(state)
+            step(state, mode)
             finish()
             q_cons.release(1)
 
-        def body_mid(q_cons, kv_cons, state, zero, tile, mid, finish):
+        def body_write(q_cons, kv_cons, out_prod, mode, state, zero, tile,
+                       step, write, finish):
             q_buf = local_body(q_cons, kv_cons, state, zero, tile)
-            mid(state)
-            finish()
-            q_cons.release(1)
-
-        def body_end(q_cons, kv_cons, out_prod, state, zero, tile, end, finish):
-            q_buf = local_body(q_cons, kv_cons, state, zero, tile)
+            step(state, mode)
             out_buf = out_prod.acquire(1)
-            end(state, out_buf)
+            write(state, out_buf)
             out_prod.release(1)
             finish()
             q_cons.release(1)
@@ -336,24 +341,34 @@ def build_program(
             row, base_col = chain_cell(head)
             for pos in range(CHAIN_LEN):
                 col = base_col + pos
-                if pos == 0:
-                    body, chain_fn = body_start, start
-                elif pos < CHAIN_LEN - 1:
-                    body, chain_fn = body_mid, mid
-                else:
-                    body, chain_fn = body_end, end
                 q_row = row - CORE_ROW0
-                args = [
-                    q_l1[col][q_row].cons(depth=1),
-                    kv_l1[col].cons(depth=kv_l1_depth),
-                    states[head * CHAIN_LEN + pos],
-                    zero,
-                    tile,
-                    chain_fn,
-                    finish,
-                ]
-                if pos == CHAIN_LEN - 1:
-                    args.insert(2, out_fifos[head].prod())
+                writer = pos == CHAIN_LEN - 1
+                if writer:
+                    args = [
+                        q_l1[col][q_row].cons(depth=1),
+                        kv_l1[col].cons(depth=kv_l1_depth),
+                        out_fifos[head].prod(),
+                        CONFIG_MODES[col],
+                        states[head * CHAIN_LEN + pos],
+                        zero,
+                        tile,
+                        step,
+                        write,
+                        finish,
+                    ]
+                    body = body_write
+                else:
+                    args = [
+                        q_l1[col][q_row].cons(depth=1),
+                        kv_l1[col].cons(depth=kv_l1_depth),
+                        CONFIG_MODES[col],
+                        states[head * CHAIN_LEN + pos],
+                        zero,
+                        tile,
+                        step,
+                        finish,
+                    ]
+                    body = body_chain
                 # The trace overlay has only 32 packet IDs for the whole
                 # device, so measure the chain start and end of each chain.
                 traced = pos in (0, CHAIN_LEN - 1)
@@ -427,9 +442,8 @@ def build_program(
             str(KERNEL_ZERO),
             str(KERNEL_TILE),
             str(KERNEL_FINISH),
-            str(KERNEL_START),
-            str(KERNEL_MID),
-            str(KERNEL_END),
+            str(KERNEL_STEP),
+            str(KERNEL_WRITE),
             str(KERNEL_COMMON),
             str(KERNEL_EXCHANGE),
         ],

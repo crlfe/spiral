@@ -40,7 +40,12 @@ row 2:  head 0 x4 | head 4 x4
 
 Each column owns one key partition. The Shim stream is forwarded through the
 column MemTile to the four compute rows, matching the flow input path, so the
-four heads in that column share the same K/V stream. The two
+four heads in that column share the same K/V stream. The chain role is a mode
+word in one `chain4_step` kernel (`FROM_LEFT`, `TO_RIGHT`); the chain end calls
+`chain4_write`. The mode is a compile-time per-column constant. A separate
+config FIFO would need a third input DMA channel, and the compute tile has only
+two; the flow sends its config through the input object, which is the path to
+follow if dynamic modes are needed. The two
 column sets duplicate the four partitions. Q is one group stream per column,
 split to its four compute rows through the MemTile, matching the mmul weight
 path. The chain ends in columns 3 and 7 write the head outputs.
@@ -136,8 +141,11 @@ lane loop with 16-lane `aie::load_v`/`aie::mul`/`aie::store_v` took the hop to
 ~21k and the chain to 0.90M. Vectorizing the final bf16 store removed a
 further ~240k constant from the end tile.
 
-Program memory, no-trace builds: peak `.text` 11,200 B of 16 KiB (68.4%) on
-the eight-chain end cores; one chain is 10,816 B. Max stack frame is 1,344 B.
+Program memory, no-trace builds: the uniform eight-chain build peaks at
+14,080 B of 16 KiB (85.9%) with a 3,008 B stack frame; the one-chain build is
+10,816 B with a 1,344 B stack. The uniform step kernel carries both recv and
+send paths on every core; it is 2.9 KiB larger than the split start/mid/end
+kernels.
 
 ## Timing
 
