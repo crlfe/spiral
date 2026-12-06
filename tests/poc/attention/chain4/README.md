@@ -221,6 +221,39 @@ keys, not 400 us. The table charges both sides for the 512-key window, which
 is the symmetric comparison. If the CPU is charged its actual `-fa off` cost,
 the 28/7 mix is 1,360 us and the NPU win is ~4.9x.
 
+### BF16 KV cache
+
+llama.cpp accepts `-ctk bf16 -ctv bf16`; the cache stays two bytes per element
+and `FLASH_ATTN_EXT` sees BF16 K/V (type 30) with the same F16 mask. The NPU
+kernel already consumes bf16, so the F16->bf16 conversion disappears: the
+parity against a bf16-input reference is 0.945, against the F16-input op it is
+1.090. A 16-token greedy completion is byte-identical between `f16` and `bf16`.
+
+The CPU also gets faster, so the gate narrows:
+
+| case             | NPU soak |    CPU F16 |   CPU BF16 | NPU vs BF16 |
+| :--------------- | -------: | ---------: | ---------: | ----------: |
+| full 2048, 512-d | 873.6 us | 2,226.8 us | 1,330.4 us |       1.52x |
+| SWA 512, 256-d   | 128.3 us |   400.4 us |   252.9 us |       1.97x |
+| E2B mix (28/7)   |   277 us |   765.7 us |   468.4 us |       1.69x |
+| CPU actual @2048 |        — | 1,360.1 us |   824.3 us |       2.98x |
+
+The BF16 CPU soak ran the same 300 s sweep: 70.3 C peak (67.0 C late-60 s
+median), fan peak 3337, iGPU 55 C. The BF16 matmul path is ~1.6x faster than
+F16 on this CPU, which is why the NPU margin falls from ~2.5/3.1/2.8x to
+~1.5/2.0/1.7x.
+
+Real-data parity is at 512 keys (the SWA window at a 2048-key context). The
+full 2048-key global node is still blocked by the mask contract: the decode
+graph's dense mask has a full-size key set and a finite count that is not a
+multiple of the kernel's 64-key packing. The synthetic 2048 global case passes
+at ratio 0.799.
+
+The dump/parity pair is `fa_dump.py` (starts the server, writes the real node)
+and `fa_parity.py` (packs the dump and compares). The backend dump hook is
+compiled in but stays off unless `SPIRAL_DUMP_ATTN` is set. The BF16 CPU soak
+is `cpu_soak.py --kv-type bf16`.
+
 ## Soak (shared-K/V baseline)
 
 `soak.py` runs the eight-chain probe back to back for 180 s with

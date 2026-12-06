@@ -162,6 +162,20 @@ Not modeled yet:
       `fast_exp` was the bottleneck, not the output or tile height.
 - [x] Soak the CPU side for a matched comparison: 300 s at the four-slot,
       one-token shape, late-60 s medians, Tctl 71.5 C peak, 3583 fan peak.
+- [x] Switch the attention path to a BF16 KV cache (`-ctk bf16 -ctv bf16`).
+      The cache is still 2 bytes/element, `FLASH_ATTN_EXT` sees BF16 K/V, and
+      a 16-token greedy completion is byte-identical to F16. The NPU kernel's
+      bf16-input parity is 0.945; the F16-input op row is 1.090 because of the
+      conversion. The CPU BF16 matmul path is ~1.6x faster than F16, so the
+      gate narrows: 1.52x full 2048, 1.97x SWA 512/256, 1.69x mix (2.98x if
+      the CPU is charged its actual 2048-key local cost). BF16 CPU soak:
+      70.3 C peak, 67.0 C late median, 3337 fan peak.
+- [ ] Resolve the masked-key contract for the full 2048-key node. The decode
+      graph's dense mask has a full-size key set (not the 512 SWA window) and
+      a finite count that is not a multiple of the kernel's 64-key packing.
+      Either take the sparse `kv_rows` list, a mask-aware key list, or a
+      partial final tile. The 512-key SWA window at a 2048-key context already
+      passes with real data.
 - [x] Make the vector softmax the default and re-run the one-chain baseline
       through it: 75.6 / 201.9 / 648.8 us at 64 / 512 / 2048. The scalar path
       remains behind `--scalar-exp` for comparison and for the older probes.
@@ -182,9 +196,10 @@ The prototype is ready for production wiring when:
 - the static configuration is the same one used by mmul, with no per-call
   ObjectFifo/NoC reconfiguration;
 - the production 256-wide SWA layer is at or below the CPU attention island
-  (met: 128 vs 400 us);
+  (met: 128 vs 400 us F16, 253 us BF16);
 - the 2048 SWA/full mix is at or below the CPU equivalent (met: 277 vs
-  766 us symmetric, or 1,360 us as CPU `-fa off` actually runs at 2048);
+  766 us F16 symmetric, 468 us BF16 symmetric, or 1,360/824 us as the CPU
+  `-fa off` actually runs at 2048);
 - no time figure is derived from an assumed or inferred NPU clock;
 - the reference matches within a named policy and greedy text is unchanged;
 - there are no hangs or AMD-Vi faults;

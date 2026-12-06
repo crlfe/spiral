@@ -15,6 +15,7 @@ values.
 
 usage:
   cpu_soak.py --seconds 300 --context 2048
+  cpu_soak.py --seconds 300 --context 2048 --kv-type bf16
   cpu_soak.py --seconds 20 --context 512 --allow-drift
 
 The model uses the `build-server` llama.cpp build, as the earlier CPU rows did.
@@ -59,6 +60,7 @@ def parse_args():
     p = argparse.ArgumentParser(description="CPU attention island soak")
     p.add_argument("--seconds", type=float, default=300.0)
     p.add_argument("--context", type=int, default=2048)
+    p.add_argument("--kv-type", choices=("f16", "bf16"), default="f16")
     p.add_argument("--log", type=Path,
                    default=Path("/tmp/opencode/cpu_attn_soak.log"))
     p.add_argument("--allow-drift", action="store_true")
@@ -135,7 +137,8 @@ def main():
     cmd = [
         str(LLAMA_BIN / "llama-server"), "-m", MODEL,
         "--device", "Spiral0", "-ngl", "999", "-np", "4", "-c", "16384",
-        "-b", "4096", "-ub", "4096", "-t", "8", "-fa", "off", "--host",
+        "-b", "4096", "-ub", "4096", "-t", "8", "-fa", "off",
+        "-ctk", args.kv_type, "-ctv", args.kv_type, "--host",
         "127.0.0.1", "--port", str(PORT), "--no-webui", "--ignore-eos",
         "-lv", "4",
     ]

@@ -186,6 +186,7 @@ def build_program(
     vector_exp=False,
     kv_l1_depth=0,
     kv_l2_depth=2,
+    scale=None,
 ):
     import aie as aie_pkg
     from aie import iron
@@ -256,7 +257,8 @@ def build_program(
                 f"-DATTN_TILE_KEYS={tile_keys}",
             ]
             + (["-DATTN_PRECISE_ACCUM=1"] if precise else [])
-            + (["-DATTN_VECTOR_EXP=1"] if vector_exp else []),
+            + (["-DATTN_VECTOR_EXP=1"] if vector_exp else [])
+            + ([f"-DATTN_SCALE={float(scale)!r}f"] if scale is not None else []),
         )
         finish = ExternalFunction(
             "chain4_finish",
@@ -513,14 +515,14 @@ def build_program(
     )(build)
 
 
-def prepare(
-    keys, seed, window=0, head_dim=DEFAULT_HEAD_DIM, tile_keys=TILE_KEYS
-):
-    """Build the host inputs and reference for one layer.
+def pack(q, k, v, head_dim=DEFAULT_HEAD_DIM, tile_keys=TILE_KEYS, window=0):
+    """Pack one layer's q/k/v into the column input streams.
 
-    A non-zero window keeps only the last `window` keys, which is the decode
-    sliding-window case; the chain still splits that window four ways.
+    q is `[HEADS, ROWS, head_dim]`; k and v are `[ROWS, keys, head_dim]`.
+    A non-zero window keeps only the last `window` keys.  The return dict is
+    the host side of `build_program`; `prepare` adds the synthetic reference.
     """
+    keys = k.shape[1]
     effective = min(keys, window) if window > 0 else keys
     if effective <= 0 or effective % (CHAIN_LEN * tile_keys):
         raise SystemExit(
@@ -530,7 +532,65 @@ def prepare(
     if part % tile_keys:
         raise SystemExit(f"partition must be a multiple of {tile_keys}")
     part_tiles = part // tile_keys
+    if effective < keys:
+        k = k[:, -effective:, :]
+        v = v[:, -effective:, :]
 
+    kv_parts = [[None] * CHAIN_LEN for _ in range(ROWS)]
+    for slot in range(ROWS):
+        for pos in range(CHAIN_LEN):
+            start = pos * part
+            kpart = k[slot, start : start + part]
+            vpart = v[slot, start : start + part]
+            kv_parts[slot][pos] = np.stack(
+                [
+                    kpart.reshape(part_tiles, tile_keys, head_dim),
+                    vpart.reshape(part_tiles, tile_keys, head_dim),
+                ],
+                axis=1,
+            ).reshape(-1)
+
+    # Each column starts with a config prelude object (the mode word) and then
+    # its key partition; the two column sets duplicate the partition.
+    def config_object(mode):
+        obj = np.zeros(2 * tile_keys * head_dim, dtype=bfloat16)
+        obj.view(np.int32)[0] = mode
+        return obj
+
+    kv_cols = np.concatenate(
+        [
+            np.concatenate(
+                [config_object(CONFIG_MODES[col])]
+                + [kv_parts[slot][col % CHAIN_LEN] for slot in range(ROWS)]
+            )
+            for col in range(COLUMNS)
+        ]
+    )
+
+    return {
+        "keys": keys,
+        "window": window,
+        "effective": effective,
+        "part": part,
+        "part_tiles": part_tiles,
+        "q": q,
+        "k": k,
+        "v": v,
+        "q_cols": np.concatenate(
+            [
+                q[(col // CHAIN_LEN) * CHAIN_LEN + row].reshape(-1)
+                for col in range(COLUMNS)
+                for row in range(ROWS)
+            ]
+        ),
+        "kv_cols": kv_cols,
+    }
+
+
+def prepare(
+    keys, seed, window=0, head_dim=DEFAULT_HEAD_DIM, tile_keys=TILE_KEYS
+):
+    """Build the synthetic host inputs and reference for one layer."""
     rng = np.random.default_rng(seed)
     q = (
         rng.normal(0.0, 1.0, (HEADS, ROWS, head_dim))
@@ -547,9 +607,9 @@ def prepare(
         .astype(np.float32)
         .astype(bfloat16)
     )
-    if effective < keys:
-        k = k[:, -effective:, :]
-        v = v[:, -effective:, :]
+    data = pack(q, k, v, head_dim, tile_keys, window)
+    k = data["k"]
+    v = data["v"]
     expected = np.stack(
         [
             np.stack(
@@ -563,60 +623,9 @@ def prepare(
             for h in range(HEADS)
         ]
     )
-    scale = float(np.max(np.abs(expected)))
-    tolerance = max(1e-3, 1e-2 * scale)
-
-    kv_parts = [[None] * CHAIN_LEN for _ in range(ROWS)]
-    for slot in range(ROWS):
-        for pos in range(CHAIN_LEN):
-            start = pos * part
-            kpart = k[slot, start : start + part]
-            vpart = v[slot, start : start + part]
-            kv_parts[slot][pos] = np.stack(
-                [
-                    kpart.reshape(part_tiles, tile_keys, head_dim),
-                    vpart.reshape(part_tiles, tile_keys, head_dim),
-                ],
-                axis=1,
-            ).reshape(-1)
-    # Each column starts with a config prelude object (the mode word) and then
-    # its key partition; the two column sets duplicate the partition.
-    def config_object(mode):
-        obj = np.zeros(2 * tile_keys * head_dim, dtype=bfloat16)
-        obj.view(np.int32)[0] = mode
-        return obj
-
-    kv_cols = np.concatenate(
-        [
-            np.concatenate(
-                [config_object(CONFIG_MODES[col])]
-                + [
-                    kv_parts[slot][col % CHAIN_LEN]
-                    for slot in range(ROWS)
-                ]
-            )
-            for col in range(COLUMNS)
-        ]
-    )
-
-    return {
-        "keys": keys,
-        "window": window,
-        "effective": effective,
-        "part": part,
-        "part_tiles": part_tiles,
-        "q": q,
-        "q_cols": np.concatenate(
-            [
-                q[(col // CHAIN_LEN) * CHAIN_LEN + row].reshape(-1)
-                for col in range(COLUMNS)
-                for row in range(ROWS)
-            ]
-        ),
-        "kv_cols": kv_cols,
-        "expected": expected,
-        "tolerance": tolerance,
-    }
+    data["expected"] = expected
+    data["tolerance"] = max(1e-3, 1e-2 * float(np.max(np.abs(expected))))
+    return data
 
 
 def main():

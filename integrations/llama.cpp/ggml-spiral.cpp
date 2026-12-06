@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -2043,6 +2044,115 @@ void spiral_build_prenorm_plan(const ggml_backend_spiral_device * dev,
     }
 }
 
+
+// Debug-only dump of a decoded FLASH_ATTN_EXT node.  SPIRAL_DUMP_ATTN names
+// the output directory; SPIRAL_DUMP_ATTN_MAX bounds the number of nodes.  The
+// dump is the parity input for the NPU attention kernel: Q, K, V, mask, the
+// op parameters, and the CPU result, in logical order.  It is deliberately
+// off unless the environment variable is set.
+static void spiral_dump_tensor(FILE * f, const ggml_tensor * t) {
+    if (t == nullptr) {
+        return;
+    }
+    const size_t es = ggml_type_size(t->type);
+    if (t->nb[0] != es) {
+        GGML_LOG_WARN("spiral dump: %s nb0=%zu type_size=%zu, skip\n",
+                      t->name, t->nb[0], es);
+        return;
+    }
+    std::vector<char> row(static_cast<size_t>(t->ne[0]) * es);
+    for (int64_t i3 = 0; i3 < t->ne[3]; ++i3) {
+        for (int64_t i2 = 0; i2 < t->ne[2]; ++i2) {
+            for (int64_t i1 = 0; i1 < t->ne[1]; ++i1) {
+                const char * src = static_cast<const char *>(t->data) +
+                    i3 * t->nb[3] + i2 * t->nb[2] + i1 * t->nb[1];
+                std::memcpy(row.data(), src, row.size());
+                std::fwrite(row.data(), 1, row.size(), f);
+            }
+        }
+    }
+}
+
+static void spiral_dump_flash_attn(const ggml_tensor * t) {
+    static const char * dir = std::getenv("SPIRAL_DUMP_ATTN");
+    if (dir == nullptr || t == nullptr || t->op != GGML_OP_FLASH_ATTN_EXT) {
+        return;
+    }
+    if (t->src[0] == nullptr || t->src[0]->ne[1] != 1) {
+        return;  // decode only
+    }
+    static const int min_kv = []() {
+        const char * s = std::getenv("SPIRAL_DUMP_ATTN_MIN_KV");
+        return s ? std::atoi(s) : 0;
+    }();
+    if (t->src[1] == nullptr || t->src[1]->ne[1] < min_kv) {
+        return;  // skip earlier single-token prefill chunks
+    }
+    static const int want_batch = []() {
+        const char * s = std::getenv("SPIRAL_DUMP_ATTN_BATCH");
+        return s ? std::atoi(s) : 0;
+    }();
+    if (want_batch > 0 && t->src[0]->ne[3] != want_batch) {
+        return;
+    }
+    static int count = 0;
+    static int max_count = 0;
+    if (max_count == 0) {
+        const char * s = std::getenv("SPIRAL_DUMP_ATTN_MAX");
+        max_count = s ? std::atoi(s) : 4;
+    }
+    static const bool ring = std::getenv("SPIRAL_DUMP_ATTN_RING") != nullptr;
+    if (!ring && count >= max_count) {
+        return;
+    }
+    char path[1024];
+    std::snprintf(path, sizeof(path), "%s/attn_%02d.bin", dir,
+                  ring ? count % max_count : count);
+    FILE * f = std::fopen(path, "wb");
+    if (f == nullptr) {
+        return;
+    }
+    const char magic[4] = {'S', 'P', 'A', 'T'};
+    const int32_t version = 1;
+    std::fwrite(magic, 1, 4, f);
+    std::fwrite(&version, sizeof(version), 1, f);
+    const char * name = t->name ? t->name : "";
+    const int32_t name_len = static_cast<int32_t>(std::strlen(name));
+    std::fwrite(&name_len, sizeof(name_len), 1, f);
+    std::fwrite(name, 1, name_len, f);
+    const ggml_tensor * tensors[5] = {t->src[0], t->src[1], t->src[2],
+                                      t->src[3], t};
+    for (const ggml_tensor * x : tensors) {
+        const int32_t type = x ? static_cast<int32_t>(x->type) : -1;
+        std::fwrite(&type, sizeof(type), 1, f);
+        for (int i = 0; i < 4; ++i) {
+            const int64_t v = x ? x->ne[i] : 0;
+            std::fwrite(&v, sizeof(v), 1, f);
+        }
+    }
+    float params[3] = {0.0f, 0.0f, 0.0f};
+    std::memcpy(params, t->op_params, sizeof(params));
+    std::fwrite(params, sizeof(params), 1, f);
+    const int32_t n_kv_max = static_cast<const int32_t *>(t->op_params)[4];
+    const int32_t prec = static_cast<const int32_t *>(t->op_params)[3];
+    const int32_t has_kv_rows = t->src[5] != nullptr ? 1 : 0;
+    std::fwrite(&n_kv_max, sizeof(n_kv_max), 1, f);
+    std::fwrite(&prec, sizeof(prec), 1, f);
+    std::fwrite(&has_kv_rows, sizeof(has_kv_rows), 1, f);
+    for (const ggml_tensor * x : tensors) {
+        spiral_dump_tensor(f, x);
+    }
+    std::fclose(f);
+    GGML_LOG_INFO("spiral dump: %s op=%s ne=[%lld,%lld,%lld,%lld] "
+                  "scale=%.6f max_bias=%.3f softcap=%.3f n_kv_max=%d "
+                  "kv_rows=%d\n",
+                  path, ggml_op_name(t->op),
+                  (long long) t->ne[0], (long long) t->ne[1],
+                  (long long) t->ne[2], (long long) t->ne[3],
+                  params[0], params[1], params[2], n_kv_max, has_kv_rows);
+    ++count;
+}
+
 enum ggml_status spiral_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     auto * self = static_cast<ggml_backend_spiral *>(backend->context);
     // Prefill graphs carry many more than four rows and their CPU attention
@@ -2510,6 +2620,7 @@ enum ggml_status spiral_graph_compute(ggml_backend_t backend, ggml_cgraph * cgra
                     (long long) t->ne[1], (long long) t->ne[2],
                     (long long) t->ne[3], (int) t->type,
                     spiral_now_us() - node_start);
+                spiral_dump_flash_attn(t);
             }
             self->stats_cpu_us += 0;
         } else {

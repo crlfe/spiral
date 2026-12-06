@@ -19,7 +19,11 @@ constexpr int kHeadDim = ATTN_HEAD_DIM;
 constexpr int kTileKeys = ATTN_TILE_KEYS;
 constexpr int kLane = 32;
 static_assert(kHeadDim == 256 || kHeadDim == 512, "attention head dim");
+#ifndef ATTN_SCALE
 constexpr float kScale = kHeadDim == 256 ? 0.0625f : 0.04419417382415922f;
+#else
+constexpr float kScale = ATTN_SCALE;
+#endif
 
 using BfVec = aie::vector<bfloat16, kLane>;
 
