@@ -2113,15 +2113,15 @@ static void spiral_dump_flash_attn(const ggml_tensor * t) {
         return;
     }
     const char magic[4] = {'S', 'P', 'A', 'T'};
-    const int32_t version = 1;
+    const int32_t version = 2;
     std::fwrite(magic, 1, 4, f);
     std::fwrite(&version, sizeof(version), 1, f);
     const char * name = t->name ? t->name : "";
     const int32_t name_len = static_cast<int32_t>(std::strlen(name));
     std::fwrite(&name_len, sizeof(name_len), 1, f);
     std::fwrite(name, 1, name_len, f);
-    const ggml_tensor * tensors[5] = {t->src[0], t->src[1], t->src[2],
-                                      t->src[3], t};
+    const ggml_tensor * tensors[6] = {t->src[0], t->src[1], t->src[2],
+                                      t->src[3], t, t->src[5]};
     for (const ggml_tensor * x : tensors) {
         const int32_t type = x ? static_cast<int32_t>(x->type) : -1;
         std::fwrite(&type, sizeof(type), 1, f);

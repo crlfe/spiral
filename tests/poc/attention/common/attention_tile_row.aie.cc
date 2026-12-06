@@ -3,7 +3,9 @@
 // One query row (slot) against its own K/V cache tile.  The four rows of the
 // state are independent slots, so the worker streams one slot's K/V at a time.
 extern "C" void attention_tile_row(const bfloat16* q, const bfloat16* kv,
-                                   float* state_buf, int32_t row) {
+                                   float* state_buf, int32_t row,
+                                   const int32_t* config, int32_t pos,
+                                   int32_t tile) {
   using namespace spiral::poc::attention;
 #ifndef ATTN_DISABLE_EVENTS
   event0();
@@ -25,6 +27,23 @@ extern "C" void attention_tile_row(const bfloat16* q, const bfloat16* kv,
     }
     scores[j] =
         aie::reduce_add(partial.template to_vector<float>()) * kScale;
+  }
+
+  // The host compacts the valid keys to the front and pads the tail to a
+  // tile multiple.  config[1 + row] is this slot's valid count; the padding
+  // lanes are set below the score range so they contribute nothing.
+  constexpr int kPart = ATTN_PART_TILES * kTileKeys;
+  const int valid_tile =
+      config[1 + row] - pos * kPart - tile * kTileKeys;
+  if (valid_tile <= 0) {
+#ifndef ATTN_DISABLE_EVENTS
+    event1();
+#endif
+    return;
+  }
+  for (int j = valid_tile < kTileKeys ? valid_tile : kTileKeys;
+       j < kTileKeys; ++j) {
+    scores[j] = -100.0f;
   }
 
   float m_tile = scores[0];
@@ -60,19 +79,27 @@ extern "C" void attention_tile_row(const bfloat16* q, const bfloat16* kv,
   const auto pf = pacc.template to_vector<float>();
   float pv[ATTN_TILE_KEYS];
   aie::store_v(pv, pf);
-  sum_p = aie::reduce_add(pf);
+  // The tail lanes are padding; force their weight to zero.  The vector
+  // exponential may not be finite at the padding score, so do not fold it
+  // into the sum.
+  for (int j = valid_tile < kTileKeys ? valid_tile : kTileKeys;
+       j < kTileKeys; ++j) {
+    pv[j] = 0.0f;
+  }
+  sum_p = 0.0f;
   for (int j = 0; j < kTileKeys; ++j) {
+    sum_p += pv[j];
     add_output(acc, v + j * kHeadDim, pv[j]);
   }
 #else
-  for (int j = 0; j < kTileKeys; ++j) {
+  for (int j = 0; j < kTileKeys && j < valid_tile; ++j) {
     const float p = fast_exp(scores[j] - m_new);
     sum_p += p;
     add_output(acc, v + j * kHeadDim, p);
   }
 #endif
 #else
-  for (int j = 0; j < kTileKeys; ++j) {
+  for (int j = 0; j < kTileKeys && j < valid_tile; ++j) {
     const float p = fast_exp(scores[j] - m_new);
     sum_p += p;
     add_output(acc, v + j * kHeadDim, p);

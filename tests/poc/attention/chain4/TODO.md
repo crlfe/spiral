@@ -170,12 +170,15 @@ Not modeled yet:
       gate narrows: 1.52x full 2048, 1.97x SWA 512/256, 1.69x mix (2.98x if
       the CPU is charged its actual 2048-key local cost). BF16 CPU soak:
       70.3 C peak, 67.0 C late median, 3337 fan peak.
-- [ ] Resolve the masked-key contract for the full 2048-key node. The decode
-      graph's dense mask has a full-size key set (not the 512 SWA window) and
-      a finite count that is not a multiple of the kernel's 64-key packing.
-      Either take the sparse `kv_rows` list, a mask-aware key list, or a
-      partial final tile. The 512-key SWA window at a 2048-key context already
-      passes with real data.
+- [x] Resolve the masked-key contract. The unified-cache `kv_rows` path gives
+      the per-sequence rows; the local layer is a 512-row SWA window and the
+      global layer 2049 rows. `fa_parity.py` compacts the valid rows and pads
+      the tail to 64; the kernel masks the padding lanes from the per-slot
+      valid counts in config words 1-4. Real parity: local 0.478, global
+      0.551 against the CPU op. The separate per-slot path does not use the
+      SWA window at decode, so `--kv-unified` is the production target.
+- [ ] Measure the host gather/compaction cost per layer and decide whether
+      the device should gather the `kv_rows` list instead.
 - [x] Make the vector softmax the default and re-run the one-chain baseline
       through it: 75.6 / 201.9 / 648.8 us at 64 / 512 / 2048. The scalar path
       remains behind `--scalar-exp` for comparison and for the older probes.

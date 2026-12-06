@@ -222,7 +222,7 @@ def build_program(
         (COLUMNS * (1 + ROWS * part_tiles) * 2 * tile_keys * head_dim,),
         np.dtype[bfloat16],
     ]
-    config_ty = np.ndarray[(1,), np.dtype[np.int32]]
+    config_ty = np.ndarray[(8,), np.dtype[np.int32]]
     state_ty = np.ndarray[(16 + ROWS * head_dim,), np.dtype[np.float32]]
 
     def build(
@@ -247,7 +247,8 @@ def build_program(
         )
         tile_row = ExternalFunction(
             "attention_tile_row",
-            arg_types=[q_ty, kv_ty, state_ty, np.int32],
+            arg_types=[q_ty, kv_ty, state_ty, np.int32, config_ty,
+                       np.int32, np.int32],
             source_file=str(KERNEL_TILE_ROW),
             include_dirs=[str(COMMON), str(SRC_ROOT)],
             compile_flags=COMPILE_FLAGS
@@ -255,6 +256,7 @@ def build_program(
                 "-DATTN_DISABLE_EVENTS=1",
                 f"-DATTN_HEAD_DIM={head_dim}",
                 f"-DATTN_TILE_KEYS={tile_keys}",
+                f"-DATTN_PART_TILES={part_tiles}",
             ]
             + (["-DATTN_PRECISE_ACCUM=1"] if precise else [])
             + (["-DATTN_VECTOR_EXP=1"] if vector_exp else [])
@@ -360,39 +362,44 @@ def build_program(
             for pos in range(CHAIN_LEN)
         ]
 
-        def local_body(q_cons, kv_cons, state, zero, tile_row):
+        def local_body(q_cons, kv_cons, state, zero, tile_row, pos, mode_buf):
             q_buf = q_cons.acquire(1)
             zero(state)
             for slot in range_(ROWS):
-                for _ in range_(part_tiles):
+                for tile in range_(part_tiles):
                     kv = kv_cons.acquire(1)
                     if compute:
-                        tile_row(q_buf, kv, state, slot)
+                        tile_row(q_buf, kv, state, slot, mode_buf, pos, tile)
                     kv_cons.release(1)
             return q_buf
 
-        def body_chain(q_cons, kv_cons, mode_buf, state, zero, tile_row,
-                       read_mode, step, finish):
-            cfg = kv_cons.acquire(1)
-            read_mode(cfg, mode_buf)
-            kv_cons.release(1)
-            q_buf = local_body(q_cons, kv_cons, state, zero, tile_row)
-            step(state, mode_buf)
-            finish()
-            q_cons.release(1)
-
-        def body_write(q_cons, kv_cons, out_prod, mode_buf, state, zero,
-                       tile_row, read_mode, step, write, finish):
-            cfg = kv_cons.acquire(1)
-            read_mode(cfg, mode_buf)
-            kv_cons.release(1)
-            q_buf = local_body(q_cons, kv_cons, state, zero, tile_row)
-            step(state, mode_buf)
-            out_buf = out_prod.acquire(1)
-            write(state, out_buf)
-            out_prod.release(1)
-            finish()
-            q_cons.release(1)
+        def make_body(pos, writer):
+            if writer:
+                def body(q_cons, kv_cons, out_prod, mode_buf, state, zero,
+                         tile_row, read_mode, step, write, finish):
+                    cfg = kv_cons.acquire(1)
+                    read_mode(cfg, mode_buf)
+                    kv_cons.release(1)
+                    q_buf = local_body(q_cons, kv_cons, state, zero,
+                                       tile_row, pos, mode_buf)
+                    step(state, mode_buf)
+                    out_buf = out_prod.acquire(1)
+                    write(state, out_buf)
+                    out_prod.release(1)
+                    finish()
+                    q_cons.release(1)
+            else:
+                def body(q_cons, kv_cons, mode_buf, state, zero, tile_row,
+                         read_mode, step, finish):
+                    cfg = kv_cons.acquire(1)
+                    read_mode(cfg, mode_buf)
+                    kv_cons.release(1)
+                    q_buf = local_body(q_cons, kv_cons, state, zero,
+                                       tile_row, pos, mode_buf)
+                    step(state, mode_buf)
+                    finish()
+                    q_cons.release(1)
+            return body
 
         workers = [[None] * CHAIN_LEN for _ in range(HEADS)]
         for head in range(HEADS):
@@ -415,7 +422,7 @@ def build_program(
                         write,
                         finish,
                     ]
-                    body = body_write
+                    body = make_body(pos, True)
                 else:
                     args = [
                         q_l1[col][q_row].cons(depth=1),
@@ -428,7 +435,7 @@ def build_program(
                         step,
                         finish,
                     ]
-                    body = body_chain
+                    body = make_body(pos, False)
                 # The trace overlay has only 32 packet IDs for the whole
                 # device, so measure the chain start and end of each chain.
                 traced = pos in (0, CHAIN_LEN - 1)
@@ -515,7 +522,8 @@ def build_program(
     )(build)
 
 
-def pack(q, k, v, head_dim=DEFAULT_HEAD_DIM, tile_keys=TILE_KEYS, window=0):
+def pack(q, k, v, head_dim=DEFAULT_HEAD_DIM, tile_keys=TILE_KEYS, window=0,
+         valid_keys=None):
     """Pack one layer's q/k/v into the column input streams.
 
     q is `[HEADS, ROWS, head_dim]`; k and v are `[ROWS, keys, head_dim]`.
@@ -532,6 +540,10 @@ def pack(q, k, v, head_dim=DEFAULT_HEAD_DIM, tile_keys=TILE_KEYS, window=0):
     if part % tile_keys:
         raise SystemExit(f"partition must be a multiple of {tile_keys}")
     part_tiles = part // tile_keys
+    if valid_keys is None:
+        valid_keys = [effective] * ROWS
+    if len(valid_keys) != ROWS:
+        raise SystemExit(f"valid_keys needs {ROWS} entries")
     if effective < keys:
         k = k[:, -effective:, :]
         v = v[:, -effective:, :]
@@ -554,7 +566,10 @@ def pack(q, k, v, head_dim=DEFAULT_HEAD_DIM, tile_keys=TILE_KEYS, window=0):
     # its key partition; the two column sets duplicate the partition.
     def config_object(mode):
         obj = np.zeros(2 * tile_keys * head_dim, dtype=bfloat16)
-        obj.view(np.int32)[0] = mode
+        words = obj.view(np.int32)
+        words[0] = mode
+        for i, count in enumerate(valid_keys):
+            words[1 + i] = count
         return obj
 
     kv_cols = np.concatenate(

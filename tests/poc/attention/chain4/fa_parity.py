@@ -29,7 +29,7 @@ sys.path.insert(0, str(HERE))
 import attention_eight_chains as probe  # noqa: E402
 import common  # noqa: E402
 
-TYPES = {0: np.float32, 1: np.float16, 30: bfloat16}
+TYPES = {0: np.float32, 1: np.float16, 26: np.int32, 30: bfloat16}
 
 
 def parse_args():
@@ -48,6 +48,18 @@ def parse_args():
         default=None,
         help="override the scale from the dump",
     )
+    parser.add_argument(
+        "--slice",
+        type=int,
+        default=0,
+        help="unified-cache slice to compact (one sequence)",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=0,
+        help="truncate the valid rows to exercise the tail mask",
+    )
     return parser.parse_args()
 
 
@@ -57,12 +69,12 @@ def read_dump(path):
         if f.read(4) != b"SPAT":
             raise SystemExit(f"{path}: not a Spiral attention dump")
         version = struct.unpack("<i", f.read(4))[0]
-        if version != 1:
+        if version not in (1, 2):
             raise SystemExit(f"{path}: dump version {version}")
         name_len = struct.unpack("<i", f.read(4))[0]
         name = f.read(name_len).decode()
         types, shapes = [], []
-        for _ in range(5):
+        for _ in range(6 if version >= 2 else 5):
             types.append(struct.unpack("<i", f.read(4))[0])
             shapes.append(struct.unpack("<4q", f.read(32)))
         params = struct.unpack("<3f", f.read(12))
@@ -102,52 +114,92 @@ def softmax_reference(q, k, v, scale):
 def main():
     args = parse_args()
     meta, tensors = read_dump(args.dump)
-    q_t, k_t, v_t, mask, out_t = tensors
+    q_t, k_t, v_t, mask, out_t = tensors[:5]
+    rows = tensors[5] if len(tensors) > 5 else None
     head_dim = q_t.shape[0]
-    if tuple(q_t.shape) != (head_dim, 1, probe.HEADS, probe.ROWS):
+    if (q_t.shape[0] != head_dim or q_t.shape[1] != 1 or
+            q_t.shape[2] != probe.HEADS):
         raise SystemExit(f"unexpected Q shape {q_t.shape}")
-    if tuple(out_t.shape) != (head_dim, probe.HEADS, 1, probe.ROWS):
+    if (out_t.shape[0] != head_dim or out_t.shape[1] != probe.HEADS or
+            out_t.shape[2] != 1 or out_t.shape[3] != q_t.shape[3]):
         raise SystemExit(f"unexpected output shape {out_t.shape}")
 
-    ranges = []
-    for slot in range(probe.ROWS):
-        valid = np.nonzero(np.isfinite(mask[:, 0, 0, slot]))[0]
-        if valid.size == 0 or valid[-1] - valid[0] + 1 != valid.size:
-            raise SystemExit(
-                f"slot {slot}: valid keys are not one contiguous range"
-            )
-        ranges.append((int(valid[0]), int(valid[-1]) + 1))
-    counts = {end - start for start, end in ranges}
-    if len(counts) != 1:
-        raise SystemExit(
-            f"slots have different valid key counts {sorted(counts)}; "
-            "use a synchronized dump"
-        )
-    keys = counts.pop()
-    if keys % (probe.CHAIN_LEN * args.tile_keys):
-        raise SystemExit(
-            f"{keys} valid keys is not a multiple of "
-            f"{probe.CHAIN_LEN * args.tile_keys}"
-        )
-    if meta["has_kv_rows"]:
-        raise SystemExit("dump uses kv_rows; the dense-mask path is required")
-    if meta["n_kv_max"]:
-        raise SystemExit("dump uses a sparse n_kv_max; not covered yet")
-
-    q = q_t[:, 0, :, :].transpose(1, 2, 0).copy()  # [HEADS, ROWS, DK]
-    k = np.stack(
-        [k_t[:, start:end, 0, slot].T for slot, (start, end) in enumerate(ranges)]
-    )
-    v = np.stack(
-        [v_t[:, start:end, 0, slot].T for slot, (start, end) in enumerate(ranges)]
-    )
-    expected = out_t[:, :, 0, :].transpose(1, 2, 0).copy()  # [HEADS, ROWS, DV]
-
     scale = args.scale if args.scale is not None else float(meta["params"][0])
+    if rows is not None:
+        if args.slice < 0 or args.slice >= q_t.shape[3]:
+            raise SystemExit(f"slice {args.slice} out of range")
+        sl = args.slice
+        valid = (rows[:, sl, 0, 0] >= 0) & np.isfinite(mask[:, 0, 0, sl])
+        key_rows = rows[valid, sl, 0, 0].astype(np.int64)
+        if args.limit > 0:
+            key_rows = key_rows[: args.limit]
+        count = int(key_rows.size)
+        if count <= 0:
+            raise SystemExit("no valid rows")
+        padded = ((count + 63) // 64) * 64
+        q_s = q_t[:, 0, :, sl].T.copy()
+        k_s = k_t[:, key_rows, 0, 0].T.copy()
+        v_s = v_t[:, key_rows, 0, 0].T.copy()
+        out_s = out_t[:, :, 0, sl].T.copy()
+        if padded > count:
+            k_s = np.concatenate(
+                [k_s, np.repeat(k_s[-1:], padded - count, axis=0)]
+            )
+            v_s = np.concatenate(
+                [v_s, np.repeat(v_s[-1:], padded - count, axis=0)]
+            )
+        q = np.repeat(q_s[:, None, :], probe.ROWS, axis=1)
+        k = np.repeat(k_s[None], probe.ROWS, axis=0)
+        v = np.repeat(v_s[None], probe.ROWS, axis=0)
+        expected = np.repeat(out_s[:, None, :], probe.ROWS, axis=1)
+        valid_keys = [count] * probe.ROWS
+        ref_keys = count
+        keys = padded
+        print(f"unified slice {sl}: {count} valid rows, padded to {padded}")
+    else:
+        ranges = []
+        for slot in range(probe.ROWS):
+            valid = np.nonzero(np.isfinite(mask[:, 0, 0, slot]))[0]
+            if valid.size == 0 or valid[-1] - valid[0] + 1 != valid.size:
+                raise SystemExit(
+                    f"slot {slot}: valid keys are not one contiguous range"
+                )
+            ranges.append((int(valid[0]), int(valid[-1]) + 1))
+        counts = {end - start for start, end in ranges}
+        if len(counts) != 1:
+            raise SystemExit(
+                f"slots have different valid key counts {sorted(counts)}; "
+                "use a synchronized dump"
+            )
+        keys = counts.pop()
+        if keys % (probe.CHAIN_LEN * args.tile_keys):
+            raise SystemExit(
+                f"{keys} valid keys is not a multiple of "
+                f"{probe.CHAIN_LEN * args.tile_keys}"
+            )
+        q = q_t[:, 0, :, :].transpose(1, 2, 0).copy()
+        k = np.stack(
+            [
+                k_t[:, start:end, 0, slot].T
+                for slot, (start, end) in enumerate(ranges)
+            ]
+        )
+        v = np.stack(
+            [
+                v_t[:, start:end, 0, slot].T
+                for slot, (start, end) in enumerate(ranges)
+            ]
+        )
+        expected = out_t[:, :, 0, :].transpose(1, 2, 0).copy()
+        valid_keys = None
+        ref_keys = keys
+
     qb = q.astype(bfloat16)
     kb = k.astype(bfloat16)
     vb = v.astype(bfloat16)
-    data = probe.pack(qb, kb, vb, head_dim, args.tile_keys)
+    data = probe.pack(
+        qb, kb, vb, head_dim, args.tile_keys, valid_keys=valid_keys
+    )
     vector_exp = not args.scalar_exp and args.tile_keys == 16
     precise = not vector_exp
 
@@ -156,7 +208,8 @@ def main():
             np.stack(
                 [
                     softmax_reference(
-                        qb[head, slot], kb[slot], vb[slot], scale
+                        qb[head, slot], kb[slot, :ref_keys],
+                        vb[slot, :ref_keys], scale
                     )
                     for slot in range(probe.ROWS)
                 ]
@@ -199,7 +252,7 @@ def main():
     err_input = np.abs(expected_bf - expected)
     print(
         f"dump {meta['name']}: head_dim {head_dim}, keys {keys}, "
-        f"ranges {ranges}, scale {scale:g}, "
+        f"scale {scale:g}, "
         f"op {meta['params'][1]:g}/{meta['params'][2]:g} bias/softcap"
     )
     print(

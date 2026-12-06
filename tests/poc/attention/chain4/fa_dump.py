@@ -6,6 +6,11 @@ The Spiral backend writes a dump when `SPIRAL_DUMP_ATTN` is set (the
 starts `llama-server` with `-fa on`, a BF16 KV cache by default, and four
 concurrent decode slots, then prints the dump files.
 
+The unified-cache path (`--kv-unified`) is the default: it enables
+`Flash Attention over K/V rows`, so the dump carries the per-sequence row list
+and the 512-row SWA window.  `--no-kv-unified` keeps the separate-cache path,
+whose local layers use the full base-cache mask.
+
 The dump is the host side of `fa_parity.py`:
 
   Q      F32 [head_dim, 1, 8, slots]
@@ -57,6 +62,8 @@ def parse_args():
                    help="target prompt token count (server adds BOS)")
     p.add_argument("--slots", type=int, choices=(1, 4), default=4)
     p.add_argument("--cache-type", choices=("f16", "bf16"), default="bf16")
+    p.add_argument("--no-kv-unified", action="store_true",
+                   help="use separate per-slot caches (no kv_rows)")
     p.add_argument("--out", type=Path,
                    default=Path("/tmp/opencode/attn_dump"))
     p.add_argument("--max", type=int, default=8,
@@ -102,7 +109,8 @@ def main():
         SPIRAL_DUMP_ATTN=str(args.out),
         SPIRAL_DUMP_ATTN_MAX=str(args.max),
         SPIRAL_DUMP_ATTN_RING="1",
-        SPIRAL_DUMP_ATTN_BATCH=str(args.slots),
+        SPIRAL_DUMP_ATTN_BATCH="0" if not args.no_kv_unified
+        else str(args.slots),
         SPIRAL_PROFILE_CPU="1",
     )
     cmd = [
@@ -110,6 +118,7 @@ def main():
         "-ngl", "999", "-np", str(args.slots), "-c", "16384", "-b", "4096",
         "-ub", "4096", "-t", "8", "-fa", "on",
         "-ctk", args.cache_type, "-ctv", args.cache_type,
+        *([] if args.no_kv_unified else ["--kv-unified"]),
         "--host", "127.0.0.1", "--port", str(PORT), "--no-webui",
         "--ignore-eos", "-lv", "4",
     ]

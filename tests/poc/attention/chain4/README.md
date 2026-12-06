@@ -243,11 +243,20 @@ median), fan peak 3337, iGPU 55 C. The BF16 matmul path is ~1.6x faster than
 F16 on this CPU, which is why the NPU margin falls from ~2.5/3.1/2.8x to
 ~1.5/2.0/1.7x.
 
-Real-data parity is at 512 keys (the SWA window at a 2048-key context). The
-full 2048-key global node is still blocked by the mask contract: the decode
-graph's dense mask has a full-size key set and a finite count that is not a
-multiple of the kernel's 64-key packing. The synthetic 2048 global case passes
-at ratio 0.799.
+Real-data parity uses the unified-cache `kv_rows` path. `--kv-unified` enables
+`Flash Attention over K/V rows`; the local layer gets a 512-row SWA window and
+the global layer a 2049-row list. `fa_parity.py` compacts the valid rows, pads
+the tail to a 64-key multiple, and the kernel masks the padding lanes; config
+words 1-4 carry the per-slot valid counts.
+
+| node                 | rows | padded | NPU vs CPU op |
+| :------------------- | ---: | -----: | ------------: |
+| local 256, 2048 ctx  |  512 |    512 |         0.478 |
+| global 512, 2048 ctx | 2049 |   2112 |         0.551 |
+
+The separate per-slot path (`--no-kv-unified`) does not use the SWA window at
+decode; the unified path is the production target. The kernel path is proven;
+the remaining cost is the host gather/compaction per layer.
 
 The dump/parity pair is `fa_dump.py` (starts the server, writes the real node)
 and `fa_parity.py` (packs the dump and compares). The backend dump hook is
