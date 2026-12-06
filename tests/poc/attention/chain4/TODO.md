@@ -145,16 +145,16 @@ Not modeled yet:
       fallback thread, the seven full layers: 1735-1795 us, mean 1754 us. The
       same method gives 627 us at 512 keys.
 - [x] Decide the gate (provisional). With the vector softmax the full 2048
-      layer is 623 us against the CPU's 1,754 us (~2.8x faster), the
-      production 256-wide SWA layer is 120 us against 335 us (~2.8x), and the
-      28/7 mix is ~220 us against 619 us (~2.8x). The scalar baseline was
+      layer is 626 us against the CPU's 1,754 us (~2.8x faster), the
+      production 256-wide SWA layer is 139 us against 335 us (~2.4x), and the
+      28/7 mix is ~236 us against 619 us (~2.6x). The scalar baseline was
       parity; the softmax was the whole difference. The CPU remains a
       one-node-view upper bound, not a CPU soak.
 - [x] Optimize the 256-wide SWA layer. The vector softmax (now the default)
       evaluates 32-lane exponents with the bf16 exp polynomial and an f32
-      hi/lo exponent. The SWA layer is 148.7 us warm / 119.5 us soaked at
-      ratio 0.535; the full 2048 layer is 690.8 / 623.2 us at 0.799. The
-      scalar `fast_exp` was the bottleneck, not the output or tile height.
+      hi/lo exponent. The SWA layer is 143 us warm / 139 us soaked at ratio
+      0.535; the full 2048 layer is 640 / 626 us at 0.799. The scalar
+      `fast_exp` was the bottleneck, not the output or tile height.
 - [ ] Soak the CPU side for a matched comparison; the CPU's 335/1,754/619 us
       are short-run one-node-view figures.
 - [x] Make the vector softmax the default and re-run the one-chain baseline

@@ -198,10 +198,10 @@ Vector softmax (default, production):
 | 8 chains                | E2B mix           |     220 us |
 | CPU                     | E2B mix           |     619 us |
 
-The vector-softmax layer is ~2.8x faster than the CPU on both production
-shapes: 623 us soaked at full 2048 and 120 us at SWA 512/256. Weighted 28/7,
-the E2B mix is ~220 us against 619 us, also ~2.8x. The scalar baseline was
-parity; the softmax was the whole difference.
+The vector-softmax layer is ~2.8x faster than the CPU at full 2048 (626 us
+soaked against 1,754 us) and ~2.4x at SWA 512/256 (139 us against 335 us).
+Weighted 28/7, the E2B mix is ~236 us against 619 us, ~2.6x. The scalar
+baseline was parity; the softmax was the whole difference.
 
 The CPU numbers are upper bounds because `SPIRAL_PROFILE_CPU` runs each node
 as a one-node view; they are short-run figures, not a CPU soak.
