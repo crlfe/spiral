@@ -100,6 +100,9 @@ Not modeled yet:
       remaining 2.3 KiB or an overlay.
 - [x] Ensure only columns 3 and 7 send output to their DMA channels; no
       intermediate cascade state reaches main memory.
+- [x] Join the four chain-end outputs per side at the column MemTile, matching
+      the flow output join. The host drains two 16 KiB objects instead of
+      eight 4 KiB objects.
 - [ ] Verify the cascade order and the chain-end output mapping with a
       synthetic "sum of key partitions" test before attention.
 

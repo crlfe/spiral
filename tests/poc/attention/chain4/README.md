@@ -48,7 +48,9 @@ two; the flow sends its config through the input object, which is the path to
 follow if dynamic modes are needed. The two
 column sets duplicate the four partitions. Q is one group stream per column,
 split to its four compute rows through the MemTile, matching the mmul weight
-path. The chain ends in columns 3 and 7 write the head outputs.
+path. The four chain ends in column 3 and the four in column 7 write into a
+MemTile output join, one 16 KiB group object per side; the host drains two
+transfers instead of eight.
 
 ## Run
 
@@ -240,7 +242,7 @@ Working:
 - K/V through the column MemTile forward, L2 depth 2 and L1 depth 2 when the
   tile fits;
 - east cascade carrying `(m,l,y)`;
-- chain-end output only;
+- chain-end output only, joined per side at the MemTile (two host drains);
 - chain-level cycles from the start and end tiles;
 - the sliding-window clip and a 256-wide SWA head variant.
 

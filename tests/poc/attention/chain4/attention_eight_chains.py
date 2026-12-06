@@ -122,6 +122,18 @@ def head_tap(head, head_dim=DEFAULT_HEAD_DIM):
     )
 
 
+def out_side_tap(side, head_dim=DEFAULT_HEAD_DIM):
+    from aie.helpers.taplib import TensorAccessPattern
+
+    block = CHAIN_LEN * ROWS * head_dim
+    return TensorAccessPattern(
+        (HEADS * ROWS * head_dim,),
+        side * block,
+        [1, 1, 1, block],
+        [block, 0, 0, 1],
+    )
+
+
 def config_tap(column):
     from aie.helpers.taplib import TensorAccessPattern
 
@@ -197,6 +209,9 @@ def build_program(
     ]
     out_buf_ty = np.ndarray[
         (HEADS * ROWS * head_dim,), np.dtype[bfloat16]
+    ]
+    group_out_ty = np.ndarray[
+        (CHAIN_LEN * ROWS * head_dim,), np.dtype[bfloat16]
     ]
     kv_ty = np.ndarray[(2, tile_keys, head_dim), np.dtype[bfloat16]]
     kv_buf_ty = np.ndarray[
@@ -304,9 +319,21 @@ def build_program(
             )
             for col in range(COLUMNS)
         ]
-        out_fifos = [
-            ObjectFifo(q_ty, name=f"out{head}", depth=1)
-            for head in range(HEADS)
+        out_l2 = [
+            ObjectFifo(group_out_ty, name=f"out{side}", depth=1)
+            for side in range(2)
+        ]
+        out_l1 = [
+            out_l2[side]
+            .prod()
+            .join(
+                offsets=[row * ROWS * head_dim for row in range(ROWS)],
+                tile=mems[CHAIN_LEN - 1 + side * CHAIN_LEN],
+                obj_types=[q_ty] * ROWS,
+                depths=[1] * ROWS,
+                names=[f"out{side}_{row}" for row in range(ROWS)],
+            )
+            for side in range(2)
         ]
         states = [
             Buffer(state_ty, name=f"state{head}_{pos}")
@@ -351,7 +378,7 @@ def build_program(
                     args = [
                         q_l1[col][q_row].cons(depth=1),
                         kv_l1[col].cons(depth=l1_depth),
-                        out_fifos[head].prod(),
+                        out_l1[col // CHAIN_LEN][row - CORE_ROW0].prod(),
                         CONFIG_MODES[col],
                         states[head * CHAIN_LEN + pos],
                         zero,
@@ -397,11 +424,11 @@ def build_program(
             out_buf,
             qp0, qp1, qp2, qp3, qp4, qp5, qp6, qp7,
             kp0, kp1, kp2, kp3, kp4, kp5, kp6, kp7,
-            oc0, oc1, oc2, oc3, oc4, oc5, oc6, oc7,
+            oc0, oc1,
         ):
             q_prods = [qp0, qp1, qp2, qp3, qp4, qp5, qp6, qp7]
             kv_prods = [kp0, kp1, kp2, kp3, kp4, kp5, kp6, kp7]
-            out_conss = [oc0, oc1, oc2, oc3, oc4, oc5, oc6, oc7]
+            out_conss = [oc0, oc1]
             for _ in range(rounds):
                 for col, prod in enumerate(q_prods):
                     prod.fill(
@@ -413,13 +440,15 @@ def build_program(
                         tap=column_tap(col, part_tiles, tile_keys, head_dim),
                         wait=sync_fills,
                     )
-                for head, cons in enumerate(out_conss):
-                    cons.drain(out_buf, tap=head_tap(head, head_dim), wait=True)
+                for side, cons in enumerate(out_conss):
+                    cons.drain(
+                        out_buf, tap=out_side_tap(side, head_dim), wait=True
+                    )
 
         runtime_args = [q_pack_ty, kv_buf_ty, out_buf_ty]
         runtime_args += [fifo.prod() for fifo in q_l2]
         runtime_args += [fifo.prod() for fifo in kv_l2]
-        runtime_args += [fifo.cons() for fifo in out_fifos]
+        runtime_args += [fifo.cons() for fifo in out_l2]
         runtime = Runtime(sequence, runtime_args)
         flat_workers = [w for chain in workers for w in chain]
         program = Program(NPU2(), runtime, flat_workers)
