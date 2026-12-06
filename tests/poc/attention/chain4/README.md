@@ -38,8 +38,9 @@ row 2:  head 0 x4 | head 4 x4
         cols 0-3  | cols 4-7
 ```
 
-Each column owns one key partition and broadcasts it down the four compute
-rows, so the four heads in that column share the same K/V stream. The two
+Each column owns one key partition. The Shim stream is forwarded through the
+column MemTile to the four compute rows, matching the flow input path, so the
+four heads in that column share the same K/V stream. The two
 column sets duplicate the four partitions. Q is one group stream per column,
 split to its four compute rows through the MemTile, matching the mmul weight
 path. The chain ends in columns 3 and 7 write the head outputs.
@@ -217,8 +218,8 @@ Working:
 - one head on four tiles, and eight heads on all 32 tiles;
 - Q through the per-group split: one group stream per column, split to the
   four compute rows through the MemTile;
-- one K/V column stream per partition, broadcast down four rows in the
-  eight-chain probe;
+- K/V through the column MemTile forward, L2 depth 2 and L1 depth 2 when the
+  tile fits;
 - east cascade carrying `(m,l,y)`;
 - chain-end output only;
 - chain-level cycles from the start and end tiles;

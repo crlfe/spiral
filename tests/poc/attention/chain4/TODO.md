@@ -85,8 +85,8 @@ Not modeled yet:
 - [x] Route K/V partition `i` to the tile at chain position `i` across every
       head.
 - [ ] Keep the static FIFO/NoC declaration identical for mmul and attention.
-      Q now uses the group MemTile split; the K/V column broadcast is still a
-      direct host FIFO rather than the mmul input path.
+      Q uses the group MemTile split and K/V now uses the column MemTile
+      forward; the remaining gap is the per-group config/mode stream.
 - [x] Ensure only columns 3 and 7 send output to their DMA channels; no
       intermediate cascade state reaches main memory.
 - [ ] Verify the cascade order and the chain-end output mapping with a

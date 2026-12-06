@@ -269,8 +269,27 @@ def build_program(
             )
             for col in range(COLUMNS)
         ]
-        kv_fifos = [
-            ObjectFifo(kv_ty, name=f"kv{col}", depth=1) for col in range(COLUMNS)
+        kv_bytes = 2 * tile_keys * head_dim * 2
+        state_bytes = (16 + ROWS * head_dim) * 4
+        q_bytes = ROWS * head_dim * 2
+        kv_l1_depth = (
+            2 if 2 * kv_bytes + state_bytes + q_bytes + 8192 <= 65536 else 1
+        )
+        kv_l2_depth = 2
+        kv_l2 = [
+            ObjectFifo(kv_ty, name=f"kv{col}", depth=kv_l2_depth)
+            for col in range(COLUMNS)
+        ]
+        kv_l1 = [
+            kv_l2[col]
+            .cons(depth=kv_l2_depth)
+            .forward(
+                tile=mems[col],
+                obj_type=kv_ty,
+                depth=kv_l1_depth,
+                name=f"kv{col}_l1",
+            )
+            for col in range(COLUMNS)
         ]
         out_fifos = [
             ObjectFifo(q_ty, name=f"out{head}", depth=1)
@@ -326,7 +345,7 @@ def build_program(
                 q_row = row - CORE_ROW0
                 args = [
                     q_l1[col][q_row].cons(depth=1),
-                    kv_fifos[col].cons(),
+                    kv_l1[col].cons(depth=kv_l1_depth),
                     states[head * CHAIN_LEN + pos],
                     zero,
                     tile,
@@ -380,7 +399,7 @@ def build_program(
 
         runtime_args = [q_pack_ty, kv_buf_ty, out_buf_ty]
         runtime_args += [fifo.prod() for fifo in q_l2]
-        runtime_args += [fifo.prod() for fifo in kv_fifos]
+        runtime_args += [fifo.prod() for fifo in kv_l2]
         runtime_args += [fifo.cons() for fifo in out_fifos]
         runtime = Runtime(sequence, runtime_args)
         flat_workers = [w for chain in workers for w in chain]
