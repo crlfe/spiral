@@ -65,6 +65,8 @@ def parse_args():
     parser.add_argument("--window", type=int, default=0)
     parser.add_argument("--head-dim", type=int, default=DEFAULT_HEAD_DIM)
     parser.add_argument("--tile-keys", type=int, default=TILE_KEYS)
+    parser.add_argument("--kv-l1-depth", type=int, default=0)
+    parser.add_argument("--kv-l2-depth", type=int, default=2)
     parser.add_argument("--fast-accum", action="store_true")
     parser.add_argument("--scalar-exp", action="store_true")
     parser.add_argument("--seed", type=int, default=1)
@@ -167,6 +169,8 @@ def build_program(
     tile_keys=TILE_KEYS,
     precise=True,
     vector_exp=False,
+    kv_l1_depth=0,
+    kv_l2_depth=2,
 ):
     import aie as aie_pkg
     from aie import iron
@@ -281,10 +285,10 @@ def build_program(
         kv_bytes = 2 * tile_keys * head_dim * 2
         state_bytes = (16 + ROWS * head_dim) * 4
         q_bytes = ROWS * head_dim * 2
-        kv_l1_depth = (
+        auto_kv_l1_depth = (
             2 if 2 * kv_bytes + state_bytes + q_bytes + 8192 <= 65536 else 1
         )
-        kv_l2_depth = 2
+        l1_depth = kv_l1_depth if kv_l1_depth else auto_kv_l1_depth
         kv_l2 = [
             ObjectFifo(kv_ty, name=f"kv{col}", depth=kv_l2_depth)
             for col in range(COLUMNS)
@@ -295,7 +299,7 @@ def build_program(
             .forward(
                 tile=mems[col],
                 obj_type=kv_ty,
-                depth=kv_l1_depth,
+                depth=l1_depth,
                 name=f"kv{col}_l1",
             )
             for col in range(COLUMNS)
@@ -346,7 +350,7 @@ def build_program(
                 if writer:
                     args = [
                         q_l1[col][q_row].cons(depth=1),
-                        kv_l1[col].cons(depth=kv_l1_depth),
+                        kv_l1[col].cons(depth=l1_depth),
                         out_fifos[head].prod(),
                         CONFIG_MODES[col],
                         states[head * CHAIN_LEN + pos],
@@ -360,7 +364,7 @@ def build_program(
                 else:
                     args = [
                         q_l1[col][q_row].cons(depth=1),
-                        kv_l1[col].cons(depth=kv_l1_depth),
+                        kv_l1[col].cons(depth=l1_depth),
                         CONFIG_MODES[col],
                         states[head * CHAIN_LEN + pos],
                         zero,
@@ -537,6 +541,10 @@ def main():
     head_dim = args.head_dim
     tile_keys = args.tile_keys
     vector_exp = not args.scalar_exp
+    if tile_keys != 16:
+        # The vector softmax is a 16-key path; fall back to the precise
+        # scalar path rather than the fast scalar approximation.
+        vector_exp = False
     if args.no_compute and not args.no_trace:
         raise SystemExit("--no-compute requires --no-trace")
     data = prepare(
@@ -571,6 +579,8 @@ def main():
         tile_keys=tile_keys,
         precise=not (args.fast_accum or vector_exp),
         vector_exp=vector_exp,
+        kv_l1_depth=args.kv_l1_depth,
+        kv_l2_depth=args.kv_l2_depth,
     )
     from aie import iron
 

@@ -115,6 +115,17 @@ into hi/lo limbs. It is both faster and more accurate than the scalar
 the dense 2048 layer from 1,661 us to 645.1 us warm / 623.2 us soaked at
 ratio 0.799.
 
+## Depth
+
+K/V L2 staging is depth 2. L1 depth 2 fits the 256-wide 16-key tile and is the
+best setting: 142.6 us against 150-153 us at (1,1), (1,2) and (2,1)
+`(l1, l2)`. The 512-wide 16-key tile needs 32 KiB per buffer and cannot
+double-buffer; the placer rejects depth 2. A 512-wide 8-key tile fits depth 2,
+but the vector softmax is a 16-key path; the scalar precise fallback is 460 us,
+so that shape is not useful until an 8-key vector exponential exists.
+
+`--kv-l1-depth` and `--kv-l2-depth` override the automatic choice.
+
 ## The eight chains are free
 
 | keys |  one chain | eight chains | change |

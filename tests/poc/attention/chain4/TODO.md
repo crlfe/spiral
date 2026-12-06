@@ -70,6 +70,11 @@ Not modeled yet:
 - [ ] Count bytes explicitly: header 64 B + `4 * 512 * 4` B accumulator per
       hop, plus the final 4 KiB bf16 output. Confirm the hop time against the
       cascade rate instead of inferring it.
+- [x] Depth/tile-size study. L2 depth 2 and L1 depth 2 are best for the
+      256-wide 16-key tile (142.6 us vs 150-153 at lower depths). The
+      512-wide 16-key tile cannot double-buffer; the placer rejects it. A
+      512-wide 8-key tile fits but needs an 8-key vector exponential; the
+      scalar fallback is 460 us.
 - [x] Record the measurement in this README, not `docs/measurements.md`,
       until the full 8-chain topology is measured.
 

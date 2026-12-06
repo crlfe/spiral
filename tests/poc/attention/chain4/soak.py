@@ -38,6 +38,8 @@ def parse_args():
     parser.add_argument("--window", type=int, default=0)
     parser.add_argument("--head-dim", type=int, default=probe.DEFAULT_HEAD_DIM)
     parser.add_argument("--tile-keys", type=int, default=probe.TILE_KEYS)
+    parser.add_argument("--kv-l1-depth", type=int, default=0)
+    parser.add_argument("--kv-l2-depth", type=int, default=2)
     parser.add_argument("--fast-accum", action="store_true")
     parser.add_argument("--scalar-exp", action="store_true")
     parser.add_argument("--seconds", type=float, default=180.0)
@@ -63,6 +65,7 @@ def main():
     from aie.utils.benchmark import run_iters
     from ml_dtypes import bfloat16
 
+    vector_exp = not args.scalar_exp and args.tile_keys == 16
     data = probe.prepare(
         args.keys, args.seed, args.window, args.head_dim, args.tile_keys
     )
@@ -72,8 +75,10 @@ def main():
         reclaim_bds=True,
         head_dim=args.head_dim,
         tile_keys=args.tile_keys,
-        precise=not (args.fast_accum or not args.scalar_exp),
-        vector_exp=not args.scalar_exp,
+        precise=not (args.fast_accum or vector_exp),
+        vector_exp=vector_exp,
+        kv_l1_depth=args.kv_l1_depth,
+        kv_l2_depth=args.kv_l2_depth,
     )
     out = iron.zeros(
         (probe.HEADS * probe.ROWS * args.head_dim,), dtype=bfloat16
