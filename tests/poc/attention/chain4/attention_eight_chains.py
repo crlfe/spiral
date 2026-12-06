@@ -61,6 +61,7 @@ def parse_args():
     parser.add_argument("--head-dim", type=int, default=DEFAULT_HEAD_DIM)
     parser.add_argument("--tile-keys", type=int, default=TILE_KEYS)
     parser.add_argument("--fast-accum", action="store_true")
+    parser.add_argument("--scalar-exp", action="store_true")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--iters", type=int, default=20)
@@ -149,7 +150,9 @@ def build_program(
     head_dim=DEFAULT_HEAD_DIM,
     tile_keys=TILE_KEYS,
     precise=True,
+    vector_exp=False,
 ):
+    import aie as aie_pkg
     from aie import iron
     from aie.dialects._aie_enum_gen import AIETileType
     from aie.iron import (
@@ -212,7 +215,8 @@ def build_program(
                 f"-DATTN_HEAD_DIM={head_dim}",
                 f"-DATTN_TILE_KEYS={tile_keys}",
             ]
-            + (["-DATTN_PRECISE_ACCUM=1"] if precise else []),
+            + (["-DATTN_PRECISE_ACCUM=1"] if precise else [])
+            + (["-DATTN_VECTOR_EXP=1"] if vector_exp else []),
         )
         finish = ExternalFunction(
             "chain4_finish",
@@ -499,6 +503,7 @@ def main():
     args = parse_args()
     head_dim = args.head_dim
     tile_keys = args.tile_keys
+    vector_exp = not args.scalar_exp
     if args.no_compute and not args.no_trace:
         raise SystemExit("--no-compute requires --no-trace")
     data = prepare(
@@ -531,7 +536,8 @@ def main():
         reclaim_bds=args.reclaim_bds,
         head_dim=head_dim,
         tile_keys=tile_keys,
-        precise=not args.fast_accum,
+        precise=not (args.fast_accum or vector_exp),
+        vector_exp=vector_exp,
     )
     from aie import iron
 

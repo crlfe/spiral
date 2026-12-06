@@ -68,6 +68,8 @@ whole device, so tracing all 32 tiles is rejected at lowering.
 
 ## Results
 
+Scalar softmax baseline (`--scalar-exp`):
+
 | keys | one-chain cycles | eight-chain cycles | eight-chain error | ratio |
 | ---: | ---------------: | -----------------: | ----------------: | ----: |
 |   64 |          177,073 |            183,720 |          0.003888 | 0.453 |
@@ -98,11 +100,14 @@ The eight-head windowed sample passes at ratio 0.534 with `--head-dim 256`,
 the E2B SWA head width. The 256-wide shape takes 396 us warm and 366 us in the
 soak, against 458 us for the 512-wide window.
 
-Two optimisation attempts did not close the remaining 9% gap to the CPU's
-335 us. A 32-key tile lost badly (596-866 us) because register pressure and
-the per-key output loop grew; 16 keys stays. Dropping the hi/lo weight split
-gained only ~2% (390 vs 396 us) and moved the tolerance ratio to 0.901, so the
-precise path stays. The gap is per-tile softmax and output overhead.
+The scalar softmax was the real bottleneck. The vector path (the default)
+evaluates the
+32-lane exponentials with the bf16 exp polynomial, splitting the f32 exponent
+into hi/lo limbs. It is both faster and more accurate than the scalar
+`fast_exp`: the 256-wide SWA drops from 396 us warm / 366 us soaked to
+145.6 us warm / 119.5 us soaked at the same ratio 0.535. The same path takes
+the dense 2048 layer from 1,661 us to 645.1 us warm / 623.2 us soaked at
+ratio 0.799.
 
 ## The eight chains are free
 
@@ -160,20 +165,21 @@ concurrent requests. The 2048 run uses a 2021-token prompt padded to 2048
 keys; its last decode batch is `ne=[2048,4,8,2]`, normalized by its eight
 rows. The 512 run pads to 512 keys.
 
-| case                    | shape             |     warm |
-| :---------------------- | :---------------- | -------: |
-| 8 chains                | full 2048, 512-d  | 1,661 us |
-| CPU                     | full 2048, 512-d  | 1,754 us |
-| 8 chains                | SWA 512, 256-d    |   396 us |
-| CPU                     | SWA 512, 256-d    |   335 us |
-| 8 chains                | E2B mix           |   618 us |
-| CPU                     | E2B mix           |   619 us |
+Vector softmax (default, production):
 
-The full 512-dim layer is ~1.06x faster than the CPU at 2048. The production
-SWA shape is 256-wide, where the NPU is ~1.18x slower: 366 us soaked against
-335 us. The E2B mix (28 SWA at 512/256 plus 7 full at 2048/512) is therefore
-parity, 618 us against 619 us, not a win. The earlier 512-full-dimension row
-(459 vs 627 us) is not the production SWA shape.
+| case                    | shape             | vector exp |
+| :---------------------- | :---------------- | ---------: |
+| 8 chains                | full 2048, 512-d  |     691 us |
+| CPU                     | full 2048, 512-d  |   1,754 us |
+| 8 chains                | SWA 512, 256-d    |     149 us |
+| CPU                     | SWA 512, 256-d    |     335 us |
+| 8 chains                | E2B mix           |     220 us |
+| CPU                     | E2B mix           |     619 us |
+
+The vector-softmax layer is ~2.8x faster than the CPU on both production
+shapes: 623 us soaked at full 2048 and 120 us at SWA 512/256. Weighted 28/7,
+the E2B mix is ~220 us against 619 us, also ~2.8x. The scalar baseline was
+parity; the softmax was the whole difference.
 
 The CPU numbers are upper bounds because `SPIRAL_PROFILE_CPU` runs each node
 as a one-node view; they are short-run figures, not a CPU soak.
@@ -227,9 +233,7 @@ Not covered yet:
 
 ## Next
 
-1. Optimize the 256-wide SWA layer: the NPU is 9% behind the CPU there, and it
-   is 28 of the 35 layers.
-2. Soak the CPU side for a matched comparison; the mix parity is inside the
-   short-run CPU uncertainty.
-3. Decide whether parity is enough for the NPU path, or keep CPU attention for
-   the SWA layers.
+1. Make the vector softmax the default and re-run the one-chain baseline
+   through the same path.
+2. Soak the CPU side for a matched comparison.
+3. Start the integration path: KV append, RoPE, and the attn_output link.

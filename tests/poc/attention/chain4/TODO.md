@@ -130,19 +130,22 @@ Not modeled yet:
 - [x] Measure a dense 2048-key CPU layer directly. Four slots, `-fa off`, one
       fallback thread, the seven full layers: 1735-1795 us, mean 1754 us. The
       same method gives 627 us at 512 keys.
-- [x] Decide the gate (provisional). The full 2048 layer is 1,626 us against
-      the CPU's 1,754 us (~7% faster). The production 256-wide SWA layer is
-      366 us against 335 us (~9% slower). Weighted 28/7, the E2B mix is 618 us
-      against 619 us: parity. The 512 full-dimension comparison (449 vs 627 us)
-      is not the SWA shape. The CPU remains a one-node-view upper bound, not a
-      CPU soak.
-- [ ] Optimize the 256-wide SWA layer. It is 9% behind the CPU and accounts
-      for 28 of the 35 layers, so it decides the mix. A 32-key tile lost
-      (596-866 us); a single-bf16 weight gained ~2% (390 us, ratio 0.901).
-      The remaining lever is vectorising the per-tile softmax/output path, not
-      the weight precision or tile height.
-- [ ] Soak the CPU side for a matched comparison; the mix parity is inside the
-      short-run CPU uncertainty.
+- [x] Decide the gate (provisional). With the vector softmax the full 2048
+      layer is 623 us against the CPU's 1,754 us (~2.8x faster), the
+      production 256-wide SWA layer is 120 us against 335 us (~2.8x), and the
+      28/7 mix is ~220 us against 619 us (~2.8x). The scalar baseline was
+      parity; the softmax was the whole difference. The CPU remains a
+      one-node-view upper bound, not a CPU soak.
+- [x] Optimize the 256-wide SWA layer. The vector softmax (now the default)
+      evaluates 32-lane exponents with the bf16 exp polynomial and an f32
+      hi/lo exponent. The SWA layer is 148.7 us warm / 119.5 us soaked at
+      ratio 0.535; the full 2048 layer is 690.8 / 623.2 us at 0.799. The
+      scalar `fast_exp` was the bottleneck, not the output or tile height.
+- [ ] Soak the CPU side for a matched comparison; the CPU's 335/1,754/619 us
+      are short-run one-node-view figures.
+- [x] Make the vector softmax the default and re-run the one-chain baseline
+      through it: 75.6 / 201.9 / 648.8 us at 64 / 512 / 2048. The scalar path
+      remains behind `--scalar-exp` for comparison and for the older probes.
 
 ## 5. Integration, only after the gate
 
@@ -160,9 +163,9 @@ The prototype is ready for production wiring when:
 - the static configuration is the same one used by mmul, with no per-call
   ObjectFifo/NoC reconfiguration;
 - the production 256-wide SWA layer is at or below the CPU attention island
-  (currently 366 vs 335 us, not met);
-- the 2048 SWA/full mix is at or below the CPU equivalent (currently parity:
-  618 vs 619 us, not met);
+  (met provisionally: 120 vs 335 us);
+- the 2048 SWA/full mix is at or below the CPU equivalent (met provisionally:
+  220 vs 619 us);
 - no time figure is derived from an assumed or inferred NPU clock;
 - the reference matches within a named policy and greedy text is unchanged;
 - there are no hangs or AMD-Vi faults;

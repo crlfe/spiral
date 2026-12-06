@@ -54,6 +54,7 @@ def parse_args():
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--iters", type=int, default=20)
     parser.add_argument("--no-trace", action="store_true")
+    parser.add_argument("--scalar-exp", action="store_true")
     return parser.parse_args()
 
 
@@ -66,7 +67,7 @@ def reference(q, k, v):
     return weights @ v.astype(np.float32)
 
 
-def build_program(part_tiles):
+def build_program(part_tiles, vector_exp=True):
     from aie import iron
     from aie.dialects._aie_enum_gen import AIETileType
     from aie.helpers.taplib import TensorAccessPattern
@@ -113,10 +114,13 @@ def build_program(part_tiles):
             arg_types=[q_ty, kv_ty, state_ty],
             source_file=str(KERNEL_TILE),
             include_dirs=[str(COMMON), str(SRC_ROOT)],
-            compile_flags=COMPILE_FLAGS + [
-                "-DATTN_DISABLE_EVENTS=1",
-                "-DATTN_PRECISE_ACCUM=1",
-            ],
+            compile_flags=COMPILE_FLAGS
+            + ["-DATTN_DISABLE_EVENTS=1"]
+            + (
+                ["-DATTN_VECTOR_EXP=1"]
+                if vector_exp
+                else ["-DATTN_PRECISE_ACCUM=1"]
+            ),
         )
         finish = ExternalFunction(
             "chain4_finish",
@@ -325,7 +329,9 @@ def main():
         print("ERROR: no NPU device available")
         return 1
 
-    program = build_program(part_tiles)
+    program = build_program(
+        part_tiles, vector_exp=not args.scalar_exp
+    )
     from aie import iron
 
     out = iron.zeros((ROWS, HEAD_DIM), dtype=bfloat16)

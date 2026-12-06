@@ -39,6 +39,7 @@ def parse_args():
     parser.add_argument("--head-dim", type=int, default=probe.DEFAULT_HEAD_DIM)
     parser.add_argument("--tile-keys", type=int, default=probe.TILE_KEYS)
     parser.add_argument("--fast-accum", action="store_true")
+    parser.add_argument("--scalar-exp", action="store_true")
     parser.add_argument("--seconds", type=float, default=180.0)
     parser.add_argument("--rounds", type=int, default=8)
     parser.add_argument("--iters", type=int, default=20)
@@ -71,7 +72,8 @@ def main():
         reclaim_bds=True,
         head_dim=args.head_dim,
         tile_keys=args.tile_keys,
-        precise=not args.fast_accum,
+        precise=not (args.fast_accum or not args.scalar_exp),
+        vector_exp=not args.scalar_exp,
     )
     out = iron.zeros(
         (probe.HEADS * probe.ROWS * args.head_dim,), dtype=bfloat16
