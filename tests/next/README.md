@@ -1,0 +1,50 @@
+# Next-Generation Swing Architecture
+
+This design will eventually replace src/program and serve as the basis for an
+integrated suite of tests and benchmarks. Part of this evolution is moving away
+from the ObjectFifo abstraction and some terminology choices that proved to be
+a problem in the previous design.
+
+- Single fixed configuration of the NPU using low-level MLIR.
+- Tests and benchmarks run simplified programs on that fixed configuration.
+- C++ API to generate runtime programs overlapping transfers and execution.
+- Compute programs are built for the fixed configuration and loaded dynamically.
+
+## Terminology
+
+### NPU
+
+- The NPU is organized into eight groups (mlir-aie calls these columns)
+- Each group has four compute tiles, one memory tile, and one shim tile
+- Design: a fixed configuration loaded onto the NPU, which includes setting up the on-chip network and DMA controllers
+- Control program: code that runs on the NPU control processor to centrally orchestrate data transfers
+- Compute program: code that runs on the NPU compute tiles to process data
+
+- Buffer: NPU tile-local allocation of memory, sized in bytes
+- Lock: NPU tile-local hardware lock. Most locks are either prod (producer acquires before writing, consumer releases when emptied) or cons (consumer acquires before reading, producer releases when filled).
+- Slot: a buffer with associated prod and cons locks.
+- Ring: fixed-depth sequence of slots
+
+### Memory
+
+These types are logical views of a portion of memory, and their meanings will
+often depend on the particular control program, compute program, and runtime
+parameters.
+
+- Vector: has scalar elements, counted by elems
+- Matrix: has scalar elements, counted by rows, cols, and elems (rows*cols)
+- Array: has arbitrary items, counted by len
+- Chunk: a rectangular region of a matrix
+- Slice: a contiguous range of complete rows (or columns) in a matrix
+- Block: a contiguous range of memory, sized in bytes
+
+For example: Consider part of a simplified matrix multiplication data flow.
+A memory tile DMA transfer fills a 16KB buffer. That buffer is split so that
+DMA transfers send each of four associated compute tiles a separate 4KB block.
+Because transfer between tiles is streamed, a compute tile can receive that
+into a 1KB buffer (which will be filled four times). The compute tile's 1KB
+buffer is interpreted as multiple blocks of quantized weights. Our example code
+reads a block of scales and another of values from each block of quantized
+weights. It unpacks the weights into another buffer that has a fixed maximum
+size, but the matrix dimensions of that buffer depend on the particular
+quantization format.

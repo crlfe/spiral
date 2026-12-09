@@ -1,0 +1,424 @@
+"""A fixed NPU design for streaming compute workloads."""
+
+from collections.abc import Iterator
+from dataclasses import dataclass
+from typing import NamedTuple
+
+import numpy as np
+from aie.dialects._aie_enum_gen import AIETileType, DMAChannelDir
+from aie.ir import Module
+from aie.iron import (
+    Acquire,
+    Bd,
+    Buffer,
+    DmaChannel,
+    Flow,
+    Lock,
+    Program,
+    Release,
+    Runtime,
+    TileDma,
+    Worker,
+)
+from aie.iron.device import NPU2, Device, Tile
+
+WORD_BYTES = 4
+
+# Double buffer (or ping-pong buffer, if you prefer) all the transfers. This
+# lets the DMA transfers easily overlap with processing. Experiments with
+# deeper rings have not shown meaningful performance improvements, and tend to
+# hit hardware limits on the number of DMA buffer descriptors.
+RING_SLOTS = 2
+
+
+class _DeviceGroupTiles(NamedTuple):
+    st: Tile
+    mt: Tile
+    cts: tuple[Tile, ...]
+
+
+type _Tiles = tuple[_DeviceGroupTiles, ...]
+
+
+class _GroupFlows(NamedTuple):
+    input_bcast_st_mt: Flow
+    input_bcast_mt_cts: Flow
+    input_split_st_mt: Flow
+    input_split_mt_cts: tuple[Flow, ...]
+    output_cts_mt: tuple[Flow, ...]
+    output_mt_st: Flow
+
+
+class _Flows(NamedTuple):
+    groups: tuple[_GroupFlows, ...]
+
+
+class Slot(NamedTuple):
+    buf: Buffer
+    prod: Lock
+    cons: Lock
+
+
+type Ring = tuple[Slot, ...]
+
+
+class _MemTileRings(NamedTuple):
+    input_bcast: Ring
+    input_split: Ring
+    output: Ring
+
+
+class _ComputeTileRings(NamedTuple):
+    input_bcast: Ring
+    input_split: Ring
+    output: Ring
+
+
+@dataclass(frozen=True)
+class DesignConfig:
+    groups: int = 8
+    computes_per_group: int = 4
+
+    input_bcast_bytes: int = 1 * 1024
+    input_split_bytes: int = 4 * 1024
+    output_bytes: int = 1 * 1024
+
+    def __post_init__(self):
+        if self.groups < 1:
+            raise ValueError(f"groups={self.groups} must be positive")
+        if self.computes_per_group < 1:
+            raise ValueError(
+                f"computes_per_group={self.computes_per_group} must be positive"
+            )
+
+        for name in (
+            "input_bcast_bytes",
+            "input_split_bytes",
+            "output_bytes",
+        ):
+            self._assert_positive_multiple(name, 64)
+
+    def _assert_positive_multiple(self, name: str, align: int):
+        value = getattr(self, name)
+        if value < 1:
+            raise ValueError(f"{name}={value} must be positive")
+        if value % align:
+            raise ValueError(f"{name}={value} must be a multiple of {align}")
+
+    @property
+    def input_bcast_words(self) -> int:
+        return self.input_bcast_bytes // WORD_BYTES
+
+    @property
+    def input_split_words(self) -> int:
+        return self.input_split_bytes // WORD_BYTES
+
+    @property
+    def output_words(self) -> int:
+        return self.output_bytes // WORD_BYTES
+
+
+class ControlContextGroup(NamedTuple):
+    input_bcast: Flow
+    input_split: Flow
+    output: Flow
+
+
+class ControlContext(NamedTuple):
+    groups: tuple[ControlContextGroup, ...]
+
+
+class ComputeContext(NamedTuple):
+    input_bcast: Ring
+    input_split: Ring
+    output: Ring
+
+
+class Design:
+    config: DesignConfig
+
+    def __init__(self, config: DesignConfig):
+        self.config = config
+        self._device = NPU2()
+
+        if self.config.groups > self._device.cols:
+            raise ValueError(
+                f"config.groups={config.groups} "
+                + f"exceeds the device limit of {self._device.cols}"
+            )
+        if self.config.computes_per_group > len(self._device.core_rows):
+            raise ValueError(
+                f"config.computes_per_group={config.computes_per_group} "
+                + f"exceeds the device limit of {len(self._device.core_rows)}"
+            )
+
+        self._tiles = _make_tiles(self._device, config)
+        self._flows = _make_flows(self._tiles)
+
+        self._mt_rings = [
+            _make_mt_rings(f"g{g}_mt", self._tiles[g].mt, config)
+            for g in range(self.config.groups)
+        ]
+        self._ct_rings = [
+            [
+                _make_ct_rings(f"g{g}_ct{c}", self._tiles[g].cts[c], config)
+                for c in range(self.config.computes_per_group)
+            ]
+            for g in range(self.config.groups)
+        ]
+
+    def build(self, control_fn, control_args, compute_fn, compute_args) -> Module:
+
+        control_ctx = ControlContext(
+            groups=tuple(
+                ControlContextGroup(
+                    input_bcast=flow.input_bcast_st_mt,
+                    input_split=flow.input_split_st_mt,
+                    output=flow.output_mt_st,
+                )
+                for flow in self._flows.groups
+            )
+        )
+
+        rt = Runtime(control_fn, [control_ctx, *control_args])
+
+        for flow in _iter_flows(self._flows):
+            rt.add_flow(flow)
+
+        for g in range(self.config.groups):
+            rt.add_tile_dma(
+                _make_mt_dma(
+                    self.config,
+                    self._tiles[g].mt,
+                    self._flows.groups[g],
+                    self._mt_rings[g],
+                )
+            )
+            for c in range(self.config.computes_per_group):
+                rt.add_tile_dma(
+                    _make_ct_dma(
+                        self._tiles[g].cts[c],
+                        self._flows.groups[g],
+                        self._ct_rings[g][c],
+                        c,
+                    )
+                )
+
+        workers = [
+            Worker(
+                compute_fn,
+                [
+                    ComputeContext(
+                        input_bcast=rings.input_bcast,
+                        input_split=rings.input_split,
+                        output=rings.output,
+                    ),
+                    *compute_args,
+                ],
+                tile=ct,
+            )
+            for g in range(self.config.groups)
+            for ct, rings in zip(self._tiles[g].cts, self._ct_rings[g])
+        ]
+        return Program(self._device, rt, workers).resolve_program()
+
+
+def _iter_flows(obj: object) -> Iterator[Flow]:
+    if isinstance(obj, (tuple, list)):
+        for item in obj:
+            yield from _iter_flows(item)
+    else:
+        assert isinstance(obj, Flow)
+        yield obj
+
+
+def _make_tiles(device: Device, config: DesignConfig) -> _Tiles:
+    shim_tile_row = 0
+    mem_tile_row = 1
+    return tuple(
+        _DeviceGroupTiles(
+            st=Tile(col=col, row=shim_tile_row, tile_type=AIETileType.ShimNOCTile),
+            mt=Tile(col=col, row=mem_tile_row, tile_type=AIETileType.MemTile),
+            cts=tuple(
+                Tile(col=col, row=row, tile_type=AIETileType.CoreTile)
+                for row in device.core_rows[: config.computes_per_group]
+            ),
+        )
+        for col in range(config.groups)
+    )
+
+
+def _make_group_flows(g: int, tiles: _DeviceGroupTiles) -> _GroupFlows:
+    prefix = f"g{g}"
+    return _GroupFlows(
+        input_bcast_st_mt=Flow(
+            tiles.st, tiles.mt, name=f"{prefix}_input_bcast_st_mt"
+        ),
+        input_bcast_mt_cts=Flow(
+            tiles.mt, tiles.cts, name=f"{prefix}_input_bcast_mt_cts"
+        ),
+        input_split_st_mt=Flow(
+            tiles.st, tiles.mt, name=f"{prefix}_input_split_st_mt"
+        ),
+        input_split_mt_cts=tuple(
+            Flow(tiles.mt, ct, name=f"{prefix}_input_split_mt_ct{c}")
+            for c, ct in enumerate(tiles.cts)
+        ),
+        output_cts_mt=tuple(
+            Flow(ct, tiles.mt, name=f"{prefix}_output_ct{c}_mt")
+            for c, ct in enumerate(tiles.cts)
+        ),
+        output_mt_st=Flow(tiles.mt, tiles.st, name=f"{prefix}_output_mt_st"),
+    )
+
+
+def _make_flows(tiles: _Tiles) -> _Flows:
+    return _Flows(
+        groups=tuple(
+            _make_group_flows(g, group_tiles)
+            for g, group_tiles in enumerate(tiles)
+        )
+    )
+
+
+def _make_ring(name: str, tile: Tile, slots: int, words: int) -> Ring:
+    return tuple(
+        Slot(
+            buf=Buffer(
+                type=np.ndarray[(words,), np.dtype[np.int32]],
+                tile=tile,
+                name=f"{name}_buf{i}",
+            ),
+            prod=Lock(tile=tile, init=1, name=f"{name}_prod{i}"),
+            cons=Lock(tile=tile, init=0, name=f"{name}_cons{i}"),
+        )
+        for i in range(slots)
+    )
+
+
+def _make_mt_rings(name: str, tile: Tile, config: DesignConfig) -> _MemTileRings:
+    return _MemTileRings(
+        input_bcast=_make_ring(
+            f"{name}_input_bcast",
+            tile,
+            RING_SLOTS * config.computes_per_group,
+            config.input_bcast_words,
+        ),
+        input_split=_make_ring(
+            f"{name}_input_split",
+            tile,
+            RING_SLOTS * config.computes_per_group,
+            config.input_split_words,
+        ),
+        output=_make_ring(
+            f"{name}_output",
+            tile,
+            RING_SLOTS * config.computes_per_group,
+            config.output_words,
+        ),
+    )
+
+
+def _make_ct_rings(name: str, tile: Tile, config: DesignConfig) -> _ComputeTileRings:
+    return _ComputeTileRings(
+        input_bcast=_make_ring(
+            f"{name}_input_bcast", tile, RING_SLOTS, config.input_bcast_words
+        ),
+        input_split=_make_ring(
+            f"{name}_input_split", tile, RING_SLOTS, config.input_split_words
+        ),
+        output=_make_ring(f"{name}_output", tile, RING_SLOTS, config.output_words),
+    )
+
+
+def _make_bd_fill(slot: Slot) -> Bd:
+    return Bd(
+        buffer=slot.buf,
+        acquires=[Acquire(slot.prod)],
+        releases=[Release(slot.cons)],
+    )
+
+
+def _make_bd_drain(slot: Slot) -> Bd:
+    return Bd(
+        buffer=slot.buf,
+        acquires=[Acquire(slot.cons)],
+        releases=[Release(slot.prod)],
+    )
+
+
+def _make_mt_dma(
+    config: DesignConfig, tile: Tile, flows: _GroupFlows, rings: _MemTileRings
+) -> TileDma:
+    return TileDma(
+        tile,
+        channels=[
+            DmaChannel(
+                direction=DMAChannelDir.S2MM,
+                channel=flows.input_bcast_st_mt.endpoint(tile),
+                bds=[_make_bd_fill(slot) for slot in rings.input_bcast],
+            ),
+            DmaChannel(
+                direction=DMAChannelDir.MM2S,
+                channel=flows.input_bcast_mt_cts.endpoint(tile),
+                bds=[_make_bd_drain(slot) for slot in rings.input_bcast],
+            ),
+            DmaChannel(
+                direction=DMAChannelDir.S2MM,
+                channel=flows.input_split_st_mt.endpoint(tile),
+                bds=[_make_bd_fill(slot) for slot in rings.input_split],
+            ),
+            *[
+                DmaChannel(
+                    direction=DMAChannelDir.MM2S,
+                    channel=flow.endpoint(tile),
+                    bds=[
+                        _make_bd_drain(slot)
+                        for slot in rings.input_split[i :: config.computes_per_group]
+                    ],
+                )
+                for i, flow in enumerate(flows.input_split_mt_cts)
+            ],
+            *[
+                DmaChannel(
+                    direction=DMAChannelDir.S2MM,
+                    channel=flow.endpoint(tile),
+                    bds=[
+                        _make_bd_fill(slot)
+                        for slot in rings.output[i :: config.computes_per_group]
+                    ],
+                )
+                for i, flow in enumerate(flows.output_cts_mt)
+            ],
+            DmaChannel(
+                direction=DMAChannelDir.MM2S,
+                channel=flows.output_mt_st.endpoint(tile),
+                bds=[_make_bd_drain(slot) for slot in rings.output],
+            ),
+        ],
+    )
+
+
+def _make_ct_dma(
+    tile: Tile, flows: _GroupFlows, rings: _ComputeTileRings, compute_index: int
+) -> TileDma:
+    return TileDma(
+        tile,
+        channels=[
+            DmaChannel(
+                direction=DMAChannelDir.S2MM,
+                channel=flows.input_bcast_mt_cts.endpoint(tile),
+                bds=[_make_bd_fill(slot) for slot in rings.input_bcast],
+            ),
+            DmaChannel(
+                direction=DMAChannelDir.S2MM,
+                channel=flows.input_split_mt_cts[compute_index].endpoint(tile),
+                bds=[_make_bd_fill(slot) for slot in rings.input_split],
+            ),
+            DmaChannel(
+                direction=DMAChannelDir.MM2S,
+                channel=flows.output_cts_mt[compute_index].endpoint(tile),
+                bds=[_make_bd_drain(slot) for slot in rings.output],
+            ),
+        ],
+    )
