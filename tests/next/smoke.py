@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Smoke test for the fixed Design data flow.
 
 All eight groups, four compute tiles per group, and the fixed ring depth. The
@@ -27,7 +26,6 @@ from pathlib import Path
 import numpy as np
 from aie import iron
 from aie.helpers.taplib import TensorAccessPattern
-
 from design import (
     RING_SLOTS,
     ComputeContext,
@@ -57,7 +55,7 @@ def _stream_taps(groups: int, words_per_group: int) -> list[TensorAccessPattern]
     ]
 
 
-def build(config: DesignConfig, reps: int):
+def build(config: DesignConfig, reps: int, broadcast_all: bool = False):
     """Return the resolved MLIR module for one smoke run."""
     design = Design(config)
     groups = config.groups
@@ -67,18 +65,17 @@ def build(config: DesignConfig, reps: int):
     sp_w = config.input_split_words
     out_w = config.output_words
 
+    if out_w > bc_w:
+        raise ValueError(f"output_words={out_w} exceeds input_bcast_words={bc_w}")
+    if out_w > sp_w:
+        raise ValueError(f"output_words={out_w} exceeds input_split_words={sp_w}")
+
     bcast_ty = np.ndarray[(bc_w,), np.dtype[np.int32]]
     split_ty = np.ndarray[(sp_w,), np.dtype[np.int32]]
     out_ty = np.ndarray[(out_w,), np.dtype[np.int32]]
-    bcast_host_ty = np.ndarray[
-        (groups * reps * slots * bc_w,), np.dtype[np.int32]
-    ]
-    split_host_ty = np.ndarray[
-        (groups * reps * slots * n * sp_w,), np.dtype[np.int32]
-    ]
-    out_host_ty = np.ndarray[
-        (groups * reps * slots * n * out_w,), np.dtype[np.int32]
-    ]
+    bcast_host_ty = np.ndarray[(groups * reps * slots * bc_w,), np.dtype[np.int32]]
+    split_host_ty = np.ndarray[(groups * reps * slots * n * sp_w,), np.dtype[np.int32]]
+    out_host_ty = np.ndarray[(groups * reps * slots * n * out_w,), np.dtype[np.int32]]
 
     kernel = iron.ExternalFunction(
         "smoke_add",
@@ -116,28 +113,59 @@ extern "C" void smoke_add(
     split_taps = _stream_taps(groups, reps * slots * n * sp_w)
     out_taps = _stream_taps(groups, reps * slots * n * out_w)
 
-    def control(ctx: ControlContext, bcast_src, split_src, out_dst):
-        task_group = iron.TaskGroup()
-        for flows, bt, st, ot in zip(
-            ctx.groups, bcast_taps, split_taps, out_taps
-        ):
-            flows.input_bcast.fill(
+    if broadcast_all:
+        # One group-0 stream reaches every compute tile; use its slice of the
+        # host buffer for all groups.
+        bcast_all_tap = TensorAccessPattern(
+            [groups * reps * slots * bc_w],
+            0,
+            [reps * slots * bc_w],
+            [1],
+        )
+
+        def control(ctx: ControlContext, bcast_src, split_src, out_dst):
+            task_group = iron.TaskGroup()
+            ctx.broadcast_all.fill(
                 bcast_src,
-                tap=bt,
+                tap=bcast_all_tap,
                 group=task_group,
             )
-            flows.input_split.fill(
-                split_src,
-                tap=st,
-                group=task_group,
-            )
-            flows.output.drain(
-                out_dst,
-                tap=ot,
-                group=task_group,
-                wait=True,
-            )
-        task_group.finish()
+            for flows, st, ot in zip(ctx.groups, split_taps, out_taps):
+                flows.input_split.fill(
+                    split_src,
+                    tap=st,
+                    group=task_group,
+                )
+                flows.output.drain(
+                    out_dst,
+                    tap=ot,
+                    group=task_group,
+                    wait=True,
+                )
+            task_group.finish()
+
+    else:
+
+        def control(ctx: ControlContext, bcast_src, split_src, out_dst):
+            task_group = iron.TaskGroup()
+            for flows, bt, st, ot in zip(ctx.groups, bcast_taps, split_taps, out_taps):
+                flows.input_bcast.fill(
+                    bcast_src,
+                    tap=bt,
+                    group=task_group,
+                )
+                flows.input_split.fill(
+                    split_src,
+                    tap=st,
+                    group=task_group,
+                )
+                flows.output.drain(
+                    out_dst,
+                    tap=ot,
+                    group=task_group,
+                    wait=True,
+                )
+            task_group.finish()
 
     control_args = [bcast_host_ty, split_host_ty, out_host_ty]
     compute_args = [kernel]
@@ -151,11 +179,12 @@ def smoke(
     out: iron.Out,
     *,
     reps: iron.CompileTime[int] = REPS,
+    broadcast_all: iron.CompileTime[int] = 0,
 ):
-    return build(SMOKE_CONFIG, reps)
+    return build(SMOKE_CONFIG, reps, bool(broadcast_all))
 
 
-def run(reps: int) -> int:
+def run(reps: int, broadcast_all: bool = False) -> int:
     config = SMOKE_CONFIG
     groups = config.groups
     n = config.computes_per_group
@@ -171,18 +200,20 @@ def run(reps: int) -> int:
             for s in range(slots):
                 bcast_np[g, r, s, :] = 1000 + 100 * g + 10 * r + s
                 for c in range(n):
-                    split_np[g, r, s, c, :] = (
-                        100000 * g + 100 * c + 10 * s + r
-                    )
+                    split_np[g, r, s, c, :] = 100000 * g + 100 * c + 10 * s + r
     out = iron.zeros((groups * reps * slots * n * out_w,), dtype=np.int32)
     smoke(
         iron.tensor(bcast_np.reshape(-1)),
         iron.tensor(split_np.reshape(-1)),
         out,
         reps=reps,
+        broadcast_all=int(broadcast_all),
     )
 
-    expected = bcast_np[:, :, :, None, :out_w] + split_np[..., :out_w]
+    if broadcast_all:
+        expected = bcast_np[:1, :, :, None, :out_w] + split_np[..., :out_w]
+    else:
+        expected = bcast_np[:, :, :, None, :out_w] + split_np[..., :out_w]
     got = out.numpy().reshape(expected.shape)
     bad = np.argwhere(got != expected)
     if bad.size:
@@ -193,10 +224,7 @@ def run(reps: int) -> int:
             file=sys.stderr,
         )
         return 1
-    print(
-        f"PASS: {groups} groups x {reps} reps x {slots} slots x "
-        f"{n} computes"
-    )
+    print(f"PASS: {groups} groups x {reps} reps x {slots} slots x {n} computes")
     return 0
 
 
@@ -216,19 +244,26 @@ def main(argv=None) -> int:
         default=REPS,
         help=f"ping-pong turns to run (default: {REPS})",
     )
+    parser.add_argument(
+        "--bcast",
+        choices=("group", "all"),
+        default="group",
+        help="broadcast per group, or one group-0 stream to all tiles",
+    )
     args = parser.parse_args(argv)
     if args.reps < 1:
         parser.error("--reps must be positive")
 
+    broadcast_all = args.bcast == "all"
     if args.mlir is not None:
-        text = str(build(SMOKE_CONFIG, args.reps))
+        text = str(build(SMOKE_CONFIG, args.reps, broadcast_all))
         if args.mlir == "-":
             print(text)
         else:
             Path(args.mlir).write_text(text)
         return 0
 
-    return run(args.reps)
+    return run(args.reps, broadcast_all)
 
 
 if __name__ == "__main__":

@@ -21,6 +21,7 @@ from aie.iron import (
     Worker,
 )
 from aie.iron.device import NPU2, Device, Tile
+from pinned import PinnedShimStream, make_pinned_routing
 
 WORD_BYTES = 4
 
@@ -29,6 +30,12 @@ WORD_BYTES = 4
 # deeper rings have not shown meaningful performance improvements, and tend to
 # hit hardware limits on the number of DMA buffer descriptors.
 RING_SLOTS = 2
+
+# Packet IDs for the pinned broadcast routes.
+BCAST_PACKET_ID = 0
+BCAST_ALL_PACKET_ID = 1
+BCAST_CTRL_PACKET_ID = 2
+BCAST_ALL_CTRL_PACKET_ID = 3
 
 
 class _DeviceGroupTiles(NamedTuple):
@@ -41,8 +48,6 @@ type _Tiles = tuple[_DeviceGroupTiles, ...]
 
 
 class _GroupFlows(NamedTuple):
-    input_bcast_st_mt: Flow
-    input_bcast_mt_cts: Flow
     input_split_st_mt: Flow
     input_split_mt_cts: tuple[Flow, ...]
     output_cts_mt: tuple[Flow, ...]
@@ -63,7 +68,6 @@ type Ring = tuple[Slot, ...]
 
 
 class _MemTileRings(NamedTuple):
-    input_bcast: Ring
     input_split: Ring
     output: Ring
 
@@ -118,20 +122,52 @@ class DesignConfig:
         return self.output_bytes // WORD_BYTES
 
 
+class PinnedGroupStreams(NamedTuple):
+    input_bcast: PinnedShimStream
+    control_bcast: PinnedShimStream
+
+
+class PinnedGlobalStreams(NamedTuple):
+    input_bcast: PinnedShimStream
+    control_broadcast_all: PinnedShimStream
+
+
 class ControlContextGroup(NamedTuple):
-    input_bcast: Flow
+    input_bcast: PinnedShimStream
+    control_bcast: PinnedShimStream
     input_split: Flow
     output: Flow
 
 
 class ControlContext(NamedTuple):
     groups: tuple[ControlContextGroup, ...]
+    broadcast_all: PinnedShimStream
+    control_broadcast_all: PinnedShimStream
 
 
 class ComputeContext(NamedTuple):
     input_bcast: Ring
     input_split: Ring
     output: Ring
+
+
+def _make_pinned_streams(config: DesignConfig):
+    def alloc(g: int) -> str:
+        return f"g{g}_bcast_src"
+
+    groups = tuple(
+        PinnedGroupStreams(
+            input_bcast=PinnedShimStream(alloc(g), BCAST_PACKET_ID),
+            control_bcast=PinnedShimStream(alloc(g), BCAST_CTRL_PACKET_ID),
+        )
+        for g in range(config.groups)
+    )
+    group0_alloc = groups[0].input_bcast.alloc
+    global_streams = PinnedGlobalStreams(
+        input_bcast=PinnedShimStream(group0_alloc, BCAST_ALL_PACKET_ID),
+        control_broadcast_all=PinnedShimStream(group0_alloc, BCAST_ALL_CTRL_PACKET_ID),
+    )
+    return groups, global_streams
 
 
 class Design:
@@ -168,16 +204,20 @@ class Design:
         ]
 
     def build(self, control_fn, control_args, compute_fn, compute_args) -> Module:
-
+        group_streams, global_streams = _make_pinned_streams(self.config)
+        routing = make_pinned_routing(self._tiles, group_streams, global_streams)
         control_ctx = ControlContext(
             groups=tuple(
                 ControlContextGroup(
-                    input_bcast=flow.input_bcast_st_mt,
+                    input_bcast=streams.input_bcast,
+                    control_bcast=streams.control_bcast,
                     input_split=flow.input_split_st_mt,
                     output=flow.output_mt_st,
                 )
-                for flow in self._flows.groups
-            )
+                for streams, flow in zip(group_streams, self._flows.groups)
+            ),
+            broadcast_all=global_streams.input_bcast,
+            control_broadcast_all=global_streams.control_broadcast_all,
         )
 
         rt = Runtime(control_fn, [control_ctx, *control_args])
@@ -204,9 +244,14 @@ class Design:
                     )
                 )
 
+        def compute_body(*args, _compute=compute_fn):
+            # The routing object rides last in fn_args so IRON resolves it at
+            # device scope; the worker body itself ignores it.
+            return _compute(*args[:-1])
+
         workers = [
             Worker(
-                compute_fn,
+                compute_body,
                 [
                     ComputeContext(
                         input_bcast=rings.input_bcast,
@@ -214,6 +259,7 @@ class Design:
                         output=rings.output,
                     ),
                     *compute_args,
+                    routing,
                 ],
                 tile=ct,
             )
@@ -251,15 +297,7 @@ def _make_tiles(device: Device, config: DesignConfig) -> _Tiles:
 def _make_group_flows(g: int, tiles: _DeviceGroupTiles) -> _GroupFlows:
     prefix = f"g{g}"
     return _GroupFlows(
-        input_bcast_st_mt=Flow(
-            tiles.st, tiles.mt, name=f"{prefix}_input_bcast_st_mt"
-        ),
-        input_bcast_mt_cts=Flow(
-            tiles.mt, tiles.cts, name=f"{prefix}_input_bcast_mt_cts"
-        ),
-        input_split_st_mt=Flow(
-            tiles.st, tiles.mt, name=f"{prefix}_input_split_st_mt"
-        ),
+        input_split_st_mt=Flow(tiles.st, tiles.mt, name=f"{prefix}_input_split_st_mt"),
         input_split_mt_cts=tuple(
             Flow(tiles.mt, ct, name=f"{prefix}_input_split_mt_ct{c}")
             for c, ct in enumerate(tiles.cts)
@@ -275,8 +313,7 @@ def _make_group_flows(g: int, tiles: _DeviceGroupTiles) -> _GroupFlows:
 def _make_flows(tiles: _Tiles) -> _Flows:
     return _Flows(
         groups=tuple(
-            _make_group_flows(g, group_tiles)
-            for g, group_tiles in enumerate(tiles)
+            _make_group_flows(g, group_tiles) for g, group_tiles in enumerate(tiles)
         )
     )
 
@@ -298,12 +335,6 @@ def _make_ring(name: str, tile: Tile, slots: int, words: int) -> Ring:
 
 def _make_mt_rings(name: str, tile: Tile, config: DesignConfig) -> _MemTileRings:
     return _MemTileRings(
-        input_bcast=_make_ring(
-            f"{name}_input_bcast",
-            tile,
-            RING_SLOTS * config.computes_per_group,
-            config.input_bcast_words,
-        ),
         input_split=_make_ring(
             f"{name}_input_split",
             tile,
@@ -355,16 +386,6 @@ def _make_mt_dma(
         channels=[
             DmaChannel(
                 direction=DMAChannelDir.S2MM,
-                channel=flows.input_bcast_st_mt.endpoint(tile),
-                bds=[_make_bd_fill(slot) for slot in rings.input_bcast],
-            ),
-            DmaChannel(
-                direction=DMAChannelDir.MM2S,
-                channel=flows.input_bcast_mt_cts.endpoint(tile),
-                bds=[_make_bd_drain(slot) for slot in rings.input_bcast],
-            ),
-            DmaChannel(
-                direction=DMAChannelDir.S2MM,
                 channel=flows.input_split_st_mt.endpoint(tile),
                 bds=[_make_bd_fill(slot) for slot in rings.input_split],
             ),
@@ -407,7 +428,7 @@ def _make_ct_dma(
         channels=[
             DmaChannel(
                 direction=DMAChannelDir.S2MM,
-                channel=flows.input_bcast_mt_cts.endpoint(tile),
+                channel=0,
                 bds=[_make_bd_fill(slot) for slot in rings.input_bcast],
             ),
             DmaChannel(

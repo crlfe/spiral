@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Measure transfer bandwidth for an mmul-shaped Design workload.
 
 Almost all bytes take the split path: each group streams a large weight-like
@@ -30,7 +29,6 @@ from aie import iron
 from aie.helpers.taplib import TensorAccessPattern
 from aie.iron.controlflow import range_
 from aie.utils.benchmark import run_iters
-
 from design import (
     RING_SLOTS,
     ComputeContext,
@@ -77,9 +75,7 @@ def build(config: DesignConfig, reps: int):
     split_ty = np.ndarray[(sp_w,), np.dtype[np.int32]]
     out_ty = np.ndarray[(out_w,), np.dtype[np.int32]]
     # One turn's buffers; the control loop reuses them for every rep.
-    bcast_host_ty = np.ndarray[
-        (groups * BCAST_INPUTS * bc_w,), np.dtype[np.int32]
-    ]
+    bcast_host_ty = np.ndarray[(groups * BCAST_INPUTS * bc_w,), np.dtype[np.int32]]
     split_host_ty = np.ndarray[
         (groups * BCAST_INPUTS * SPLITS_PER_BCAST * n * sp_w,),
         np.dtype[np.int32],
@@ -133,17 +129,13 @@ extern "C" void memory_split(
             out.cons.release(1)
 
     bcast_taps = _stream_taps(groups, BCAST_INPUTS * bc_w)
-    split_taps = _stream_taps(
-        groups, BCAST_INPUTS * SPLITS_PER_BCAST * n * sp_w
-    )
+    split_taps = _stream_taps(groups, BCAST_INPUTS * SPLITS_PER_BCAST * n * sp_w)
     out_taps = _stream_taps(groups, n * out_w)
 
     def control(ctx: ControlContext, bcast_src, split_src, out_dst):
         for _ in range_(reps):
             task_group = iron.TaskGroup()
-            for flows, bt, st, ot in zip(
-                ctx.groups, bcast_taps, split_taps, out_taps
-            ):
+            for flows, bt, st, ot in zip(ctx.groups, bcast_taps, split_taps, out_taps):
                 flows.input_bcast.fill(
                     bcast_src,
                     tap=bt,
@@ -186,9 +178,7 @@ def workload(
 def _byte_counts(config: DesignConfig, reps: int) -> tuple[int, int, int]:
     groups = config.groups
     n = config.computes_per_group
-    bcast = (
-        reps * groups * BCAST_INPUTS * config.input_bcast_words * 4
-    )
+    bcast = reps * groups * BCAST_INPUTS * config.input_bcast_words * 4
     split = (
         reps
         * groups

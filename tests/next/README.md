@@ -7,8 +7,18 @@ a problem in the previous design.
 
 - Single fixed configuration of the NPU using low-level MLIR.
 - Tests and benchmarks run simplified programs on that fixed configuration.
-- C++ API to generate runtime programs overlapping transfers and execution.
-- Compute programs are built for the fixed configuration and loaded dynamically.
+- Runtime programs overlap transfers and execution.
+- Compute programs are built for the fixed configuration and loaded dynamically
+  (see `control.py`).
+
+## Files
+
+- `design.py`: fixed topology, contexts, rings, and DMA programs.
+- `pinned.py`: pinned switchbox and shim routing for the broadcast tree.
+- `smoke.py`: dataflow smoke test; `--bcast group|all`.
+- `memory.py`: mmul-shaped transport bandwidth probe.
+- `control.py`: control-route check; `--run` reprograms a compute-tile PM slot.
+  `--mlir-route` and `--mlir-pm` emit the two module variants.
 
 ## Terminology
 
