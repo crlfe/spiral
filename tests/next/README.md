@@ -20,6 +20,15 @@ a problem in the previous design.
 - `control.py`: control-route check; `--run` reprograms a compute-tile PM slot.
   `--mlir-route` and `--mlir-pm` emit the two module variants.
 
+## Broadcast paths
+
+Per-group and global data broadcasts share a packet stream into each group's
+MemTile broadcast ring, which fans the payload out to the four compute tiles.
+Control packets bypass the ring on a separate switchbox lane and go directly
+to each compute tile's `TileControl` port. This keeps slot/control traffic out
+of the data buffers while keeping `--bcast group|all` available for both
+planes.
+
 ## Terminology
 
 ### NPU

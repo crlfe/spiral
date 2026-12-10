@@ -395,9 +395,13 @@ def check(module) -> None:
     group_fills = text.count(f"pkt_id = {BCAST_CTRL_PACKET_ID}")
     all_fills = text.count(f"pkt_id = {BCAST_ALL_CTRL_PACKET_ID}")
     packet_flows = text.count("aie.packet_flow(")
+    memtile_bcast = sum(f"g{g}_mt_input_bcast_buf0" in text for g in range(groups))
 
     assert control_masters == groups * computes, (
         f"expected {groups * computes} TileControl mastersets, got {control_masters}"
+    )
+    assert memtile_bcast == groups, (
+        f"expected {groups} MemTile broadcast rings, got {memtile_bcast}"
     )
     assert group_fills >= groups, (
         f"expected at least {groups} per-group control fills, got {group_fills}"
@@ -408,7 +412,8 @@ def check(module) -> None:
     )
     print(
         f"PASS: {groups} per-group control routes, one global route, "
-        f"{control_masters} TileControl mastersets"
+        f"{control_masters} TileControl mastersets, "
+        f"{memtile_bcast} MemTile bcast rings"
     )
 
 

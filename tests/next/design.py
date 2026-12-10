@@ -68,6 +68,7 @@ type Ring = tuple[Slot, ...]
 
 
 class _MemTileRings(NamedTuple):
+    input_bcast: Ring
     input_split: Ring
     output: Ring
 
@@ -335,6 +336,14 @@ def _make_ring(name: str, tile: Tile, slots: int, words: int) -> Ring:
 
 def _make_mt_rings(name: str, tile: Tile, config: DesignConfig) -> _MemTileRings:
     return _MemTileRings(
+        # Broadcast is one object per turn, fanned out by the switchbox. The
+        # split and output rings stage one object per compute per turn.
+        input_bcast=_make_ring(
+            f"{name}_input_bcast",
+            tile,
+            RING_SLOTS,
+            config.input_bcast_words,
+        ),
         input_split=_make_ring(
             f"{name}_input_split",
             tile,
@@ -384,6 +393,19 @@ def _make_mt_dma(
     return TileDma(
         tile,
         channels=[
+            # Per-group and global data broadcasts arrive as packet streams
+            # from the shim, are staged in the MemTile bcast ring, then go to
+            # the compute tiles on the circuit-switched data lane.
+            DmaChannel(
+                direction=DMAChannelDir.S2MM,
+                channel=0,
+                bds=[_make_bd_fill(slot) for slot in rings.input_bcast],
+            ),
+            DmaChannel(
+                direction=DMAChannelDir.MM2S,
+                channel=0,
+                bds=[_make_bd_drain(slot) for slot in rings.input_bcast],
+            ),
             DmaChannel(
                 direction=DMAChannelDir.S2MM,
                 channel=flows.input_split_st_mt.endpoint(tile),

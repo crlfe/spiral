@@ -249,7 +249,12 @@ def make_pinned_routing(tiles, group_streams, global_streams):
         switchboxes.append(
             (
                 group.mt,
-                _mem_switchbox([local_data, global_data, local_ctrl, global_ctrl]),
+                _mem_switchbox(
+                    local_data,
+                    local_ctrl,
+                    global_data,
+                    global_ctrl,
+                ),
             )
         )
         routing_tiles.append(group.mt)
@@ -261,9 +266,7 @@ def make_pinned_routing(tiles, group_streams, global_streams):
                     _compute_switchbox(
                         ct.row,
                         last_row,
-                        local_data,
                         local_ctrl,
-                        global_data,
                         global_ctrl,
                     ),
                 )
@@ -273,29 +276,14 @@ def make_pinned_routing(tiles, group_streams, global_streams):
     return PinnedRouting(allocs, switchboxes, muxes, routing_tiles)
 
 
-def _masked_rule(packet_ids, selection):
-    mask = 0x1F
-    value = 0
-    for bit in range(5):
-        bits = {(pkt >> bit) & 1 for pkt in packet_ids}
-        if len(bits) == 1:
-            value |= bits.pop() << bit
-        else:
-            mask &= ~(1 << bit)
-    return mask, value, selection
-
-
 def _shim_switchbox(g, last_col, local_data, local_ctrl, global_data, global_ctrl):
     def build():
         data_v = amsel(0, 0)
         data_g = amsel(0, 1)
         ctrl_v = amsel(0, 2)
         ctrl_g = amsel(0, 3)
-        masterset(
-            WireBundle.North,
-            1,
-            [data_v, data_g, ctrl_v, ctrl_g],
-        )
+        masterset(WireBundle.North, 1, [data_v, data_g])
+        masterset(WireBundle.North, 0, [ctrl_v, ctrl_g])
         if g != last_col:
             masterset(WireBundle.East, 3, [data_g, ctrl_g])
         if g == 0:
@@ -330,35 +318,51 @@ def _shim_switchbox(g, last_col, local_data, local_ctrl, global_data, global_ctr
     return build
 
 
-def _mem_switchbox(packet_ids):
+def _mem_switchbox(local_data, local_ctrl, global_data, global_ctrl):
     def build():
-        a = amsel(0, 0)
-        masterset(WireBundle.North, 1, [a])
-        _emit_rules(WireBundle.South, 1, [_masked_rule(packet_ids, a)])
-
-    return build
-
-
-def _compute_switchbox(row, last_row, local_data, local_ctrl, global_data, global_ctrl):
-    def build():
-        data_v = amsel(0, 0)
-        data_g = amsel(0, 1)
-        ctrl_v = amsel(0, 2)
-        ctrl_g = amsel(0, 3)
-        masterset(WireBundle.DMA, 0, [data_v, data_g])
-        masterset(WireBundle.TileControl, 0, [ctrl_v, ctrl_g])
-        if row != last_row:
-            masterset(
-                WireBundle.North,
-                1,
-                [data_v, data_g, ctrl_v, ctrl_g],
-            )
+        data = amsel(0, 0)
+        ctrl = amsel(0, 1)
+        # Data lands in the MemTile bcast ring. Control bypasses the ring and
+        # continues north on its own lane.
+        masterset(WireBundle.DMA, 0, [data])
+        masterset(WireBundle.North, 0, [ctrl])
+        connect(WireBundle.DMA, 0, WireBundle.North, 1)
         _emit_rules(
             WireBundle.South,
             1,
             [
-                (0x1F, local_data, data_v),
-                (0x1F, global_data, data_g),
+                (0x1F, local_data, data),
+                (0x1F, global_data, data),
+            ],
+        )
+        _emit_rules(
+            WireBundle.South,
+            0,
+            [
+                (0x1F, local_ctrl, ctrl),
+                (0x1F, global_ctrl, ctrl),
+            ],
+        )
+
+    return build
+
+
+def _compute_switchbox(row, last_row, local_ctrl, global_ctrl):
+    def build():
+        ctrl_v = amsel(0, 0)
+        ctrl_g = amsel(0, 1)
+        # Broadcast data is a circuit-switched stream from the MemTile bcast
+        # ring; it is tapped into this tile's bcast ring and forwarded south.
+        connect(WireBundle.South, 1, WireBundle.DMA, 0)
+        if row != last_row:
+            connect(WireBundle.South, 1, WireBundle.North, 1)
+        masterset(WireBundle.TileControl, 0, [ctrl_v, ctrl_g])
+        if row != last_row:
+            masterset(WireBundle.North, 0, [ctrl_v, ctrl_g])
+        _emit_rules(
+            WireBundle.South,
+            0,
+            [
                 (0x1F, local_ctrl, ctrl_v),
                 (0x1F, global_ctrl, ctrl_g),
             ],
