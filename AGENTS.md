@@ -6,9 +6,7 @@ source-level cleverness.
 
 **Framing.** The NPU path exists for productive inference without the machine's
 fans ramping up. It is chosen for efficiency, not peak throughput. Do not reject
-a design only because it is slower than the CPU or iGPU, and never report a
-performance result without its temperature and fan context. Power is not
-measured; `Tctl` and fan RPM are the proxy.
+a design only because it is slower than the CPU or iGPU.
 
 **Time rule.** Never estimate an execution time by predicting or assuming the
 NPU clock. Cycles are clock-independent and remain the right kernel
