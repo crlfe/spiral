@@ -11,6 +11,7 @@ from aie.iron import (
     Acquire,
     Bd,
     Buffer,
+    CascadeFlow,
     DmaChannel,
     Flow,
     Lock,
@@ -267,6 +268,15 @@ class Design:
             for g in range(self.config.groups)
             for ct, rings in zip(self._tiles[g].cts, self._ct_rings[g])
         ]
+
+        # Cascade chains run east across groups, one chain per compute index.
+        for g in range(self.config.groups - 1):
+            for c in range(self.config.computes_per_group):
+                CascadeFlow(
+                    workers[g * self.config.computes_per_group + c],
+                    workers[(g + 1) * self.config.computes_per_group + c],
+                )
+
         return Program(self._device, rt, workers).resolve_program()
 
 

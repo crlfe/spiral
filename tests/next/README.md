@@ -17,6 +17,7 @@ a problem in the previous design.
 - `pinned.py`: pinned switchbox and shim routing for the broadcast tree.
 - `smoke.py`: dataflow smoke test; `--bcast group|all`.
 - `memory.py`: mmul-shaped transport bandwidth probe.
+- `chain.py`: runtime-configured east cascade chains.
 - `control.py`: control-route check; `--run` reprograms a compute-tile PM slot.
   `--mlir-route` and `--mlir-pm` emit the two module variants.
 
@@ -28,6 +29,14 @@ Control packets bypass the ring on a separate switchbox lane and go directly
 to each compute tile's `TileControl` port. This keeps slot/control traffic out
 of the data buffers while keeping `--bcast group|all` available for both
 planes.
+
+## Cascade chains
+
+East cascade edges connect group `g` to group `g+1` for each compute index.
+`chain.py` carries the per-group chain mode in the broadcast object, so the
+mask is runtime data rather than a compile-time choice. Chain ends write the
+sum; non-writers leave the output ring untouched and the runtime sequence
+drains only the writers.
 
 ## Terminology
 
