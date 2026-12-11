@@ -21,7 +21,8 @@ NPU attached.
   variants.
 - `chain.py`: runtime-configured east cascade chains.
 - `planner.py`: skeleton planner for packing matmuls into cascade chains;
-  compares padding and idle-tile costs across model inventories and tile sets.
+  compares padding, idle-tile, and buffer-rounded transport costs across model
+  inventories and tile sets.
 
 ## Examples
 
@@ -46,6 +47,7 @@ python tests/next/planner.py --model gemma4_26b_a4b_q4_0 --select
 python tests/next/planner.py --model gemma4_26b_a4b_q4_0 --pack
 python tests/next/planner.py --model gemma4_26b_a4b_q4_0 --pack --joint
 python tests/next/planner.py --model gemma4_26b_a4b_q4_0 --pack --scope resident
+python tests/next/planner.py --model gemma4_26b_a4b_q4_0 --pack --batches-per-call 64
 ```
 
 Each test inserts `src/next` on `sys.path` itself; no environment setup beyond

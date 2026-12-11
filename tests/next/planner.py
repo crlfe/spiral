@@ -18,21 +18,25 @@ Group model:
 - Independent matrices can occupy disjoint group grids. Idle whole groups only
   when there is no concurrent work to fill them.
 
-Outputs, once implemented:
+Outputs:
 
 - padded versus useful weight bytes;
 - row and column padding;
 - active and idle groups, and the split-channel count;
 - chain count/length, concurrent matrices, and serial batches;
-- a first-order transfer/dispatch estimate.
+- buffer-rounded broadcast, split and output transport bytes;
+- a first-order transfer/dispatch estimate. Batches are grouped into control
+  programs with ``--batches-per-call``; zero puts the whole plan in one call.
 
-TODO: fill in the model and tile tables from the target artifacts, then build
-the online heuristic and the slower reference/optimal planner.
+TODO: fill in the model and tile tables from the target artifacts, calibrate
+the placeholder bandwidth table, then build the online heuristic and the
+slower reference/optimal planner.
 """
 
 from __future__ import annotations
 
 import argparse
+import math
 from dataclasses import dataclass, field
 
 # The fixed design in src/next.
@@ -176,6 +180,51 @@ class GridCost:
         return round(self.grid.rows * self.grid.cols * bits / 8)
 
     @property
+    def rows_per_group(self) -> int:
+        """Padded reduction rows owned by one group in a chain."""
+        return self.padded_rows // self.grid.row_groups
+
+    @property
+    def split_objects_per_band(self) -> int:
+        bits = QUANT_BITS_PER_WEIGHT[self.matmul.quant]
+        weight_bytes = math.ceil(self.rows_per_group * COLUMN_TILE * bits / 8)
+        return ceil_div(weight_bytes, SPLIT_OBJECT_BYTES)
+
+    @property
+    def bcast_objects_per_band(self) -> int:
+        return ceil_div(self.rows_per_group * TOKEN_BYTES, BCAST_OBJECT_BYTES)
+
+    @property
+    def output_objects_per_band(self) -> int:
+        return ceil_div(COLUMN_TILE * TOKEN_BYTES, OUTPUT_OBJECT_BYTES)
+
+    @property
+    def split_bytes_per_copy(self) -> int:
+        objects = self.col_blocks * self.split_objects_per_band
+        objects += ring_pad(objects)
+        return self.grid.groups * COMPUTES_PER_GROUP * objects * SPLIT_OBJECT_BYTES
+
+    @property
+    def bcast_bytes_per_copy(self) -> int:
+        objects = self.col_blocks * self.bcast_objects_per_band
+        objects += ring_pad(objects)
+        return self.grid.groups * objects * BCAST_OBJECT_BYTES
+
+    @property
+    def output_bytes_per_copy(self) -> int:
+        objects = self.col_blocks * self.output_objects_per_band
+        objects += ring_pad(objects)
+        return self.grid.col_groups * COMPUTES_PER_GROUP * objects * OUTPUT_OBJECT_BYTES
+
+    @property
+    def transport_bytes_per_copy(self) -> int:
+        return (
+            self.split_bytes_per_copy
+            + self.bcast_bytes_per_copy
+            + self.output_bytes_per_copy
+        )
+
+    @property
     def copies_per_batch(self) -> int:
         """Copies of this matrix that fit in one 8-group batch."""
         return GROUPS // self.active_groups
@@ -185,6 +234,16 @@ class GridCost:
         """Approximate serial batches for count copies at the model's concurrency."""
         concurrent = min(self.matmul.active_count, self.copies_per_batch)
         return (self.matmul.resident_count + concurrent - 1) // concurrent
+
+
+def transport_share(cost: GridCost, unit_index: int) -> tuple[int, int, int]:
+    """Return one grid unit's share of its copy's transport bytes."""
+    parts = cost.grids_per_copy
+    return (
+        share(cost.bcast_bytes_per_copy, parts, unit_index),
+        share(cost.split_bytes_per_copy, parts, unit_index),
+        share(cost.output_bytes_per_copy, parts, unit_index),
+    )
 
 
 @dataclass
@@ -209,6 +268,13 @@ class PackedItem:
     group_mask: int
     chains: int
     weight_bytes: int
+    bcast_bytes: int
+    split_bytes: int
+    output_bytes: int
+
+    @property
+    def transport_bytes(self) -> int:
+        return self.bcast_bytes + self.split_bytes + self.output_bytes
 
 
 @dataclass(frozen=True)
@@ -240,6 +306,22 @@ class Batch:
     def weight_bytes(self) -> int:
         return sum(item.weight_bytes for item in self.items)
 
+    @property
+    def bcast_bytes(self) -> int:
+        return sum(item.bcast_bytes for item in self.items)
+
+    @property
+    def split_bytes(self) -> int:
+        return sum(item.split_bytes for item in self.items)
+
+    @property
+    def output_bytes(self) -> int:
+        return sum(item.output_bytes for item in self.items)
+
+    @property
+    def transport_bytes(self) -> int:
+        return self.bcast_bytes + self.split_bytes + self.output_bytes
+
 
 @dataclass
 class PlanMetrics:
@@ -258,8 +340,14 @@ class PlanMetrics:
     col_padding: int = 0
     concurrent_chains: int = 0
     serial_batches: int = 0
+    calls: int = 0
     bandwidth_gbps: float = 0.0
     weight_bytes: int = 0
+    bcast_bytes: int = 0
+    split_bytes: int = 0
+    output_bytes: int = 0
+    transport_bytes: int = 0
+    buffer_padding_bytes: int = 0
     transfer_us: float = 0.0
     dispatch_us: float = 0.0
     estimated_us: float = 0.0
@@ -360,6 +448,14 @@ QUANT_BITS_PER_WEIGHT = {
     "q6_k": 6.5625,
 }
 
+# Transport objects and one-token activation/output sizes. Keep these in sync
+# with the fixed Design buffers in src/next/design.py.
+TOKEN_BYTES = 2
+BCAST_OBJECT_BYTES = 1024
+SPLIT_OBJECT_BYTES = 4096
+OUTPUT_OBJECT_BYTES = 1024
+RING_SLOTS = 2
+
 # Placeholder cost constants. Replace with new-design measurements.
 DISPATCH_US = 70.0
 BANDWIDTH_GBPS = {
@@ -375,8 +471,22 @@ BANDWIDTH_GBPS = {
 
 
 def bandwidth_gbps(active_groups: int) -> float:
-    """Approximate split bandwidth for a batch's active group count."""
+    """Approximate transport bandwidth for a batch's active group count."""
     return BANDWIDTH_GBPS[active_groups]
+
+
+def ceil_div(value: int, divisor: int) -> int:
+    return -(-value // divisor)
+
+
+def ring_pad(objects: int) -> int:
+    """Objects needed to return a ring to slot 0 after ``objects`` turns."""
+    return (-objects) % RING_SLOTS
+
+
+def share(total: int, parts: int, index: int) -> int:
+    """Split ``total`` across ``parts`` with the remainder on the low indexes."""
+    return total // parts + (1 if index < total % parts else 0)
 
 
 def row_tiles(rows: int, tile_rows: int) -> int:
@@ -404,6 +514,7 @@ def allocate_grid(free_mask: int, row_groups: int, col_groups: int) -> int | Non
     Groups are numbered 0..7. A chain must occupy L contiguous groups, so one
     grid needs C disjoint runs of length L. Returns the reserved mask, or None.
     """
+
     def allocate(free: int, runs: int) -> int | None:
         if runs == 0:
             return 0
@@ -424,9 +535,7 @@ def grid_shape(row_groups: int, col_groups: int, tile: TileShape) -> GridShape:
     if row_groups < 1 or col_groups < 1:
         raise ValueError("grid dimensions must be positive")
     if row_groups * col_groups > GROUPS:
-        raise ValueError(
-            f"grid {row_groups}x{col_groups} exceeds {GROUPS} groups"
-        )
+        raise ValueError(f"grid {row_groups}x{col_groups} exceeds {GROUPS} groups")
     return GridShape(row_groups, col_groups, tile)
 
 
@@ -438,9 +547,7 @@ def grid_cost(
 ) -> GridCost:
     """Cost one L x C grid for one copy of a matrix."""
     if tile.quant != matmul.quant:
-        raise ValueError(
-            f"{matmul.name}: tile quant {tile.quant} != {matmul.quant}"
-        )
+        raise ValueError(f"{matmul.name}: tile quant {tile.quant} != {matmul.quant}")
     grid = grid_shape(row_groups, col_groups, tile)
     row_blocks = row_tiles(matmul.rows, grid.rows)
     col_blocks = col_tiles(matmul.cols, grid.cols)
@@ -480,8 +587,9 @@ class ScoreWeights:
 SCORE_WEIGHTS = ScoreWeights()
 
 
-def grid_score(cost: GridCost, weights: ScoreWeights = SCORE_WEIGHTS,
-               max_work: int = 1) -> float:
+def grid_score(
+    cost: GridCost, weights: ScoreWeights = SCORE_WEIGHTS, max_work: int = 1
+) -> float:
     """Score a candidate; lower is better.
 
     The score currently combines padded weight fraction, work-unit count
@@ -510,9 +618,7 @@ def top_grids(
     tiles = TILE_SHAPES.get(matmul.quant)
     if not tiles:
         raise ValueError(f"{matmul.name}: no tile shape for {matmul.quant}")
-    candidates = [
-        cost for tile in tiles for cost in grid_candidates(matmul, tile)
-    ]
+    candidates = [cost for tile in tiles for cost in grid_candidates(matmul, tile)]
     max_work = max(cost.grids_per_copy for cost in candidates)
     return tuple(
         sorted(
@@ -528,9 +634,7 @@ def top_grids(
     )
 
 
-def select_grid(
-    matmul: Matmul, weights: ScoreWeights = SCORE_WEIGHTS
-) -> GridCost:
+def select_grid(matmul: Matmul, weights: ScoreWeights = SCORE_WEIGHTS) -> GridCost:
     """Choose the best legal grid for one matrix with the simple score."""
     return top_grids(matmul, weights, 1)[0]
 
@@ -544,15 +648,21 @@ def pack_selected(
     model: Model,
     selected: tuple[GridCost, ...],
     scope: str = "active",
+    batches_per_call: int = 0,
 ) -> Plan:
     """Greedily pack selected grid units into 8-group batches.
 
     This treats each grid unit as independent work with an L*C group cost. It
     does not yet enforce actual group geometry or matrix dependencies; the
     active-copy limit is the only concurrency constraint.
+
+    ``batches_per_call`` groups consecutive batches into one control program.
+    Zero means one control program for the whole plan.
     """
     if scope not in ("active", "resident"):
         raise ValueError(f"unknown scope: {scope}")
+    if batches_per_call < 0:
+        raise ValueError("batches_per_call must be non-negative")
     remaining = [
         [cost.grids_per_copy]
         * (
@@ -568,9 +678,7 @@ def pack_selected(
         candidates = []
         for matrix_index, cost in enumerate(selected):
             active = [
-                copy
-                for copy, units in enumerate(remaining[matrix_index])
-                if units > 0
+                copy for copy, units in enumerate(remaining[matrix_index]) if units > 0
             ][: cost.matmul.active_count]
             for copy in active:
                 unit_index = cost.grids_per_copy - remaining[matrix_index][copy]
@@ -597,9 +705,7 @@ def pack_selected(
             )
             if mask is None:
                 continue
-            chosen.append(
-                [groups, cost, matrix_index, copy, unit_index, mask]
-            )
+            chosen.append([groups, cost, matrix_index, copy, unit_index, mask])
             free_mask &= ~mask
             remaining[matrix_index][copy] -= 1
 
@@ -621,9 +727,7 @@ def pack_selected(
                         cost.grid.col_groups,
                     )
                     if mask is not None:
-                        unit_index = (
-                            cost.grids_per_copy - remaining[matrix_index][copy]
-                        )
+                        unit_index = cost.grids_per_copy - remaining[matrix_index][copy]
                         chosen.append(
                             [
                                 groups,
@@ -639,19 +743,25 @@ def pack_selected(
                         progressed = True
                 index += 1
 
-        items = tuple(
-            PackedItem(
-                matmul=entry[1].matmul,
-                copy_index=entry[3],
-                unit_index=entry[4],
-                groups=entry[0],
-                group_mask=entry[5],
-                chains=entry[1].chains,
-                weight_bytes=entry[1].unit_weight_bytes,
+        items = []
+        for entry in chosen:
+            cost = entry[1]
+            bcast_bytes, split_bytes, output_bytes = transport_share(cost, entry[4])
+            items.append(
+                PackedItem(
+                    matmul=cost.matmul,
+                    copy_index=entry[3],
+                    unit_index=entry[4],
+                    groups=entry[0],
+                    group_mask=entry[5],
+                    chains=cost.chains,
+                    weight_bytes=cost.unit_weight_bytes,
+                    bcast_bytes=bcast_bytes,
+                    split_bytes=split_bytes,
+                    output_bytes=output_bytes,
+                )
             )
-            for entry in chosen
-        )
-        batches.append(Batch(items))
+        batches.append(Batch(tuple(items)))
 
     used_slots = sum(batch.groups_used for batch in batches)
     idle_slots = sum(batch.idle_groups for batch in batches)
@@ -666,11 +776,22 @@ def pack_selected(
         for cost in selected
     )
     weight_bytes = sum(batch.weight_bytes for batch in batches)
+    bcast_bytes = sum(batch.bcast_bytes for batch in batches)
+    split_bytes = sum(batch.split_bytes for batch in batches)
+    output_bytes = sum(batch.output_bytes for batch in batches)
+    transport_bytes = bcast_bytes + split_bytes + output_bytes
     transfer_us = sum(
-        batch.weight_bytes / (bandwidth_gbps(batch.groups_used) * 1e3)
+        batch.transport_bytes / (bandwidth_gbps(batch.groups_used) * 1e3)
         for batch in batches
     )
-    dispatch_us = DISPATCH_US * len(batches)
+    calls = (
+        0
+        if not batches
+        else 1
+        if batches_per_call == 0
+        else ceil_div(len(batches), batches_per_call)
+    )
+    dispatch_us = DISPATCH_US * calls
     metrics = PlanMetrics(
         useful_weight_bytes=useful_bytes,
         padded_weight_bytes=padded_bytes,
@@ -701,8 +822,14 @@ def pack_selected(
         ),
         concurrent_chains=max((batch.chains for batch in batches), default=0),
         serial_batches=len(batches),
-        bandwidth_gbps=weight_bytes / (transfer_us * 1e3) if transfer_us else 0.0,
+        calls=calls,
+        bandwidth_gbps=(transport_bytes / (transfer_us * 1e3) if transfer_us else 0.0),
         weight_bytes=weight_bytes,
+        bcast_bytes=bcast_bytes,
+        split_bytes=split_bytes,
+        output_bytes=output_bytes,
+        transport_bytes=transport_bytes,
+        buffer_padding_bytes=max(0, split_bytes - weight_bytes),
         transfer_us=transfer_us,
         dispatch_us=dispatch_us,
         estimated_us=transfer_us + dispatch_us,
@@ -712,9 +839,7 @@ def pack_selected(
         algorithm="pack",
         scope=scope,
         selected=selected,
-        assignments=[
-            Assignment(cost.matmul, cost.grid, 0) for cost in selected
-        ],
+        assignments=[Assignment(cost.matmul, cost.grid, 0) for cost in selected],
         batches=batches,
         metrics=metrics,
     )
@@ -724,9 +849,15 @@ def pack_model(
     model: Model,
     weights: ScoreWeights = SCORE_WEIGHTS,
     scope: str = "active",
+    batches_per_call: int = 0,
 ) -> Plan:
     """Select one grid per matrix, then pack it."""
-    return pack_selected(model, select_model(model, weights), scope)
+    return pack_selected(
+        model,
+        select_model(model, weights),
+        scope,
+        batches_per_call,
+    )
 
 
 def plan_joint(
@@ -735,6 +866,7 @@ def plan_joint(
     scope: str = "active",
     top_k: int = 10,
     passes: int = 2,
+    batches_per_call: int = 0,
 ) -> Plan:
     """Coordinate-descend over the top grid candidates per matrix.
 
@@ -742,11 +874,9 @@ def plan_joint(
     candidates while the others stay fixed, and the best estimated-time plan
     wins.
     """
-    candidates = [
-        top_grids(matmul, weights, top_k) for matmul in model.matmuls
-    ]
+    candidates = [top_grids(matmul, weights, top_k) for matmul in model.matmuls]
     chosen = [options[0] for options in candidates]
-    best = pack_selected(model, tuple(chosen), scope)
+    best = pack_selected(model, tuple(chosen), scope, batches_per_call)
     for _ in range(passes):
         improved = False
         for index, options in enumerate(candidates):
@@ -756,11 +886,8 @@ def plan_joint(
                     continue
                 trial = list(chosen)
                 trial[index] = candidate
-                plan = pack_selected(model, tuple(trial), scope)
-                if (
-                    plan.metrics.estimated_us
-                    < best.metrics.estimated_us
-                ):
+                plan = pack_selected(model, tuple(trial), scope, batches_per_call)
+                if plan.metrics.estimated_us < best.metrics.estimated_us:
                     best = plan
                     chosen = trial
                     improved = True
@@ -776,21 +903,25 @@ def print_packing(
     scope: str = "active",
     joint: bool = False,
     top_k: int = 10,
+    batches_per_call: int = 0,
 ) -> None:
     """Print the selected grids and the resulting batch summary."""
     plan = (
-        plan_joint(model, weights, scope, top_k)
+        plan_joint(
+            model,
+            weights,
+            scope,
+            top_k,
+            batches_per_call=batches_per_call,
+        )
         if joint
-        else pack_model(model, weights, scope)
+        else pack_model(model, weights, scope, batches_per_call)
     )
     print_selected(model, plan.selected)
     m = plan.metrics
+    print(f"\npacking: {model.name} scope={plan.scope} algorithm={plan.algorithm}")
     print(
-        f"\npacking: {model.name} scope={plan.scope} "
-        f"algorithm={plan.algorithm}"
-    )
-    print(
-        f"  batches={m.serial_batches} units={m.grid_units} "
+        f"  batches={m.serial_batches} calls={m.calls} units={m.grid_units} "
         f"used_group_slots={m.compute_tiles_used // COMPUTES_PER_GROUP} "
         f"idle_group_slots={m.idle_groups} "
         f"idle_tiles={m.idle_compute_tiles}"
@@ -800,13 +931,18 @@ def print_packing(
         f"max_concurrent_chains={m.concurrent_chains} "
         f"row_padding={m.row_padding} col_padding={m.col_padding}"
     )
-    padding_pct = 100 * (
-        1 - m.useful_weight_bytes / m.padded_weight_bytes
-    )
+    padding_pct = 100 * (1 - m.useful_weight_bytes / m.padded_weight_bytes)
     print(
         f"  resident={m.padded_weight_bytes / 1e6:.1f} MB "
         f"padding={padding_pct:.2f}% "
-        f"scheduled={m.weight_bytes / 1e6:.1f} MB"
+        f"scheduled_weights={m.weight_bytes / 1e6:.1f} MB"
+    )
+    print(
+        f"  transport={m.transport_bytes / 1e6:.1f} MB "
+        f"(bcast={m.bcast_bytes / 1e6:.1f}, "
+        f"split={m.split_bytes / 1e6:.1f}, "
+        f"output={m.output_bytes / 1e6:.1f}) "
+        f"buffer_pad={m.buffer_padding_bytes / 1e6:.1f} MB"
     )
     print(
         f"  transfer={m.transfer_us / 1e3:.2f} ms "
@@ -980,6 +1116,15 @@ def main(argv=None) -> int:
         help="candidate grids per matrix for --joint (default: 10)",
     )
     parser.add_argument(
+        "--batches-per-call",
+        type=int,
+        default=0,
+        help=(
+            "batches grouped into one control program; "
+            "0 puts all batches in one call (default: 0)"
+        ),
+    )
+    parser.add_argument(
         "--algorithm",
         choices=("online", "optimal"),
         default="online",
@@ -989,6 +1134,8 @@ def main(argv=None) -> int:
 
     if args.top_k < 1:
         parser.error("--top-k must be positive")
+    if args.batches_per_call < 0:
+        parser.error("--batches-per-call must be non-negative")
 
     if args.list_tiles:
         for quant, shapes in TILE_SHAPES.items():
@@ -1010,7 +1157,11 @@ def main(argv=None) -> int:
         print_selected(model)
     if args.pack:
         print_packing(
-            model, scope=args.scope, joint=args.joint, top_k=args.top_k
+            model,
+            scope=args.scope,
+            joint=args.joint,
+            top_k=args.top_k,
+            batches_per_call=args.batches_per_call,
         )
     print(f"planner={args.algorithm}: TODO")
     return 0
