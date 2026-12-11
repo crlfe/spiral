@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
 
 import numpy as np
 from aie import iron
@@ -28,7 +29,18 @@ from aie.helpers.taplib import TensorAccessPattern
 from aie.ir import IntegerType
 from aie.iron import DispatchTime
 from aie.iron.controlflow import if_
-from design import RING_SLOTS, ComputeContext, ControlContext, Design, DesignConfig
+
+SRC_NEXT = Path(__file__).resolve().parents[2] / "src" / "next"
+if str(SRC_NEXT) not in sys.path:
+    sys.path.insert(0, str(SRC_NEXT))
+
+from design import (
+    RING_SLOTS,
+    ComputeContext,
+    ControlContext,
+    Design,
+    DesignConfig,
+)
 
 CONFIG = DesignConfig(
     input_bcast_bytes=64,

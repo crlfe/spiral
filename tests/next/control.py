@@ -41,6 +41,11 @@ import numpy as np
 from aie import iron
 from aie.helpers.taplib import TensorAccessPattern
 from aie.utils import config as aie_config
+
+SRC_NEXT = Path(__file__).resolve().parents[2] / "src" / "next"
+if str(SRC_NEXT) not in sys.path:
+    sys.path.insert(0, str(SRC_NEXT))
+
 from design import (
     BCAST_ALL_CTRL_PACKET_ID,
     BCAST_CTRL_PACKET_ID,

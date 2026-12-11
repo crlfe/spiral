@@ -29,6 +29,11 @@ from aie import iron
 from aie.helpers.taplib import TensorAccessPattern
 from aie.iron.controlflow import range_
 from aie.utils.benchmark import run_iters
+
+SRC_NEXT = Path(__file__).resolve().parents[2] / "src" / "next"
+if str(SRC_NEXT) not in sys.path:
+    sys.path.insert(0, str(SRC_NEXT))
+
 from design import (
     RING_SLOTS,
     ComputeContext,
