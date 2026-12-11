@@ -2,6 +2,7 @@
 
 from collections.abc import Iterator
 from dataclasses import dataclass
+from functools import partial
 from typing import NamedTuple
 
 import numpy as np
@@ -206,6 +207,12 @@ class Design:
         ]
 
     def build(self, control_fn, control_args, compute_fn, compute_args) -> Module:
+        """Build the fixed design.
+
+        ``compute_fn`` is either one callable shared by every group or a
+        sequence of one callable per group, so chain writers and forwarders can
+        run different bodies.
+        """
         group_streams, global_streams = _make_pinned_streams(self.config)
         routing = make_pinned_routing(self._tiles, group_streams, global_streams)
         control_ctx = ControlContext(
@@ -246,14 +253,24 @@ class Design:
                     )
                 )
 
-        def compute_body(*args, _compute=compute_fn):
+        if callable(compute_fn):
+            compute_fns = (compute_fn,) * self.config.groups
+        else:
+            compute_fns = tuple(compute_fn)
+            if len(compute_fns) != self.config.groups:
+                raise ValueError(
+                    f"expected {self.config.groups} group compute functions, "
+                    f"got {len(compute_fns)}"
+                )
+
+        def compute_body(*args, _compute):
             # The routing object rides last in fn_args so IRON resolves it at
             # device scope; the worker body itself ignores it.
             return _compute(*args[:-1])
 
         workers = [
             Worker(
-                compute_body,
+                partial(compute_body, _compute=compute_fns[g]),
                 [
                     ComputeContext(
                         input_bcast=rings.input_bcast,

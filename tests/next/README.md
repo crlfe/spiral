@@ -12,9 +12,10 @@ NPU attached.
   `--bcast group|all`.
 - `memory.py`: mmul-shaped transport bandwidth probe.
 - `mmul.py`: simulate a list of mmul operations through the data flow with a
-  trivial ring-cycling kernel; `--op` adds shapes, `--bcast group|all`,
-  `--reps N` repeats the control program per call, and the report includes
-  `run_iters` timing plus total and logical-weight bandwidth.
+  trivial ring-cycling kernel; `--op [NAME:]ROWSxCOLS:QUANT[:LxC]` adds
+  shapes and grid geometry, `--bcast group|all`, `--reps N` repeats the
+  control program per call, and the report includes `run_iters` timing plus
+  total and logical-weight bandwidth.
 - `control.py`: pinned control-route check; `--run` reprograms a compute-tile
   program-memory slot. `--mlir-route` and `--mlir-pm` emit the two module
   variants.
@@ -30,6 +31,8 @@ python tests/next/smoke.py --bcast all
 python tests/next/memory.py
 python tests/next/mmul.py
 python tests/next/mmul.py --op gate:1536x12288:q4_0 --op down:12288x1536:q4_0
+python tests/next/mmul.py --op ffn_gate:2816x2112:q4_0:4x2
+python tests/next/mmul.py --op ffn_down:704x2816:q4_0:1x4
 python tests/next/mmul.py --bcast all
 python tests/next/mmul.py --reps 2
 python tests/next/control.py --run
