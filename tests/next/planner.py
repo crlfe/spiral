@@ -120,6 +120,56 @@ class GridShape:
         return self.col_groups * COMPUTES_PER_GROUP
 
 
+@dataclass(frozen=True)
+class GridCost:
+    """One candidate grid cost, before a matrix is placed.
+
+    This is the per-copy cost of using an L x C grid. Multiplicity and
+    concurrency are applied by the planner after it chooses candidates.
+    """
+
+    matmul: Matmul
+    grid: GridShape
+    row_blocks: int
+    col_blocks: int
+    padded_rows: int
+    padded_cols: int
+
+    @property
+    def active_groups(self) -> int:
+        return self.grid.groups
+
+    @property
+    def chains(self) -> int:
+        return self.grid.chains
+
+    @property
+    def grids_per_copy(self) -> int:
+        return self.row_blocks * self.col_blocks
+
+    @property
+    def row_padding(self) -> int:
+        return self.padded_rows - self.matmul.rows
+
+    @property
+    def col_padding(self) -> int:
+        return self.padded_cols - self.matmul.cols
+
+    @property
+    def useful_weight_elems(self) -> int:
+        return self.matmul.rows * self.matmul.cols
+
+    @property
+    def padded_weight_elems(self) -> int:
+        return self.padded_rows * self.padded_cols
+
+    @property
+    def padding_fraction(self) -> float:
+        if self.padded_weight_elems == 0:
+            return 0.0
+        return 1.0 - self.useful_weight_elems / self.padded_weight_elems
+
+
 @dataclass
 class Assignment:
     """One planned matrix placement."""
@@ -261,6 +311,59 @@ def grid_shape(row_groups: int, col_groups: int, tile: TileShape) -> GridShape:
     return GridShape(row_groups, col_groups, tile)
 
 
+def grid_cost(
+    matmul: Matmul,
+    tile: TileShape,
+    row_groups: int,
+    col_groups: int,
+) -> GridCost:
+    """Cost one L x C grid for one copy of a matrix."""
+    if tile.quant != matmul.quant:
+        raise ValueError(
+            f"{matmul.name}: tile quant {tile.quant} != {matmul.quant}"
+        )
+    grid = grid_shape(row_groups, col_groups, tile)
+    row_blocks = row_tiles(matmul.rows, grid.rows)
+    col_blocks = col_tiles(matmul.cols, grid.cols)
+    return GridCost(
+        matmul=matmul,
+        grid=grid,
+        row_blocks=row_blocks,
+        col_blocks=col_blocks,
+        padded_rows=row_blocks * grid.rows,
+        padded_cols=col_blocks * grid.cols,
+    )
+
+
+def grid_candidates(matmul: Matmul, tile: TileShape) -> tuple[GridCost, ...]:
+    """Enumerate all legal L x C grids for one matrix and tile."""
+    candidates = []
+    for row_groups in range(1, GROUPS + 1):
+        for col_groups in range(1, GROUPS // row_groups + 1):
+            candidates.append(grid_cost(matmul, tile, row_groups, col_groups))
+    return tuple(candidates)
+
+
+def print_grid_candidates(model: Model) -> None:
+    """Print the candidate grid table for a model."""
+    for matmul in model.matmuls:
+        tiles = TILE_SHAPES.get(matmul.quant)
+        if tiles is None:
+            print(f"{matmul.name}: no tile shape for {matmul.quant}")
+            continue
+        print(f"\n{matmul.name} ({matmul.rows}x{matmul.cols} {matmul.quant})")
+        print("  L  C  groups    rows    cols   rpad   cpad  chains  grids")
+        for tile in tiles:
+            for cost in grid_candidates(matmul, tile):
+                print(
+                    f"  {cost.grid.row_groups:2d} {cost.grid.col_groups:2d} "
+                    f"{cost.active_groups:6d} "
+                    f"{cost.padded_rows:7d} {cost.padded_cols:7d} "
+                    f"{cost.row_padding:6d} {cost.col_padding:6d} "
+                    f"{cost.chains:7d} {cost.grids_per_copy:6d}"
+                )
+
+
 # Bandwidth is a function of active groups, not active chains. Four chains of
 # length 8 and 32 chains of length 1 both use all eight split-input channels.
 # TODO: replace with measured values for the new design. Starting estimates:
@@ -339,6 +442,11 @@ def main(argv=None) -> int:
         help="print one model's inventory; planning is TODO",
     )
     parser.add_argument(
+        "--grids",
+        action="store_true",
+        help="print candidate grid costs for the selected model",
+    )
+    parser.add_argument(
         "--algorithm",
         choices=("online", "optimal"),
         default="online",
@@ -360,6 +468,8 @@ def main(argv=None) -> int:
 
     model = MODEL_BY_NAME[args.model]
     print_model(model)
+    if args.grids:
+        print_grid_candidates(model)
     print(f"planner={args.algorithm}: TODO")
     return 0
 

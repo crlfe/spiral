@@ -30,6 +30,7 @@ python tests/next/chain.py
 python tests/next/chain.py --mask 0x2A
 python tests/next/planner.py --list-models
 python tests/next/planner.py --list-tiles
+python tests/next/planner.py --model gemma4_26b_a4b_q4_0 --grids
 ```
 
 Each test inserts `src/next` on `sys.path` itself; no environment setup beyond
