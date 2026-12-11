@@ -15,6 +15,8 @@ NPU attached.
   program-memory slot. `--mlir-route` and `--mlir-pm` emit the two module
   variants.
 - `chain.py`: runtime-configured east cascade chains.
+- `planner.py`: skeleton planner for packing matmuls into cascade chains;
+  compares padding and idle-tile costs across model inventories and tile sets.
 
 ## Examples
 
@@ -26,6 +28,8 @@ python tests/next/control.py --run
 python tests/next/control.py --run --bcast all
 python tests/next/chain.py
 python tests/next/chain.py --mask 0x2A
+python tests/next/planner.py --list-models
+python tests/next/planner.py --list-tiles
 ```
 
 Each test inserts `src/next` on `sys.path` itself; no environment setup beyond
