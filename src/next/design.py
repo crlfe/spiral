@@ -89,6 +89,7 @@ class DesignConfig:
     input_bcast_bytes: int = 1 * 1024
     input_split_bytes: int = 4 * 1024
     output_bytes: int = 1 * 1024
+    accum_bytes: int = 0
 
     def __post_init__(self):
         if self.groups < 1:
@@ -104,6 +105,10 @@ class DesignConfig:
             "output_bytes",
         ):
             self._assert_positive_multiple(name, 64)
+        if self.accum_bytes < 0 or self.accum_bytes % 64:
+            raise ValueError(
+                f"accum_bytes={self.accum_bytes} must be zero or a multiple of 64"
+            )
 
     def _assert_positive_multiple(self, name: str, align: int):
         value = getattr(self, name)
@@ -152,6 +157,7 @@ class ComputeContext(NamedTuple):
     input_bcast: Ring
     input_split: Ring
     output: Ring
+    accum: Buffer | None
 
 
 def _make_pinned_streams(config: DesignConfig):
@@ -201,6 +207,15 @@ class Design:
         self._ct_rings = [
             [
                 _make_ct_rings(f"g{g}_ct{c}", self._tiles[g].cts[c], config)
+                for c in range(self.config.computes_per_group)
+            ]
+            for g in range(self.config.groups)
+        ]
+        self._ct_accums = [
+            [
+                _make_accum(f"g{g}_ct{c}_accum", self._tiles[g].cts[c], config)
+                if config.accum_bytes
+                else None
                 for c in range(self.config.computes_per_group)
             ]
             for g in range(self.config.groups)
@@ -276,6 +291,7 @@ class Design:
                         input_bcast=rings.input_bcast,
                         input_split=rings.input_split,
                         output=rings.output,
+                        accum=self._ct_accums[g][c],
                     ),
                     *compute_args,
                     routing,
@@ -283,7 +299,7 @@ class Design:
                 tile=ct,
             )
             for g in range(self.config.groups)
-            for ct, rings in zip(self._tiles[g].cts, self._ct_rings[g])
+            for c, (ct, rings) in enumerate(zip(self._tiles[g].cts, self._ct_rings[g]))
         ]
 
         # Cascade chains run east across groups, one chain per compute index.
@@ -395,6 +411,14 @@ def _make_ct_rings(name: str, tile: Tile, config: DesignConfig) -> _ComputeTileR
             f"{name}_input_split", tile, RING_SLOTS, config.input_split_words
         ),
         output=_make_ring(f"{name}_output", tile, RING_SLOTS, config.output_words),
+    )
+
+
+def _make_accum(name: str, tile: Tile, config: DesignConfig) -> Buffer:
+    return Buffer(
+        type=np.ndarray[(config.accum_bytes // 4,), np.dtype[np.float32]],
+        tile=tile,
+        name=name,
     )
 
 

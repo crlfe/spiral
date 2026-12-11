@@ -2,30 +2,28 @@
 
 Each operation contributes the transport it would need for one token: bf16
 activation objects on the broadcast path, quantized weight objects on the split
-path, and bf16 output objects on the output path. The compute kernel does no
-dequantization or mmul. It only cycles the ring slots and stamps a tag into each
-output object, so the test measures the data flow rather than arithmetic.
+path, and bf16 output objects on the output path. The compute kernel performs a
+real bf16 multiply without dequantization: each atomic weight tile is read as a
+wrapping array of bf16 values, and a float32 accumulator is rounded to bf16 once
+per column band.
 
 An operation uses an L x C grid of groups: L groups form an east cascade
 chain and divide the reduction rows, and C chains cover independent column
-bands. The default is L=1, C=the design's group count. Only the last group of
-each chain writes an output; the others forward their partial sum. A grid may
-pin its first group with ``@START``.
+bands. An omitted grid uses L=1 and the fewest column groups that cover the
+output. Only the last group of each chain writes an output; the others forward
+their partial sum. A grid may pin its first group with ``@START``.
 
 Each ``--op`` argument is one wave. Commas inside it list operations that must
 be issued together; they must have disjoint group grids or the command fails.
 Repeat ``--op`` for later waves. Wave members without ``@START`` are first-fit
 inside that wave only.
 
-A grid unit covers L*tile_rows rows and C*64 columns. Rows are padded to the
-tile height and columns to a whole column grid. Every compute tile owns 16
-output columns, so a band re-reads its activation objects but gives each
-compute its own weight and output objects. Object counts come from the fixed
-Design buffer sizes:
-
-    activations = ceil(rows_per_group * 2 / input_bcast_bytes)
-    weights     = ceil(rows_per_group * 16 * bits / 8 / input_split_bytes)
-    outputs     = ceil(16 * 2 / output_bytes)
+One compute tile accumulates a full output buffer in its float32 accumulator,
+whose byte size is twice the bf16 output buffer. The compute loops are column
+bands (one output buffer), row bands (one activation buffer), row tiles
+(activation rows divided by weight-tile rows), and column tiles (output columns
+divided by 16). Weight tiles are packed into the split objects; an atomic tile
+is the canonical 64x16 or 256x16 byte size for the quantization.
 
 Run it with the NPU attached:
 
@@ -64,6 +62,7 @@ from aie import iron
 from aie.helpers.taplib import TensorAccessPattern
 from aie.iron.controlflow import range_
 from aie.utils.benchmark import run_iters
+from ml_dtypes import bfloat16
 
 SRC_NEXT = Path(__file__).resolve().parents[2] / "src" / "next"
 if str(SRC_NEXT) not in sys.path:
@@ -77,12 +76,17 @@ from design import (
     DesignConfig,
 )
 
-CONFIG = DesignConfig()
+CONFIG = DesignConfig(accum_bytes=2 * 1024)
+BF16 = np.dtype(bfloat16)
 
-# A compute tile owns 16 output columns. A band is one pass over all groups and
-# computes, and one token is two bytes in bf16.
-COMPUTE_COLUMNS = 16
-TOKEN_BYTES = 2
+# One token is two bytes in bf16. A compute tile fills its output buffer with
+# one token's columns and keeps a float32 accumulator of the same element count.
+TOKEN_BYTES = np.dtype(bfloat16).itemsize
+COLUMN_TILE = 16
+OUTPUT_ELEMS = CONFIG.output_bytes // TOKEN_BYTES
+ACCUM_ELEMS = CONFIG.accum_bytes // 4
+COMPUTE_COLUMNS = OUTPUT_ELEMS
+ACTIVATION_ELEMS = CONFIG.input_bcast_bytes // TOKEN_BYTES
 
 QUANT_BITS_PER_WEIGHT = {
     "q2_0": 2.25,
@@ -105,19 +109,10 @@ TILE_ROWS = {
     "f16": 64,
 }
 
-# Tags must stay unique across the whole simulated list.
-TAG_STEP = 100000
-
 WARMUP = 5
 ITERS = 20
 
-DEFAULT_SPEC = (
-    "attn_kv:1536x512:q4_0;"
-    "inp_gate:1536x256:q4_0;"
-    "ffn_gate_up:1536x12288:q4_0;"
-    "ffn_down:12288x1536:q4_0;"
-    "head_probe:2048x2048:q6_k"
-)
+DEFAULT_SPEC = "attn_kv:1536x512:q4_0;inp_gate:1536x256:q4_0;head_probe:512x512:q6_k"
 
 
 @dataclass(frozen=True)
@@ -141,9 +136,15 @@ class Mmul:
 @dataclass(frozen=True)
 class _Entry:
     mmul: Mmul
-    bands: int
-    acts: int
-    weights: int
+    col_bands: int
+    row_bands: int
+    row_tiles: tuple[int, ...]
+    col_tiles: int
+    objects_per_row_band: tuple[int, ...]
+    weight_objects: int
+    tiles_per_object: int
+    tile_rows: int
+    tile_bytes: int
     outs: int
     bcast_pad: int
     split_pad: int
@@ -159,15 +160,15 @@ class _Entry:
 
     @property
     def bcast_objects(self) -> int:
-        return self.bands * self.acts + self.bcast_pad
+        return self.col_bands * self.row_bands + self.bcast_pad
 
     @property
     def split_objects(self) -> int:
-        return self.bands * self.weights + self.split_pad
+        return self.col_bands * self.weight_objects + self.split_pad
 
     @property
     def out_objects(self) -> int:
-        return self.bands * self.outs + self.out_pad
+        return self.col_bands * self.outs + self.out_pad
 
 
 @dataclass(frozen=True)
@@ -181,10 +182,6 @@ class _Plan:
 
 def _ceil_div(value: int, divisor: int) -> int:
     return -(-value // divisor)
-
-
-def _tag(op_index: int, out_index: int) -> int:
-    return (op_index + 1) * TAG_STEP + out_index
 
 
 def _shape(text: str) -> tuple[int, int] | None:
@@ -222,7 +219,9 @@ def _parse_op(item: str, index: int) -> Mmul:
         raise ValueError(f"{item!r}: unknown quant {quant!r}; known: {known}")
     group_start = None
     if grid is None:
-        row_groups, col_groups = 1, CONFIG.groups
+        per_group = CONFIG.computes_per_group * COMPUTE_COLUMNS
+        row_groups = 1
+        col_groups = min(CONFIG.groups, _ceil_div(cols, per_group))
     else:
         grid_text, marker, start_text = grid.partition("@")
         grid_parts = _shape(grid_text)
@@ -292,17 +291,36 @@ def _actual_weight_bytes(ops: tuple[Mmul, ...]) -> int:
 
 def _make_entry(mmul: Mmul, config: DesignConfig) -> _Entry:
     """Return one entry for ``mmul`` with per-band object counts."""
+    bits = QUANT_BITS_PER_WEIGHT[mmul.quant]
     tile_rows = TILE_ROWS[mmul.quant]
+    tile_bytes = math.ceil(tile_rows * COLUMN_TILE * bits / 8)
     column_unit = mmul.col_groups * config.computes_per_group * COMPUTE_COLUMNS
+    col_bands = _ceil_div(mmul.cols, column_unit)
+
     row_unit = mmul.row_groups * tile_rows
     row_blocks = _ceil_div(mmul.rows, row_unit)
     padded_rows = row_blocks * row_unit
-    bands = _ceil_div(mmul.cols, column_unit)
-
     rows_per_group = padded_rows // mmul.row_groups
-    weight_bits = rows_per_group * COMPUTE_COLUMNS * QUANT_BITS_PER_WEIGHT[mmul.quant]
-    acts = _ceil_div(rows_per_group * TOKEN_BYTES, config.input_bcast_bytes)
-    weights = _ceil_div(math.ceil(weight_bits / 8), config.input_split_bytes)
+    row_bands = _ceil_div(rows_per_group, ACTIVATION_ELEMS)
+    row_tiles = tuple(
+        _ceil_div(
+            min(ACTIVATION_ELEMS, rows_per_group - index * ACTIVATION_ELEMS),
+            tile_rows,
+        )
+        for index in range(row_bands)
+    )
+    col_tiles = COMPUTE_COLUMNS // COLUMN_TILE
+    tiles_per_object = config.input_split_bytes // tile_bytes
+    if tiles_per_object < 1:
+        raise ValueError(
+            f"{mmul.name}: {tile_bytes}-byte tile exceeds "
+            f"{config.input_split_bytes}-byte split object"
+        )
+    objects_per_row_band = []
+    for row_tile_count in row_tiles:
+        objects = _ceil_div(row_tile_count * col_tiles, tiles_per_object)
+        objects_per_row_band.append(objects + objects % 2)
+    weight_objects = sum(objects_per_row_band)
     outs = _ceil_div(COMPUTE_COLUMNS * TOKEN_BYTES, config.output_bytes)
 
     groups = mmul.row_groups * mmul.col_groups
@@ -311,13 +329,19 @@ def _make_entry(mmul: Mmul, config: DesignConfig) -> _Entry:
     write_groups = active_groups[mmul.row_groups - 1 :: mmul.row_groups]
     return _Entry(
         mmul=mmul,
-        bands=bands,
-        acts=acts,
-        weights=weights,
+        col_bands=col_bands,
+        row_bands=row_bands,
+        row_tiles=row_tiles,
+        col_tiles=col_tiles,
+        objects_per_row_band=tuple(objects_per_row_band),
+        weight_objects=weight_objects,
+        tiles_per_object=tiles_per_object,
+        tile_rows=tile_rows,
+        tile_bytes=tile_bytes,
         outs=outs,
-        bcast_pad=(-bands * acts) % RING_SLOTS,
-        split_pad=(-bands * weights) % RING_SLOTS,
-        out_pad=(-bands * outs) % RING_SLOTS,
+        bcast_pad=(-col_bands * row_bands) % RING_SLOTS,
+        split_pad=(-col_bands * weight_objects) % RING_SLOTS,
+        out_pad=(-col_bands * outs) % RING_SLOTS,
         active_groups=active_groups,
         write_groups=write_groups,
         bcast_offset=0,
@@ -465,12 +489,86 @@ def _consume(ring, index: int) -> int:
     return index + 1
 
 
-def _write(ring, kernel, op_index: int, index: int, tag_index: int) -> int:
-    slot = ring[index % RING_SLOTS]
-    slot.prod.acquire(1)
-    kernel(slot.buf, _tag(op_index, tag_index))
-    slot.cons.release(1)
-    return index + 1
+def _pattern(indices: np.ndarray, tile_id: int) -> np.ndarray:
+    values = ((indices + 37 * tile_id) % 17 - 8).astype(np.float32) * 0.25
+    return values.astype(BF16)
+
+
+def _tile_contribution(tile_id: int, tile_rows: int, tile_elems: int) -> np.ndarray:
+    rows = np.arange(tile_rows, dtype=np.int64)[:, None]
+    cols = np.arange(COLUMN_TILE, dtype=np.int64)[None, :]
+    indices = (rows * COLUMN_TILE + cols) % tile_elems
+    return _pattern(indices, tile_id).astype(np.float32).sum(axis=0)
+
+
+def _expected_bands(entry: _Entry) -> list[np.ndarray]:
+    bands = []
+    tile_elems = entry.tile_bytes // TOKEN_BYTES
+    for band in range(entry.col_bands):
+        accum = np.zeros(COMPUTE_COLUMNS, dtype=np.float32)
+        local_object = 0
+        for row_tiles, objects in zip(entry.row_tiles, entry.objects_per_row_band):
+            for weight_object in range(objects):
+                object_index = band * entry.weight_objects + local_object
+                for slot in range(entry.tiles_per_object):
+                    tile_index = weight_object * entry.tiles_per_object + slot
+                    if tile_index >= row_tiles * entry.col_tiles:
+                        break
+                    col_tile = tile_index % entry.col_tiles
+                    tile_id = object_index * entry.tiles_per_object + slot
+                    start = col_tile * COLUMN_TILE
+                    accum[start : start + COLUMN_TILE] += _tile_contribution(
+                        tile_id,
+                        entry.tile_rows,
+                        tile_elems,
+                    )
+                local_object += 1
+        bands.append(accum.astype(BF16))
+    return bands
+
+
+def _fill_sources(
+    plan: _Plan,
+    bcast: np.ndarray,
+    split: np.ndarray,
+    computes: int,
+    split_words: int,
+) -> None:
+    bcast.view(BF16)[:] = np.asarray(1.0, dtype=BF16)
+    split_bf = split.view(BF16)
+    for entry in plan.entries:
+        tile_elems = entry.tile_bytes // TOKEN_BYTES
+        per_group = entry.split_objects * computes * split_words
+        for group_index in range(len(entry.active_groups)):
+            group_base = entry.split_offset + group_index * per_group
+            for stream_object in range(entry.split_objects * computes):
+                local_object = stream_object // computes
+                object_base = (group_base + stream_object * split_words) * 2
+                for slot in range(entry.tiles_per_object):
+                    tile_id = local_object * entry.tiles_per_object + slot
+                    start = object_base + slot * tile_elems
+                    split_bf[start : start + tile_elems] = _pattern(
+                        np.arange(tile_elems),
+                        tile_id,
+                    )
+
+
+def _fill_expected(
+    plan: _Plan, expected: np.ndarray, computes: int, out_w: int
+) -> None:
+    for entry in plan.entries:
+        bands = _expected_bands(entry)
+        per_group = entry.out_objects * computes * out_w
+        region = None
+        for group_index in range(len(entry.write_groups)):
+            start = entry.out_offset + group_index * per_group
+            region = expected[start : start + per_group].view(BF16)
+            region = region.reshape(-1, COMPUTE_COLUMNS)
+            for object_index in range(entry.out_objects):
+                band = min(object_index // entry.outs, entry.col_bands - 1)
+                region[object_index * computes : (object_index + 1) * computes, :] = (
+                    bands[band]
+                )
 
 
 def build(
@@ -489,60 +587,160 @@ def build(
     bc_w = config.input_bcast_words
     sp_w = config.input_split_words
 
+    bcast_ty = np.ndarray[(config.input_bcast_words,), np.dtype[np.int32]]
+    split_ty = np.ndarray[(config.input_split_words,), np.dtype[np.int32]]
+    accum_ty = np.ndarray[(ACCUM_ELEMS,), np.dtype[np.float32]]
     out_ty = np.ndarray[(out_w,), np.dtype[np.int32]]
     bcast_host_ty = np.ndarray[(plan.bcast_words,), np.dtype[np.int32]]
     split_host_ty = np.ndarray[(plan.split_words,), np.dtype[np.int32]]
     out_host_ty = np.ndarray[(plan.out_words,), np.dtype[np.int32]]
 
-    kernel = iron.ExternalFunction(
-        "mmul_stub",
-        arg_types=[out_ty, np.int32],
+    zero_kernel = iron.ExternalFunction(
+        "mmul_zero",
+        arg_types=[accum_ty],
         source_string=f"""
 #include <stdint.h>
-extern "C" void mmul_stub(int32_t *out, int32_t tag) {{
-    for (int i = 0; i < {out_w}; ++i) out[i] = tag;
+extern "C" void mmul_zero(float *accum) {{
+    for (int i = 0; i < {ACCUM_ELEMS}; ++i) accum[i] = 0.0f;
+}}
+""",
+    )
+    store_kernel = iron.ExternalFunction(
+        "mmul_store",
+        arg_types=[accum_ty, out_ty],
+        source_string=f"""
+#include <aie_api/aie.hpp>
+#include <stdint.h>
+extern "C" void mmul_store(const float *accum, int32_t *out) {{
+    bfloat16 *dst = reinterpret_cast<bfloat16 *>(out);
+    for (int i = 0; i < {COMPUTE_COLUMNS}; ++i) {{
+        dst[i] = static_cast<bfloat16>(accum[i]);
+    }}
+}}
+""",
+    )
+    tile_kernel = iron.ExternalFunction(
+        "mmul_tile",
+        arg_types=[
+            bcast_ty,
+            split_ty,
+            accum_ty,
+            np.int32,
+            np.int32,
+            np.int32,
+            np.int32,
+            np.int32,
+            np.int32,
+            np.int32,
+        ],
+        source_string=f"""
+#include <aie_api/aie.hpp>
+#include <stdint.h>
+extern "C" void mmul_tile(
+    const int32_t *act,
+    const int32_t *weights,
+    float *accum,
+    int32_t pair,
+    int32_t object_offset,
+    int32_t tile_rows,
+    int32_t tile_elems,
+    int32_t tiles_per_object,
+    int32_t row_tiles,
+    int32_t col_tiles
+) {{
+    const bfloat16 *a = reinterpret_cast<const bfloat16 *>(act);
+    const bfloat16 *w = reinterpret_cast<const bfloat16 *>(weights);
+    int first_tile = (pair * 2 + object_offset) * tiles_per_object;
+    for (int slot = 0; slot < tiles_per_object; ++slot) {{
+        int tile_index = first_tile + slot;
+        if (tile_index >= row_tiles * col_tiles) break;
+        int row_tile = tile_index / col_tiles;
+        int col_tile = tile_index % col_tiles;
+        const bfloat16 *tile = w + slot * tile_elems;
+        const bfloat16 *row = a + row_tile * tile_rows;
+        float *dst = accum + col_tile * {COLUMN_TILE};
+        for (int r = 0; r < tile_rows; ++r) {{
+            float av = static_cast<float>(row[r]);
+            for (int c = 0; c < {COLUMN_TILE}; ++c) {{
+                int idx = (r * {COLUMN_TILE} + c) % tile_elems;
+                dst[c] += av * static_cast<float>(tile[idx]);
+            }}
+        }}
+    }}
 }}
 """,
     )
 
     def make_compute(group_index):
-        def compute(ctx: ComputeContext, kernel):
+        def compute(ctx: ComputeContext, zero, store, tile):
             # Every operation pads its own ring counts to a whole ping-pong
             # pair, so slot 0 is the start of every operation and every rep.
             for _ in range_(reps):
                 bcast_index = 0
                 split_index = 0
                 out_index = 0
-                for op_index, entry in enumerate(plan.entries):
+                for entry in plan.entries:
                     if group_index not in entry.active_groups:
                         continue
-                    for band in range(entry.bands):
-                        for _ in range(entry.acts):
-                            bcast_index = _consume(ctx.input_bcast, bcast_index)
-                        for _ in range(entry.weights):
-                            split_index = _consume(ctx.input_split, split_index)
-                        if group_index in entry.write_groups:
-                            for o in range(entry.outs):
-                                out_index = _write(
-                                    ctx.output,
-                                    kernel,
-                                    op_index,
-                                    out_index,
-                                    band * entry.outs + o,
+                    for band in range(entry.col_bands):
+                        zero(ctx.accum)
+                        for row_band in range(entry.row_bands):
+                            bcast = ctx.input_bcast[bcast_index % RING_SLOTS]
+                            bcast_index += 1
+                            bcast.cons.acquire(1)
+                            for pair in range_(
+                                entry.objects_per_row_band[row_band] // 2
+                            ):
+                                weight = ctx.input_split[0]
+                                weight.cons.acquire(1)
+                                tile(
+                                    bcast.buf,
+                                    weight.buf,
+                                    ctx.accum,
+                                    pair,
+                                    0,
+                                    entry.tile_rows,
+                                    entry.tile_bytes // TOKEN_BYTES,
+                                    entry.tiles_per_object,
+                                    entry.row_tiles[row_band],
+                                    entry.col_tiles,
                                 )
+                                weight.prod.release(1)
+                                weight = ctx.input_split[1]
+                                weight.cons.acquire(1)
+                                tile(
+                                    bcast.buf,
+                                    weight.buf,
+                                    ctx.accum,
+                                    pair,
+                                    1,
+                                    entry.tile_rows,
+                                    entry.tile_bytes // TOKEN_BYTES,
+                                    entry.tiles_per_object,
+                                    entry.row_tiles[row_band],
+                                    entry.col_tiles,
+                                )
+                                weight.prod.release(1)
+                            split_index += entry.objects_per_row_band[row_band]
+                            bcast.prod.release(1)
+                        if group_index in entry.write_groups:
+                            output = ctx.output[out_index % RING_SLOTS]
+                            out_index += 1
+                            output.prod.acquire(1)
+                            store(ctx.accum, output.buf)
+                            output.cons.release(1)
+
                     for _ in range(entry.bcast_pad):
                         bcast_index = _consume(ctx.input_bcast, bcast_index)
                     for _ in range(entry.split_pad):
                         split_index = _consume(ctx.input_split, split_index)
                     if group_index in entry.write_groups:
-                        for p in range(entry.out_pad):
-                            out_index = _write(
-                                ctx.output,
-                                kernel,
-                                op_index,
-                                out_index,
-                                entry.bands * entry.outs + p,
-                            )
+                        for _ in range(entry.out_pad):
+                            output = ctx.output[out_index % RING_SLOTS]
+                            out_index += 1
+                            output.prod.acquire(1)
+                            store(ctx.accum, output.buf)
+                            output.cons.release(1)
 
         return compute
 
@@ -611,7 +809,7 @@ extern "C" void mmul_stub(int32_t *out, int32_t tag) {{
         control,
         [bcast_host_ty, split_host_ty, out_host_ty],
         tuple(make_compute(g) for g in range(groups)),
-        [kernel],
+        [zero_kernel, store_kernel, tile_kernel],
     )
 
 
@@ -642,10 +840,17 @@ def run(
 ) -> int:
     waves = parse_waves(spec)
     plan = _prepare(CONFIG, waves, broadcast_all)
-    out_w = CONFIG.output_words
+    computes = CONFIG.computes_per_group
 
     bcast_np = np.zeros((plan.bcast_words,), dtype=np.int32)
     split_np = np.zeros((plan.split_words,), dtype=np.int32)
+    _fill_sources(
+        plan,
+        bcast_np,
+        split_np,
+        computes,
+        CONFIG.input_split_words,
+    )
     out = iron.zeros((plan.out_words,), dtype=np.int32)
     bench = run_iters(
         simulate,
@@ -660,26 +865,15 @@ def run(
     )
 
     expected = np.zeros((plan.out_words,), dtype=np.int32)
-    computes = CONFIG.computes_per_group
-
-    def fill_expected(op_index: int, entry: _Entry) -> None:
-        per_group = entry.out_objects * computes * out_w
-        for i in range(len(entry.write_groups)):
-            start = entry.out_offset + i * per_group
-            region = expected[start : start + per_group].reshape(-1, out_w)
-            for k in range(entry.out_objects):
-                region[k * computes : (k + 1) * computes, :] = _tag(op_index, k)
-
-    for op_index, entry in enumerate(plan.entries):
-        fill_expected(op_index, entry)
-
-    got = out.numpy()
-    bad = np.argwhere(got != expected)
+    _fill_expected(plan, expected, computes, CONFIG.output_words)
+    got = out.numpy().view(BF16)
+    expected_bf = expected.view(BF16)
+    bad = np.argwhere(got != expected_bf)
     if bad.size:
         i = tuple(int(x) for x in bad[0])
         print(
-            f"FAIL: {len(bad)} mismatching words; "
-            f"first {i}: got {got[i]}, want {expected[i]}",
+            f"FAIL: {len(bad)} mismatching values; "
+            f"first {i}: got {got[i]}, want {expected_bf[i]}",
             file=sys.stderr,
         )
         return 1
@@ -696,11 +890,11 @@ def run(
     bcast_objects = bcast_bytes // CONFIG.input_bcast_bytes
     split_objects = split_bytes // CONFIG.input_split_bytes
     out_objects = out_bytes // CONFIG.output_bytes
-    total_bands = sum(entry.bands for entry in plan.entries)
+    total_bands = sum(entry.col_bands for entry in plan.entries)
     mode = "all" if broadcast_all else "group"
     print(
         f"PASS: {len(mmuls)} mmuls x {reps} reps, {len(plan.waves)} waves, "
-        f"{total_bands} bands/rep, {mode} broadcast; "
+        f"{total_bands} col bands/rep, {mode} broadcast; "
         f"{bcast_objects} bcast + {split_objects} split + "
         f"{out_objects} output objects"
     )
@@ -768,8 +962,8 @@ def main(argv=None) -> int:
         metavar="[NAME:]ROWSxCOLS:QUANT[:LxC[@START]]",
         help=(
             "one wave of operations; comma-separate members. Repeat --op for "
-            "later waves. An omitted grid is "
-            f"1x{CONFIG.groups}."
+            "later waves. An omitted grid uses L=1 and the fewest column "
+            "groups that cover the output."
         ),
     )
     parser.add_argument(

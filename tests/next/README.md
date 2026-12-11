@@ -12,11 +12,12 @@ NPU attached.
   `--bcast group|all`.
 - `memory.py`: mmul-shaped transport bandwidth probe.
 - `mmul.py`: simulate a list of mmul operations through the data flow with a
-  trivial ring-cycling kernel; each `--op` is one wave and its
-  comma-separated members must fit together. Members use
-  `[NAME:]ROWSxCOLS:QUANT[:LxC[@START]]`; repeat `--op` for later waves.
-  Also supports `--bcast group|all`, `--reps N`, `run_iters` timing, and
-  total and logical-weight bandwidth.
+  real bf16 multiply. Weight tiles are read as wrapping bf16 values, with no
+  dequantization; each compute tile accumulates a full output buffer. Each
+  `--op` is one wave and its comma-separated members must fit together.
+  Members use `[NAME:]ROWSxCOLS:QUANT[:LxC[@START]]`; repeat `--op` for later
+  waves. Also supports `--bcast group|all`, `--reps N`, `run_iters` timing,
+  and total and logical-weight bandwidth.
 - `control.py`: pinned control-route check; `--run` reprograms a compute-tile
   program-memory slot. `--mlir-route` and `--mlir-pm` emit the two module
   variants.
