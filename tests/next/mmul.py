@@ -9,7 +9,13 @@ output object, so the test measures the data flow rather than arithmetic.
 An operation uses an L x C grid of groups: L groups form an east cascade
 chain and divide the reduction rows, and C chains cover independent column
 bands. The default is L=1, C=the design's group count. Only the last group of
-each chain writes an output; the others forward their partial sum.
+each chain writes an output; the others forward their partial sum. A grid may
+pin its first group with ``@START``.
+
+Each ``--op`` argument is one wave. Commas inside it list operations that must
+be issued together; they must have disjoint group grids or the command fails.
+Repeat ``--op`` for later waves. Wave members without ``@START`` are first-fit
+inside that wave only.
 
 A grid unit covers L*tile_rows rows and C*64 columns. Rows are padded to the
 tile height and columns to a whole column grid. Every compute tile owns 16
@@ -30,11 +36,13 @@ Inspect the generated MLIR instead:
     python tests/next/mmul.py --mlir
     python tests/next/mmul.py --mlir out.mlir
 
-Simulate a different list (repeat ``--op``), optionally choosing L x C:
+Simulate a different list, optionally choosing L x C:
 
     python tests/next/mmul.py \
         --op gate:1536x12288:q4_0 --op down:12288x1536:q4_0
     python tests/next/mmul.py --op ffn_gate:2816x2112:q4_0:4x2
+    python tests/next/mmul.py \
+        --op down:704x2816:q4_0:1x4,gate:2048x512:q4_k:1x4
 
 Timing comes from ``run_iters`` with 5 warmup and 20 measured iterations.
 ``--reps`` repeats the whole control program inside one call, so the
@@ -104,10 +112,10 @@ WARMUP = 5
 ITERS = 20
 
 DEFAULT_SPEC = (
-    "attn_kv:1536x512:q4_0,"
-    "inp_gate:1536x256:q4_0,"
-    "ffn_gate_up:1536x12288:q4_0,"
-    "ffn_down:12288x1536:q4_0,"
+    "attn_kv:1536x512:q4_0;"
+    "inp_gate:1536x256:q4_0;"
+    "ffn_gate_up:1536x12288:q4_0;"
+    "ffn_down:12288x1536:q4_0;"
     "head_probe:2048x2048:q6_k"
 )
 
@@ -127,6 +135,7 @@ class Mmul:
     quant: str
     row_groups: int = 1
     col_groups: int = CONFIG.groups
+    group_start: int | None = None
 
 
 @dataclass(frozen=True)
@@ -148,10 +157,23 @@ class _Entry:
     split_words: int
     out_words: int
 
+    @property
+    def bcast_objects(self) -> int:
+        return self.bands * self.acts + self.bcast_pad
+
+    @property
+    def split_objects(self) -> int:
+        return self.bands * self.weights + self.split_pad
+
+    @property
+    def out_objects(self) -> int:
+        return self.bands * self.outs + self.out_pad
+
 
 @dataclass(frozen=True)
 class _Plan:
     entries: tuple[_Entry, ...]
+    waves: tuple[tuple[int, ...], ...]
     bcast_words: int
     split_words: int
     out_words: int
@@ -173,66 +195,92 @@ def _shape(text: str) -> tuple[int, int] | None:
     return rows, cols
 
 
-def parse_ops(spec: str) -> tuple[Mmul, ...]:
-    """Parse ``[NAME:]ROWSxCOLS:QUANT[:LxC]`` items separated by commas."""
-    ops = []
-    for item in spec.split(","):
-        item = item.strip()
-        if not item:
-            continue
-        parts = item.split(":")
-        grid = None
-        if len(parts) == 4:
-            name, shape, quant, grid = parts
-        elif len(parts) == 3 and _shape(parts[0]) is None:
-            name, shape, quant = parts
-        elif len(parts) in (2, 3):
-            name = f"op{len(ops)}"
-            shape, quant = parts[0], parts[1]
-            if len(parts) == 3:
-                grid = parts[2]
-        else:
-            raise ValueError(
-                f"bad operation {item!r}; use [NAME:]ROWSxCOLS:QUANT[:LxC]"
-            )
-        shape_parts = _shape(shape)
-        if shape_parts is None:
-            raise ValueError(f"bad shape in {item!r}; use ROWSxCOLS")
-        rows, cols = shape_parts
-        if name in {op.name for op in ops}:
-            raise ValueError(f"duplicate operation name {name!r}")
-        if rows < 1 or cols < 1:
-            raise ValueError(f"{item!r}: rows and cols must be positive")
-        if quant not in QUANT_BITS_PER_WEIGHT:
-            known = ", ".join(sorted(QUANT_BITS_PER_WEIGHT))
-            raise ValueError(f"{item!r}: unknown quant {quant!r}; known: {known}")
-        if grid is None:
-            row_groups, col_groups = 1, CONFIG.groups
-        else:
-            grid_parts = _shape(grid)
-            if grid_parts is None:
-                raise ValueError(f"bad grid in {item!r}; use LxC")
-            row_groups, col_groups = grid_parts
-        if row_groups < 1 or col_groups < 1:
-            raise ValueError(f"{item!r}: L and C must be positive")
-        if row_groups * col_groups > CONFIG.groups:
-            raise ValueError(
-                f"{item!r}: L*C={row_groups * col_groups} "
-                f"exceeds {CONFIG.groups} groups"
-            )
-        ops.append(
-            Mmul(
-                name,
-                rows,
-                cols,
-                quant,
-                row_groups,
-                col_groups,
-            )
+def _parse_op(item: str, index: int) -> Mmul:
+    parts = item.split(":")
+    grid = None
+    if len(parts) == 4:
+        name, shape, quant, grid = parts
+    elif len(parts) == 3 and _shape(parts[0]) is None:
+        name, shape, quant = parts
+    elif len(parts) in (2, 3):
+        name = f"op{index}"
+        shape, quant = parts[0], parts[1]
+        if len(parts) == 3:
+            grid = parts[2]
+    else:
+        raise ValueError(
+            f"bad operation {item!r}; use [NAME:]ROWSxCOLS:QUANT[:LxC[@START]]"
         )
-    if not ops:
+    shape_parts = _shape(shape)
+    if shape_parts is None:
+        raise ValueError(f"bad shape in {item!r}; use ROWSxCOLS")
+    rows, cols = shape_parts
+    if rows < 1 or cols < 1:
+        raise ValueError(f"{item!r}: rows and cols must be positive")
+    if quant not in QUANT_BITS_PER_WEIGHT:
+        known = ", ".join(sorted(QUANT_BITS_PER_WEIGHT))
+        raise ValueError(f"{item!r}: unknown quant {quant!r}; known: {known}")
+    group_start = None
+    if grid is None:
+        row_groups, col_groups = 1, CONFIG.groups
+    else:
+        grid_text, marker, start_text = grid.partition("@")
+        grid_parts = _shape(grid_text)
+        if grid_parts is None:
+            raise ValueError(f"bad grid in {item!r}; use LxC[@START]")
+        row_groups, col_groups = grid_parts
+        if marker:
+            try:
+                group_start = int(start_text)
+            except ValueError as err:
+                raise ValueError(f"bad group start in {item!r}; use @N") from err
+            if group_start < 0:
+                raise ValueError(f"{item!r}: group start must be non-negative")
+    if row_groups < 1 or col_groups < 1:
+        raise ValueError(f"{item!r}: L and C must be positive")
+    groups = row_groups * col_groups
+    if groups > CONFIG.groups:
+        raise ValueError(f"{item!r}: L*C={groups} exceeds {CONFIG.groups} groups")
+    if group_start is not None and group_start + groups > CONFIG.groups:
+        raise ValueError(
+            f"{item!r}: groups {group_start}.."
+            f"{group_start + groups - 1} exceed {CONFIG.groups} groups"
+        )
+    return Mmul(
+        name,
+        rows,
+        cols,
+        quant,
+        row_groups,
+        col_groups,
+        group_start,
+    )
+
+
+def parse_waves(spec: str) -> tuple[tuple[Mmul, ...], ...]:
+    """Parse comma-separated wave members separated by semicolons."""
+    waves = []
+    names = set()
+    index = 0
+    for wave_text in spec.split(";"):
+        if not wave_text.strip():
+            continue
+        wave = []
+        for item in wave_text.split(","):
+            item = item.strip()
+            if not item:
+                continue
+            op = _parse_op(item, index)
+            if op.name in names:
+                raise ValueError(f"duplicate operation name {op.name!r}")
+            names.add(op.name)
+            index += 1
+            wave.append(op)
+        if wave:
+            waves.append(tuple(wave))
+    if not waves:
         raise ValueError("the operation list is empty")
-    return tuple(ops)
+    return tuple(waves)
 
 
 def _actual_weight_bytes(ops: tuple[Mmul, ...]) -> int:
@@ -257,14 +305,10 @@ def _make_entry(mmul: Mmul, config: DesignConfig) -> _Entry:
     weights = _ceil_div(math.ceil(weight_bits / 8), config.input_split_bytes)
     outs = _ceil_div(COMPUTE_COLUMNS * TOKEN_BYTES, config.output_bytes)
 
-    active_groups = tuple(range(mmul.row_groups * mmul.col_groups))
-    write_groups = tuple(
-        range(
-            mmul.row_groups - 1,
-            mmul.row_groups * mmul.col_groups,
-            mmul.row_groups,
-        )
-    )
+    groups = mmul.row_groups * mmul.col_groups
+    start = mmul.group_start if mmul.group_start is not None else 0
+    active_groups = tuple(range(start, start + groups))
+    write_groups = active_groups[mmul.row_groups - 1 :: mmul.row_groups]
     return _Entry(
         mmul=mmul,
         bands=bands,
@@ -285,10 +329,61 @@ def _make_entry(mmul: Mmul, config: DesignConfig) -> _Entry:
     )
 
 
+def _first_fit(used_mask: int, groups: int, total_groups: int) -> int | None:
+    """Smallest contiguous group run that fits ``groups``."""
+    for start in range(total_groups - groups + 1):
+        block = ((1 << groups) - 1) << start
+        if used_mask & block == 0:
+            return start
+    return None
+
+
+def _place_waves(
+    waves: tuple[tuple[Mmul, ...], ...],
+    total_groups: int = CONFIG.groups,
+) -> tuple[tuple[Mmul, ...], tuple[tuple[int, ...], ...]]:
+    """Resolve group starts inside each explicit wave."""
+    placed = []
+    indices = []
+    for wave_index, wave in enumerate(waves):
+        used = 0
+        members = []
+        for op in wave:
+            groups = op.row_groups * op.col_groups
+            if groups > total_groups:
+                raise ValueError(f"{op.name}: L*C exceeds {total_groups} groups")
+            start = op.group_start
+            if start is None:
+                start = _first_fit(used, groups, total_groups)
+                if start is None:
+                    raise ValueError(
+                        f"wave {wave_index} does not fit {op.name!r}: "
+                        f"{groups} groups, "
+                        f"{total_groups - used.bit_count()} free"
+                    )
+            else:
+                if start + groups > total_groups:
+                    raise ValueError(
+                        f"{op.name}: groups {start}..{start + groups - 1} "
+                        f"exceed {total_groups} groups"
+                    )
+                block = ((1 << groups) - 1) << start
+                if used & block:
+                    raise ValueError(
+                        f"wave {wave_index}: {op.name!r} conflicts at @{start}"
+                    )
+            used |= ((1 << groups) - 1) << start
+            members.append(len(placed))
+            placed.append(replace(op, group_start=start))
+        indices.append(tuple(members))
+    return tuple(placed), tuple(indices)
+
+
 def _make_plan(
     config: DesignConfig,
     ops: tuple[Mmul, ...],
     broadcast_all: bool,
+    waves: tuple[tuple[int, ...], ...],
 ) -> _Plan:
     computes = config.computes_per_group
     bcast_cursor = 0
@@ -298,25 +393,15 @@ def _make_plan(
     for mmul in ops:
         entry = _make_entry(mmul, config)
         bcast_streams = 1 if broadcast_all else len(entry.active_groups)
-        bcast_words = (
-            bcast_streams
-            * (entry.bands * entry.acts + entry.bcast_pad)
-            * config.input_bcast_bytes
-            // 4
-        )
+        bcast_words = bcast_streams * entry.bcast_objects * config.input_bcast_words
         split_words = (
             len(entry.active_groups)
-            * (entry.bands * entry.weights + entry.split_pad)
+            * entry.split_objects
             * computes
-            * config.input_split_bytes
-            // 4
+            * config.input_split_words
         )
         out_words = (
-            len(entry.write_groups)
-            * (entry.bands * entry.outs + entry.out_pad)
-            * computes
-            * config.output_bytes
-            // 4
+            len(entry.write_groups) * entry.out_objects * computes * config.output_words
         )
         entries.append(
             replace(
@@ -333,33 +418,71 @@ def _make_plan(
         split_cursor += split_words
         out_cursor += out_words
 
-    return _Plan(tuple(entries), bcast_cursor, split_cursor, out_cursor)
+    return _Plan(
+        tuple(entries),
+        waves,
+        bcast_cursor,
+        split_cursor,
+        out_cursor,
+    )
+
+
+def _validate_broadcast_all(
+    placed: tuple[Mmul, ...],
+    wave_indices: tuple[tuple[int, ...], ...],
+    total_groups: int,
+) -> None:
+    if any(
+        op.row_groups != 1
+        or op.col_groups != total_groups
+        or (op.group_start or 0) != 0
+        for op in placed
+    ):
+        raise ValueError("--bcast all requires L=1, C=all groups and group start 0")
+    if any(len(wave) != 1 for wave in wave_indices):
+        raise ValueError("--bcast all cannot run multi-op waves")
+
+
+def _prepare(
+    config: DesignConfig,
+    waves: tuple[tuple[Mmul, ...], ...],
+    broadcast_all: bool,
+) -> _Plan:
+    placed, wave_indices = _place_waves(waves, config.groups)
+    if broadcast_all:
+        _validate_broadcast_all(placed, wave_indices, config.groups)
+    return _make_plan(config, placed, broadcast_all, wave_indices)
 
 
 def _tap(total_words: int, offset: int, length: int) -> TensorAccessPattern:
     return TensorAccessPattern([total_words], offset, [length], [1])
 
 
-def _scenario(plan: _Plan) -> tuple[tuple[int, _Entry], ...]:
-    """Return the operations in execution order."""
-    return tuple(enumerate(plan.entries))
+def _consume(ring, index: int) -> int:
+    slot = ring[index % RING_SLOTS]
+    slot.cons.acquire(1)
+    slot.prod.release(1)
+    return index + 1
+
+
+def _write(ring, kernel, op_index: int, index: int, tag_index: int) -> int:
+    slot = ring[index % RING_SLOTS]
+    slot.prod.acquire(1)
+    kernel(slot.buf, _tag(op_index, tag_index))
+    slot.cons.release(1)
+    return index + 1
 
 
 def build(
     config: DesignConfig = CONFIG,
-    ops: tuple[Mmul, ...] | None = None,
+    waves: tuple[tuple[Mmul, ...], ...] | None = None,
     broadcast_all: bool = False,
     reps: int = 1,
 ):
     """Return the resolved MLIR module for one simulated mmul list."""
-    ops = parse_ops(DEFAULT_SPEC) if ops is None else ops
-    if broadcast_all and any(
-        op.row_groups != 1 or op.col_groups != config.groups for op in ops
-    ):
-        raise ValueError("--bcast all requires L=1 and C=all groups for every op")
+    waves = parse_waves(DEFAULT_SPEC) if waves is None else waves
     design = Design(config)
-    plan = _make_plan(config, ops, broadcast_all)
-    scenario = _scenario(plan)
+    plan = _prepare(config, waves, broadcast_all)
     groups = config.groups
     computes = config.computes_per_group
     out_w = config.output_words
@@ -390,57 +513,42 @@ extern "C" void mmul_stub(int32_t *out, int32_t tag) {{
                 bcast_index = 0
                 split_index = 0
                 out_index = 0
-                for op_index, entry in scenario:
+                for op_index, entry in enumerate(plan.entries):
                     if group_index not in entry.active_groups:
                         continue
                     for band in range(entry.bands):
                         for _ in range(entry.acts):
-                            bcast = ctx.input_bcast[bcast_index % RING_SLOTS]
-                            bcast_index += 1
-                            bcast.cons.acquire(1)
-                            bcast.prod.release(1)
+                            bcast_index = _consume(ctx.input_bcast, bcast_index)
                         for _ in range(entry.weights):
-                            split = ctx.input_split[split_index % RING_SLOTS]
-                            split_index += 1
-                            split.cons.acquire(1)
-                            split.prod.release(1)
+                            split_index = _consume(ctx.input_split, split_index)
                         if group_index in entry.write_groups:
                             for o in range(entry.outs):
-                                out = ctx.output[out_index % RING_SLOTS]
-                                out_index += 1
-                                out.prod.acquire(1)
-                                kernel(
-                                    out.buf,
-                                    _tag(op_index, band * entry.outs + o),
+                                out_index = _write(
+                                    ctx.output,
+                                    kernel,
+                                    op_index,
+                                    out_index,
+                                    band * entry.outs + o,
                                 )
-                                out.cons.release(1)
                     for _ in range(entry.bcast_pad):
-                        bcast = ctx.input_bcast[bcast_index % RING_SLOTS]
-                        bcast_index += 1
-                        bcast.cons.acquire(1)
-                        bcast.prod.release(1)
+                        bcast_index = _consume(ctx.input_bcast, bcast_index)
                     for _ in range(entry.split_pad):
-                        split = ctx.input_split[split_index % RING_SLOTS]
-                        split_index += 1
-                        split.cons.acquire(1)
-                        split.prod.release(1)
+                        split_index = _consume(ctx.input_split, split_index)
                     if group_index in entry.write_groups:
                         for p in range(entry.out_pad):
-                            out = ctx.output[out_index % RING_SLOTS]
-                            out_index += 1
-                            out.prod.acquire(1)
-                            kernel(
-                                out.buf,
-                                _tag(op_index, entry.bands * entry.outs + p),
+                            out_index = _write(
+                                ctx.output,
+                                kernel,
+                                op_index,
+                                out_index,
+                                entry.bands * entry.outs + p,
                             )
-                            out.cons.release(1)
 
         return compute
 
     def control(ctx: ControlContext, bcast_src, split_src, out_dst):
-        def transfer(entry):
-            task_group = iron.TaskGroup()
-            per_group_bcast = (entry.bands * entry.acts + entry.bcast_pad) * bc_w
+        def transfer(entry, task_group):
+            per_group_bcast = entry.bcast_objects * bc_w
             if broadcast_all:
                 if entry.bcast_words:
                     ctx.broadcast_all.fill(
@@ -465,9 +573,7 @@ extern "C" void mmul_stub(int32_t *out, int32_t tag) {{
                         group=task_group,
                         wait=True,
                     )
-            per_group_split = (
-                (entry.bands * entry.weights + entry.split_pad) * computes * sp_w
-            )
+            per_group_split = entry.split_objects * computes * sp_w
             if per_group_split:
                 for i, g in enumerate(entry.active_groups):
                     ctx.groups[g].input_split.fill(
@@ -480,9 +586,7 @@ extern "C" void mmul_stub(int32_t *out, int32_t tag) {{
                         group=task_group,
                         wait=True,
                     )
-            per_group_out = (
-                (entry.bands * entry.outs + entry.out_pad) * computes * out_w
-            )
+            per_group_out = entry.out_objects * computes * out_w
             if per_group_out:
                 for i, g in enumerate(entry.write_groups):
                     ctx.groups[g].output.drain(
@@ -495,11 +599,13 @@ extern "C" void mmul_stub(int32_t *out, int32_t tag) {{
                         group=task_group,
                         wait=True,
                     )
-            task_group.finish()
 
         for _ in range_(reps):
-            for _, entry in scenario:
-                transfer(entry)
+            for wave in plan.waves:
+                task_group = iron.TaskGroup()
+                for op_index in wave:
+                    transfer(plan.entries[op_index], task_group)
+                task_group.finish()
 
     return design.build(
         control,
@@ -519,7 +625,12 @@ def simulate(
     broadcast_all: iron.CompileTime[int] = 0,
     reps: iron.CompileTime[int] = 1,
 ):
-    return build(CONFIG, parse_ops(spec), bool(broadcast_all), reps)
+    return build(
+        CONFIG,
+        parse_waves(spec),
+        bool(broadcast_all),
+        reps,
+    )
 
 
 def run(
@@ -529,8 +640,8 @@ def run(
     warmup: int = WARMUP,
     iters: int = ITERS,
 ) -> int:
-    ops = parse_ops(spec)
-    plan = _make_plan(CONFIG, ops, broadcast_all)
+    waves = parse_waves(spec)
+    plan = _prepare(CONFIG, waves, broadcast_all)
     out_w = CONFIG.output_words
 
     bcast_np = np.zeros((plan.bcast_words,), dtype=np.int32)
@@ -552,14 +663,11 @@ def run(
     computes = CONFIG.computes_per_group
 
     def fill_expected(op_index: int, entry: _Entry) -> None:
-        per_group = (entry.bands * entry.outs + entry.out_pad) * computes * out_w
-        for i, _ in enumerate(entry.write_groups):
+        per_group = entry.out_objects * computes * out_w
+        for i in range(len(entry.write_groups)):
             start = entry.out_offset + i * per_group
             region = expected[start : start + per_group].reshape(-1, out_w)
-            for k in range(entry.bands * entry.outs):
-                region[k * computes : (k + 1) * computes, :] = _tag(op_index, k)
-            for p in range(entry.out_pad):
-                k = entry.bands * entry.outs + p
+            for k in range(entry.out_objects):
                 region[k * computes : (k + 1) * computes, :] = _tag(op_index, k)
 
     for op_index, entry in enumerate(plan.entries):
@@ -583,17 +691,29 @@ def run(
     split_bytes = words("split_words") * 4
     out_bytes = words("out_words") * 4
     total_bytes = bcast_bytes + split_bytes + out_bytes
-    weight_bytes = reps * _actual_weight_bytes(ops)
+    mmuls = tuple(entry.mmul for entry in plan.entries)
+    weight_bytes = reps * _actual_weight_bytes(mmuls)
     bcast_objects = bcast_bytes // CONFIG.input_bcast_bytes
     split_objects = split_bytes // CONFIG.input_split_bytes
     out_objects = out_bytes // CONFIG.output_bytes
     total_bands = sum(entry.bands for entry in plan.entries)
     mode = "all" if broadcast_all else "group"
     print(
-        f"PASS: {len(ops)} mmuls x {reps} reps, {total_bands} bands/rep, "
-        f"{mode} broadcast; {bcast_objects} bcast + {split_objects} split + "
+        f"PASS: {len(mmuls)} mmuls x {reps} reps, {len(plan.waves)} waves, "
+        f"{total_bands} bands/rep, {mode} broadcast; "
+        f"{bcast_objects} bcast + {split_objects} split + "
         f"{out_objects} output objects"
     )
+    if any(len(wave) > 1 for wave in plan.waves):
+        for wave_index, wave in enumerate(plan.waves):
+            members = ", ".join(
+                f"{plan.entries[i].mmul.name}"
+                f"[L{plan.entries[i].mmul.row_groups}"
+                f"C{plan.entries[i].mmul.col_groups}"
+                f"@{plan.entries[i].mmul.group_start}]"
+                for i in wave
+            )
+            print(f"  wave {wave_index}: {members}")
 
     stats = bench.npu or bench.dispatch or bench.e2e
     timing = (
@@ -645,10 +765,11 @@ def main(argv=None) -> int:
     parser.add_argument(
         "--op",
         action="append",
-        metavar="[NAME:]ROWSxCOLS:QUANT[:LxC]",
+        metavar="[NAME:]ROWSxCOLS:QUANT[:LxC[@START]]",
         help=(
-            "operation to simulate; repeat for a list (default: built-in list). "
-            f"An omitted grid is 1x{CONFIG.groups}."
+            "one wave of operations; comma-separate members. Repeat --op for "
+            "later waves. An omitted grid is "
+            f"1x{CONFIG.groups}."
         ),
     )
     parser.add_argument(
@@ -674,26 +795,34 @@ def main(argv=None) -> int:
     if args.iters < 1:
         parser.error("--iters must be positive")
 
-    spec = ",".join(args.op) if args.op else DEFAULT_SPEC
+    spec = ";".join(args.op) if args.op else DEFAULT_SPEC
+    broadcast_all = args.bcast == "all"
     try:
-        ops = parse_ops(spec)
+        if args.mlir is not None:
+            text = str(
+                build(
+                    CONFIG,
+                    parse_waves(spec),
+                    broadcast_all,
+                    args.reps,
+                )
+            )
+        else:
+            return run(
+                spec,
+                broadcast_all,
+                args.reps,
+                args.warmup,
+                args.iters,
+            )
     except ValueError as err:
         parser.error(str(err))
-    broadcast_all = args.bcast == "all"
-    if broadcast_all and any(
-        op.row_groups != 1 or op.col_groups != CONFIG.groups for op in ops
-    ):
-        parser.error("--bcast all requires L=1 and C=all groups for every op")
 
-    if args.mlir is not None:
-        text = str(build(CONFIG, ops, broadcast_all, args.reps))
-        if args.mlir == "-":
-            print(text)
-        else:
-            Path(args.mlir).write_text(text)
-        return 0
-
-    return run(spec, broadcast_all, args.reps, args.warmup, args.iters)
+    if args.mlir == "-":
+        print(text)
+    else:
+        Path(args.mlir).write_text(text)
+    return 0
 
 
 if __name__ == "__main__":
