@@ -90,6 +90,7 @@ class DesignConfig:
     input_split_bytes: int = 4 * 1024
     output_bytes: int = 1 * 1024
     accum_bytes: int = 0
+    config_bytes: int = 0
 
     def __post_init__(self):
         if self.groups < 1:
@@ -105,10 +106,10 @@ class DesignConfig:
             "output_bytes",
         ):
             self._assert_positive_multiple(name, 64)
-        if self.accum_bytes < 0 or self.accum_bytes % 64:
-            raise ValueError(
-                f"accum_bytes={self.accum_bytes} must be zero or a multiple of 64"
-            )
+        for name in ("accum_bytes", "config_bytes"):
+            value = getattr(self, name)
+            if value < 0 or value % 64:
+                raise ValueError(f"{name}={value} must be zero or a multiple of 64")
 
     def _assert_positive_multiple(self, name: str, align: int):
         value = getattr(self, name)
@@ -158,6 +159,7 @@ class ComputeContext(NamedTuple):
     input_split: Ring
     output: Ring
     accum: Buffer | None
+    config: Buffer | None
 
 
 def _make_pinned_streams(config: DesignConfig):
@@ -215,6 +217,15 @@ class Design:
             [
                 _make_accum(f"g{g}_ct{c}_accum", self._tiles[g].cts[c], config)
                 if config.accum_bytes
+                else None
+                for c in range(self.config.computes_per_group)
+            ]
+            for g in range(self.config.groups)
+        ]
+        self._ct_configs = [
+            [
+                _make_config(f"g{g}_ct{c}_config", self._tiles[g].cts[c], config)
+                if config.config_bytes
                 else None
                 for c in range(self.config.computes_per_group)
             ]
@@ -292,6 +303,7 @@ class Design:
                         input_split=rings.input_split,
                         output=rings.output,
                         accum=self._ct_accums[g][c],
+                        config=self._ct_configs[g][c],
                     ),
                     *compute_args,
                     routing,
@@ -417,6 +429,14 @@ def _make_ct_rings(name: str, tile: Tile, config: DesignConfig) -> _ComputeTileR
 def _make_accum(name: str, tile: Tile, config: DesignConfig) -> Buffer:
     return Buffer(
         type=np.ndarray[(config.accum_bytes // 4,), np.dtype[np.float32]],
+        tile=tile,
+        name=name,
+    )
+
+
+def _make_config(name: str, tile: Tile, config: DesignConfig) -> Buffer:
+    return Buffer(
+        type=np.ndarray[(config.config_bytes // 4,), np.dtype[np.int32]],
         tile=tile,
         name=name,
     )

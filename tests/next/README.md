@@ -12,12 +12,17 @@ NPU attached.
   `--bcast group|all`.
 - `memory.py`: mmul-shaped transport bandwidth probe.
 - `mmul.py`: simulate a list of mmul operations through the data flow with a
-  real bf16 multiply. Weight tiles are read as wrapping bf16 values, with no
-  dequantization; each compute tile accumulates a full output buffer. Each
-  `--op` is one wave and its comma-separated members must fit together.
-  Members use `[NAME:]ROWSxCOLS:QUANT[:LxC[@START]]`; repeat `--op` for later
-  waves. Also supports `--bcast group|all`, `--reps N`, `run_iters` timing,
-  and total and logical-weight bandwidth.
+  vectorized bf16 multiply. The tile kernel is in `mmul_tile.aie.cc`, which is
+  part of the JIT cache key via `source_files`. Weight tiles are read as
+  wrapping bf16 values, with no dequantization; each compute tile accumulates
+  a full output buffer. Workers read one config object from the first
+  broadcast slot per operation and rely on the automatic `while(true)` for the
+  next one. Each `--op` is one wave and its comma-separated members must fit
+  together. Members use
+  `[NAME:]ROWSxCOLS:QUANT[:LxC[@START]]`; repeat `--op` for later waves. Also
+  supports `--bcast group|all`, `--reps N`, `--early-return tile|zero|store`
+  timing probes, `--tile-variant simple|unroll4|pipelined4` schedules,
+  `run_iters` timing, and total and logical-weight bandwidth.
 - `control.py`: pinned control-route check; `--run` reprograms a compute-tile
   program-memory slot. `--mlir-route` and `--mlir-pm` emit the two module
   variants.
@@ -40,6 +45,8 @@ python tests/next/mmul.py \
     --op down:704x2816:q4_0:1x4,gate:2048x512:q4_k:1x4
 python tests/next/mmul.py --bcast all
 python tests/next/mmul.py --reps 2
+python tests/next/mmul.py --early-return tile
+python tests/next/mmul.py --tile-variant unroll4
 python tests/next/control.py --run
 python tests/next/control.py --run --bcast all
 python tests/next/chain.py
