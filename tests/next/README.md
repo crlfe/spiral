@@ -31,6 +31,10 @@ python tests/next/chain.py --mask 0x2A
 python tests/next/planner.py --list-models
 python tests/next/planner.py --list-tiles
 python tests/next/planner.py --model gemma4_26b_a4b_q4_0 --grids
+python tests/next/planner.py --model gemma4_26b_a4b_q4_0 --select
+python tests/next/planner.py --model gemma4_26b_a4b_q4_0 --pack
+python tests/next/planner.py --model gemma4_26b_a4b_q4_0 --pack --joint
+python tests/next/planner.py --model gemma4_26b_a4b_q4_0 --pack --scope resident
 ```
 
 Each test inserts `src/next` on `sys.path` itself; no environment setup beyond
