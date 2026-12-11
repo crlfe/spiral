@@ -11,6 +11,10 @@ NPU attached.
 - `smoke.py`: full dataflow with toy int32 compute;
   `--bcast group|all`.
 - `memory.py`: mmul-shaped transport bandwidth probe.
+- `mmul.py`: simulate a list of mmul operations through the data flow with a
+  trivial ring-cycling kernel; `--op` adds shapes, `--bcast group|all`,
+  `--reps N` repeats the control program per call, and the report includes
+  `run_iters` timing plus total and logical-weight bandwidth.
 - `control.py`: pinned control-route check; `--run` reprograms a compute-tile
   program-memory slot. `--mlir-route` and `--mlir-pm` emit the two module
   variants.
@@ -24,6 +28,10 @@ NPU attached.
 python tests/next/smoke.py
 python tests/next/smoke.py --bcast all
 python tests/next/memory.py
+python tests/next/mmul.py
+python tests/next/mmul.py --op gate:1536x12288:q4_0 --op down:12288x1536:q4_0
+python tests/next/mmul.py --bcast all
+python tests/next/mmul.py --reps 2
 python tests/next/control.py --run
 python tests/next/control.py --run --bcast all
 python tests/next/chain.py
