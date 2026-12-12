@@ -29,7 +29,9 @@ NPU attached.
   supports `--bcast group|all`, `--reps N`, `--early-return tile|zero|store`
   timing probes, `run_iters` timing, and total and logical-weight bandwidth.
   Weight chunks are rounded down to whole quads, or to a pair or single below
-  four tiles, so a group never crosses a 16-column row boundary.
+  four tiles, so a group never crosses a 16-column row boundary. Without an
+  explicit `LxC`, an op uses the grid with the least padded work per active
+  group and shares its wave's groups.
 - `control.py`: pinned control-route check; `--run` reprograms a compute-tile
   program-memory slot. `--mlir-route` and `--mlir-pm` emit the two module
   variants.

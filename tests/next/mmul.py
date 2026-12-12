@@ -55,8 +55,10 @@ Timing comes from ``run_iters`` with 5 warmup and 20 measured iterations.
 work-versus-dispatch difference is visible by comparing two rep counts.
 ``--early-return tile|zero|store`` makes a kernel return immediately for
 timing probes. The tile kernel groups four 16-column tiles per activation
-row. The report includes the total transported bytes and the logical weight
-bytes, so the weight bandwidth excludes band and buffer padding.
+row. Without an explicit LxC, an op takes the grid with the least padded
+tile work per active group and shares its wave's groups. The report includes
+the total transported bytes and the logical weight bytes, so the weight
+bandwidth excludes band and buffer padding.
 """
 
 from __future__ import annotations
@@ -91,6 +93,7 @@ from design import (
 )
 
 CONFIG = DesignConfig(
+    input_split_bytes=8 * 1024,
     compute_split_bytes=8 * 1024,
     accum_bytes=2 * 1024,
     config_bytes=1 * 1024,
@@ -153,6 +156,7 @@ class Mmul:
     row_groups: int = 1
     col_groups: int = CONFIG.groups
     group_start: int | None = None
+    auto_grid: bool = False
 
 
 @dataclass(frozen=True)
@@ -221,6 +225,27 @@ def _shape(text: str) -> tuple[int, int] | None:
     return rows, cols
 
 
+def _auto_grid(rows: int, cols: int, quant: str, max_groups: int) -> tuple[int, int]:
+    """Return the L x C grid with the least padded work per active group."""
+    tile_rows = TILE_ROWS[quant]
+    per_group = CONFIG.computes_per_group * COMPUTE_COLUMNS
+    best = None
+    for row_groups in range(1, max_groups + 1):
+        for col_groups in range(1, max_groups // row_groups + 1):
+            row_unit = row_groups * tile_rows
+            padded_rows = _ceil_div(rows, row_unit) * row_unit
+            col_unit = col_groups * per_group
+            padded_cols = _ceil_div(cols, col_unit) * col_unit
+            tiles = (padded_rows // tile_rows) * (padded_cols // COLUMN_TILE)
+            groups = row_groups * col_groups
+            bands = _ceil_div(cols, col_unit)
+            key = (tiles / groups, tiles, bands, groups, row_groups)
+            if best is None or key < best[0]:
+                best = (key, row_groups, col_groups)
+    assert best is not None
+    return best[1], best[2]
+
+
 def _parse_op(item: str, index: int) -> Mmul:
     parts = item.split(":")
     grid = None
@@ -248,22 +273,19 @@ def _parse_op(item: str, index: int) -> Mmul:
         raise ValueError(f"{item!r}: unknown quant {quant!r}; known: {known}")
     group_start = None
     if grid is None:
-        per_group = CONFIG.computes_per_group * COMPUTE_COLUMNS
-        row_groups = 1
-        col_groups = min(CONFIG.groups, _ceil_div(cols, per_group))
-    else:
-        grid_text, marker, start_text = grid.partition("@")
-        grid_parts = _shape(grid_text)
-        if grid_parts is None:
-            raise ValueError(f"bad grid in {item!r}; use LxC[@START]")
-        row_groups, col_groups = grid_parts
-        if marker:
-            try:
-                group_start = int(start_text)
-            except ValueError as err:
-                raise ValueError(f"bad group start in {item!r}; use @N") from err
-            if group_start < 0:
-                raise ValueError(f"{item!r}: group start must be non-negative")
+        return Mmul(name, rows, cols, quant, 0, 0, auto_grid=True)
+    grid_text, marker, start_text = grid.partition("@")
+    grid_parts = _shape(grid_text)
+    if grid_parts is None:
+        raise ValueError(f"bad grid in {item!r}; use LxC[@START]")
+    row_groups, col_groups = grid_parts
+    if marker:
+        try:
+            group_start = int(start_text)
+        except ValueError as err:
+            raise ValueError(f"bad group start in {item!r}; use @N") from err
+        if group_start < 0:
+            raise ValueError(f"{item!r}: group start must be non-negative")
     if row_groups < 1 or col_groups < 1:
         raise ValueError(f"{item!r}: L and C must be positive")
     groups = row_groups * col_groups
@@ -305,6 +327,30 @@ def parse_waves(spec: str) -> tuple[tuple[Mmul, ...], ...]:
             index += 1
             wave.append(op)
         if wave:
+            explicit_groups = sum(
+                op.row_groups * op.col_groups for op in wave if not op.auto_grid
+            )
+            auto_ops = [op for op in wave if op.auto_grid]
+            if auto_ops:
+                budget = (CONFIG.groups - explicit_groups) // len(auto_ops)
+                if budget < 1:
+                    raise ValueError(
+                        f"wave {len(waves)}: explicit grids use "
+                        f"{explicit_groups} groups, leaving none for "
+                        f"{len(auto_ops)} automatic grids"
+                    )
+                for position, op in enumerate(wave):
+                    if not op.auto_grid:
+                        continue
+                    row_groups, col_groups = _auto_grid(
+                        op.rows, op.cols, op.quant, budget
+                    )
+                    wave[position] = replace(
+                        op,
+                        row_groups=row_groups,
+                        col_groups=col_groups,
+                        auto_grid=False,
+                    )
             waves.append(tuple(wave))
     if not waves:
         raise ValueError("the operation list is empty")
@@ -320,6 +366,7 @@ def _actual_weight_bytes(ops: tuple[Mmul, ...]) -> int:
 
 def _make_entry(mmul: Mmul, config: DesignConfig) -> _Entry:
     """Return one entry for ``mmul`` with per-band object counts."""
+    assert not mmul.auto_grid, f"{mmul.name}: unresolved automatic grid"
     bits = QUANT_BITS_PER_WEIGHT[mmul.quant]
     tile_rows = TILE_ROWS[mmul.quant]
     # The grouped kernel unrolls the row loop by four without a tail.
