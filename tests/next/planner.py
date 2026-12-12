@@ -416,7 +416,8 @@ class Batch:
 
     @property
     def compute_us(self) -> float:
-        return sum(item.compute_us for item in self.items)
+        """Items occupy disjoint group masks, so the batch waits on the slowest."""
+        return max((item.compute_us for item in self.items), default=0.0)
 
     @property
     def transport_bytes(self) -> int:
@@ -1002,19 +1003,21 @@ def print_packing(
     joint: bool = False,
     top_k: int = 10,
     batches_per_call: int = 0,
+    algorithm: str = "online",
 ) -> None:
     """Print the selected grids and the resulting batch summary."""
-    plan = (
-        plan_joint(
+    if algorithm == "optimal":
+        plan = plan_optimal(model, weights, scope, batches_per_call)
+    elif joint:
+        plan = plan_joint(
             model,
             weights,
             scope,
             top_k,
             batches_per_call=batches_per_call,
         )
-        if joint
-        else pack_model(model, weights, scope, batches_per_call)
-    )
+    else:
+        plan = plan_online(model, weights, scope, batches_per_call)
     print_selected(model, plan.selected)
     m = plan.metrics
     print(f"\npacking: {model.name} scope={plan.scope} algorithm={plan.algorithm}")
@@ -1110,46 +1113,103 @@ def print_grid_candidates(model: Model) -> None:
 # 1 group ~14 GB/s, 2 ~27, 4 ~41, 6 ~49, 8 ~55.5.
 
 
-def plan_online(model: Model) -> Plan:
-    """Greedy online planner.
+def _plan_key(plan: Plan) -> tuple:
+    m = plan.metrics
+    return (m.estimated_us, m.padded_weight_bytes, m.serial_batches, m.idle_groups)
 
-    TODO:
-    - order matmuls by concurrency and size;
-    - choose L and C for each matrix so the L*C grid balances row padding,
-      column padding, active groups and serial batches;
-    - choose the smallest legal tile for each quant;
-    - pack independent matrices into disjoint group grids;
-    - leave only whole groups idle;
-    - batch when the model's concurrency exceeds the available chain slots.
+
+def _descend(
+    model: Model,
+    candidates: tuple[tuple[GridCost, ...], ...],
+    chosen: tuple[GridCost, ...],
+    scope: str,
+    batches_per_call: int,
+) -> Plan:
+    """Exhaustive coordinate descent over every grid candidate."""
+    best = pack_selected(model, chosen, scope, batches_per_call)
+    while True:
+        improved = False
+        for index, options in enumerate(candidates):
+            current = chosen[index]
+            for candidate in options:
+                if candidate == current:
+                    continue
+                trial = list(chosen)
+                trial[index] = candidate
+                plan = pack_selected(model, tuple(trial), scope, batches_per_call)
+                if _plan_key(plan) < _plan_key(best):
+                    best = plan
+                    chosen = tuple(trial)
+                    improved = True
+        if not improved:
+            break
+    return best
+
+
+def plan_online(
+    model: Model,
+    weights: ScoreWeights = SCORE_WEIGHTS,
+    scope: str = "active",
+    batches_per_call: int = 0,
+) -> Plan:
+    """Fast planner: score one grid per matrix, then pack it."""
+    plan = pack_model(model, weights, scope, batches_per_call)
+    plan.algorithm = "online"
+    return plan
+
+
+def plan_optimal(
+    model: Model,
+    weights: ScoreWeights = SCORE_WEIGHTS,
+    scope: str = "active",
+    batches_per_call: int = 0,
+) -> Plan:
+    """Exhaustive planner over every legal grid candidate.
+
+    It starts from several seeds (the score choice, minimum transfer,
+    minimum padding and minimum estimate) and coordinate-descends over the
+    full candidate set with the packed estimate as the objective. Build time
+    is deliberately not constrained.
     """
-    raise NotImplementedError("TODO: implement the online planner")
+    candidates = []
+    for matmul in model.matmuls:
+        options = tuple(
+            cost
+            for tile in TILE_SHAPES.get(matmul.quant, ())
+            for cost in grid_candidates(matmul, tile)
+        )
+        if not options:
+            raise ValueError(f"{matmul.name}: no tile shape for {matmul.quant}")
+        candidates.append(options)
+    candidates = tuple(candidates)
 
+    seeds = [tuple(select_model(model, weights))]
+    seeds.append(
+        tuple(min(options, key=lambda c: c.estimated_us) for options in candidates)
+    )
+    seeds.append(
+        tuple(
+            min(options, key=lambda c: c.transport_bytes_per_copy)
+            for options in candidates
+        )
+    )
+    seeds.append(
+        tuple(min(options, key=lambda c: c.padding_fraction) for options in candidates)
+    )
 
-def plan_optimal(model: Model) -> Plan:
-    """Reference planner, allowed to be slower.
-
-    TODO:
-    - search (L, C), tile shape and group placement for each matrix;
-    - enforce all-or-none group activation and L*C <= GROUPS;
-    - minimize padding then idle compute time, or whatever score the online
-      planner is asked to approach;
-    - use this as the oracle when judging the online heuristic.
-    """
-    raise NotImplementedError("TODO: implement the reference/optimal planner")
+    best = None
+    for seed in seeds:
+        plan = _descend(model, candidates, seed, scope, batches_per_call)
+        if best is None or _plan_key(plan) < _plan_key(best):
+            best = plan
+    assert best is not None
+    best.algorithm = "optimal"
+    return best
 
 
 def evaluate(plan: Plan) -> PlanMetrics:
-    """Compute padding, occupancy and batch metrics for a plan.
-
-    TODO:
-    - count useful and padded weight bytes from the logical shape and tile;
-    - count active compute tiles per chain and idle tiles per batch;
-    - count active groups (the split-channel count), not concurrent chains;
-    - count fully idle groups; partial-group idling must be impossible;
-    - count chains, matrices and serial batches separately;
-    - report row padding separately from column padding.
-    """
-    raise NotImplementedError("TODO: implement plan evaluation")
+    """Return the padding, occupancy and estimate metrics of a plan."""
+    return plan.metrics
 
 
 def print_model(model: Model) -> None:
@@ -1195,7 +1255,7 @@ def main(argv=None) -> int:
     parser.add_argument(
         "--pack",
         action="store_true",
-        help="pack selected grids into 8-group batches",
+        help="build and print the packed plan",
     )
     parser.add_argument(
         "--scope",
@@ -1227,7 +1287,10 @@ def main(argv=None) -> int:
         "--algorithm",
         choices=("online", "optimal"),
         default="online",
-        help="planner under test (both are TODO)",
+        help=(
+            "online scores one grid per matrix and packs it; optimal runs "
+            "an exhaustive coordinate search over all grid candidates"
+        ),
     )
     args = parser.parse_args(argv)
 
@@ -1261,8 +1324,8 @@ def main(argv=None) -> int:
             joint=args.joint,
             top_k=args.top_k,
             batches_per_call=args.batches_per_call,
+            algorithm=args.algorithm,
         )
-    print(f"planner={args.algorithm}: TODO")
     return 0
 
 
