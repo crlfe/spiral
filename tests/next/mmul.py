@@ -140,7 +140,16 @@ TILE_ROWS = {
 WARMUP = 5
 ITERS = 20
 
-DEFAULT_SPEC = "attn_kv:1536x512:q4_0;inp_gate:1536x256:q4_0;head_probe:512x512:q6_k"
+# Gemma 4 E2B, blocks 15-34: packed narrow projections, the 12k FFN
+# gate and down, the F16 per-layer projection, and one Q6_K head chunk.
+DEFAULT_SPEC = (
+    "attn_k:1536x512:q4_0,attn_v:1536x512:q4_0,"
+    "inp_gate:1536x256:q4_0,inp_proj:1536x256:q4_0;"
+    "ffn_gate:1536x12288:q4_0;"
+    "ffn_down:12288x1536:q4_0;"
+    "layer_proj:1536x8960:f16;"
+    "head_chunk:1536x2048:q6_k"
+)
 
 
 @dataclass(frozen=True)
