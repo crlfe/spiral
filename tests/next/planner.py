@@ -195,6 +195,27 @@ class GridCost:
         return self.padded_rows // self.grid.row_groups
 
     @property
+    def tile_bytes(self) -> int:
+        bits = QUANT_BITS_PER_WEIGHT[self.matmul.quant]
+        return math.ceil(self.grid.tile.rows * COLUMN_TILE * bits / 8)
+
+    @property
+    def tile_words(self) -> int:
+        stride = self.tile_bytes // TOKEN_BYTES
+        return stride // TOKEN_BYTES
+
+    @property
+    def tiles_per_object(self) -> int:
+        # Keep the mmul policy: largest of 1, 2, 4, 8 tiles that fits.
+        # TODO: choose from measured cost, including tail-aware sizes.
+        capacity = COMPUTE_SPLIT_WORDS // self.tile_words
+        if capacity < 1:
+            raise ValueError(
+                f"{self.matmul.name}: tile exceeds the compute split receive"
+            )
+        return max(size for size in (8, 4, 2, 1) if size <= capacity)
+
+    @property
     def col_tiles_per_compute(self) -> int:
         """Transport tiles per compute in one band, after column slicing."""
         return self.padded_cols // (
@@ -202,42 +223,68 @@ class GridCost:
         )
 
     @property
-    def split_objects_per_band(self) -> int:
-        # TODO: derive the object size from tiles_per_object (largest of 1, 2,
-        # 4, 8 that fits) and evaluate tail-aware sizes from measured cost.
-        # A short tail is a shorter receive, not padding.
-        bits = QUANT_BITS_PER_WEIGHT[self.matmul.quant]
-        weight_bytes = math.ceil(
-            self.rows_per_group * self.col_tiles_per_compute * COLUMN_TILE * bits / 8
+    def row_bands(self) -> int:
+        return ceil_div(self.rows_per_group, ACTIVATION_ELEMS)
+
+    @property
+    def row_tiles(self) -> tuple[int, ...]:
+        return tuple(
+            ceil_div(
+                min(
+                    ACTIVATION_ELEMS,
+                    self.rows_per_group - index * ACTIVATION_ELEMS,
+                ),
+                self.grid.tile.rows,
+            )
+            for index in range(self.row_bands)
         )
-        return ceil_div(weight_bytes, SPLIT_OBJECT_BYTES)
 
     @property
-    def bcast_objects_per_band(self) -> int:
-        return ceil_div(self.rows_per_group * TOKEN_BYTES, BCAST_OBJECT_BYTES)
+    def total_tiles(self) -> int:
+        return self.col_blocks * sum(
+            rows * self.col_tiles_per_compute for rows in self.row_tiles
+        )
 
     @property
-    def output_objects_per_band(self) -> int:
-        output_bytes = self.col_tiles_per_compute * COLUMN_TILE * TOKEN_BYTES
-        return ceil_div(output_bytes, OUTPUT_OBJECT_BYTES)
+    def total_words(self) -> int:
+        return self.total_tiles * self.tile_words
+
+    @property
+    def slots(self) -> int:
+        return ceil_div(self.total_words, INPUT_SPLIT_WORDS)
+
+    @property
+    def bcast_objects(self) -> int:
+        row_bands_config = self.row_bands + self.row_bands % 2
+        return 1 + self.col_blocks * row_bands_config + 1
+
+    @property
+    def outs(self) -> int:
+        return ceil_div(COMPUTE_COLUMNS * TOKEN_BYTES, OUTPUT_WORDS * 4)
+
+    @property
+    def out_objects(self) -> int:
+        return self.col_blocks * self.outs + ring_pad(self.col_blocks * self.outs)
 
     @property
     def split_bytes_per_copy(self) -> int:
-        objects = self.col_blocks * self.split_objects_per_band
-        objects += ring_pad(objects)
-        return self.grid.groups * COMPUTES_PER_GROUP * objects * SPLIT_OBJECT_BYTES
+        return (
+            self.grid.groups * self.slots * COMPUTES_PER_GROUP * INPUT_SPLIT_WORDS * 4
+        )
 
     @property
     def bcast_bytes_per_copy(self) -> int:
-        objects = self.col_blocks * self.bcast_objects_per_band
-        objects += ring_pad(objects)
-        return self.grid.groups * objects * BCAST_OBJECT_BYTES
+        return self.grid.groups * self.bcast_objects * INPUT_BCAST_WORDS * 4
 
     @property
     def output_bytes_per_copy(self) -> int:
-        objects = self.col_blocks * self.output_objects_per_band
-        objects += ring_pad(objects)
-        return self.grid.col_groups * COMPUTES_PER_GROUP * objects * OUTPUT_OBJECT_BYTES
+        return (
+            self.grid.col_groups
+            * self.out_objects
+            * COMPUTES_PER_GROUP
+            * OUTPUT_WORDS
+            * 4
+        )
 
     @property
     def transport_bytes_per_copy(self) -> int:
@@ -246,6 +293,25 @@ class GridCost:
             + self.bcast_bytes_per_copy
             + self.output_bytes_per_copy
         )
+
+    @property
+    def transfer_us(self) -> float:
+        return self.transport_bytes_per_copy / (TRANSFER_GBPS * 1e3)
+
+    @property
+    def compute_us(self) -> float:
+        rows = (
+            self.total_tiles
+            * self.grid.groups
+            * COMPUTES_PER_GROUP
+            * self.grid.tile.rows
+        )
+        return rows * COMPUTE_NS_PER_ROW / 1e3
+
+    @property
+    def estimated_us(self) -> float:
+        """Measured transfer and compute, overlapped."""
+        return max(self.transfer_us, self.compute_us)
 
     @property
     def copies_per_batch(self) -> int:
@@ -294,6 +360,7 @@ class PackedItem:
     bcast_bytes: int
     split_bytes: int
     output_bytes: int
+    compute_us: float
 
     @property
     def transport_bytes(self) -> int:
@@ -342,6 +409,10 @@ class Batch:
         return sum(item.output_bytes for item in self.items)
 
     @property
+    def compute_us(self) -> float:
+        return sum(item.compute_us for item in self.items)
+
+    @property
     def transport_bytes(self) -> int:
         return self.bcast_bytes + self.split_bytes + self.output_bytes
 
@@ -372,6 +443,7 @@ class PlanMetrics:
     transport_bytes: int = 0
     buffer_padding_bytes: int = 0
     transfer_us: float = 0.0
+    compute_us: float = 0.0
     dispatch_us: float = 0.0
     estimated_us: float = 0.0
     # TODO: add tile-seconds and the transfer/compute overlap estimate.
@@ -473,31 +545,23 @@ QUANT_BITS_PER_WEIGHT = {
     "q6_k": 6.5625,
 }
 
-# Transport objects and one-token activation/output sizes. Keep these in sync
+# Transport sizes and one-token activation/output sizes. Keep these in sync
 # with the fixed Design buffers in src/next/design.py.
 TOKEN_BYTES = 2
-BCAST_OBJECT_BYTES = 1024
-SPLIT_OBJECT_BYTES = 8192
-OUTPUT_OBJECT_BYTES = 1024
+ACTIVATION_ELEMS = 512
+INPUT_BCAST_WORDS = 256
+INPUT_SPLIT_WORDS = 2048
+COMPUTE_SPLIT_WORDS = 2048
+OUTPUT_WORDS = 256
 RING_SLOTS = 2
 
-# Placeholder cost constants. Replace with new-design measurements.
-DISPATCH_US = 70.0
-BANDWIDTH_GBPS = {
-    1: 14.2,
-    2: 26.9,
-    3: 35.2,
-    4: 41.0,
-    5: 45.0,
-    6: 49.4,
-    7: 52.5,
-    8: 55.5,
-}
-
-
-def bandwidth_gbps(active_groups: int) -> float:
-    """Approximate transport bandwidth for a batch's active group count."""
-    return BANDWIDTH_GBPS[active_groups]
+# Measured on the next-design mmul harness:
+# - a 27.5 MB f16 stream runs at ~56 GB/s;
+# - the per-wave fixed cost is ~10 us;
+# - the grouped tile kernel costs ~0.08 ns per output row.
+TRANSFER_GBPS = 56.0
+CALL_US = 10.0
+COMPUTE_NS_PER_ROW = 0.08
 
 
 def ceil_div(value: int, divisor: int) -> int:
@@ -621,16 +685,16 @@ SCORE_WEIGHTS = ScoreWeights()
 
 
 def grid_score(
-    cost: GridCost, weights: ScoreWeights = SCORE_WEIGHTS, max_work: int = 1
+    cost: GridCost, weights: ScoreWeights = SCORE_WEIGHTS, max_us: float = 1.0
 ) -> float:
     """Score a candidate; lower is better.
 
-    The score currently combines padded weight fraction, work-unit count
-    normalized by the matrix's largest candidate, idle groups, and serial
-    batches normalized by the matrix count.
+    The score combines padded weight fraction, the calibrated transfer and
+    compute estimate normalized by the matrix's largest candidate, idle
+    groups, and serial batches.
     """
     idle_fraction = (GROUPS - cost.active_groups) / GROUPS
-    work_fraction = cost.grids_per_copy / max_work if max_work else 0.0
+    work_fraction = cost.estimated_us / max_us if max_us else 0.0
     batch_fraction = cost.batches / cost.matmul.resident_count
     return (
         weights.padding * cost.padding_fraction
@@ -652,12 +716,12 @@ def top_grids(
     if not tiles:
         raise ValueError(f"{matmul.name}: no tile shape for {matmul.quant}")
     candidates = [cost for tile in tiles for cost in grid_candidates(matmul, tile)]
-    max_work = max(cost.grids_per_copy for cost in candidates)
+    max_us = max(cost.estimated_us for cost in candidates)
     return tuple(
         sorted(
             candidates,
             key=lambda cost: (
-                grid_score(cost, weights, max_work),
+                grid_score(cost, weights, max_us),
                 cost.padding_fraction,
                 cost.grids_per_copy,
                 cost.batches,
@@ -783,6 +847,7 @@ def pack_selected(
                     bcast_bytes=bcast_bytes,
                     split_bytes=split_bytes,
                     output_bytes=output_bytes,
+                    compute_us=cost.compute_us / cost.grids_per_copy,
                 )
             )
         batches.append(Batch(tuple(items)))
@@ -804,9 +869,11 @@ def pack_selected(
     split_bytes = sum(batch.split_bytes for batch in batches)
     output_bytes = sum(batch.output_bytes for batch in batches)
     transport_bytes = bcast_bytes + split_bytes + output_bytes
-    transfer_us = sum(
-        batch.transport_bytes / (bandwidth_gbps(batch.groups_used) * 1e3)
-        for batch in batches
+    transport_us = [batch.transport_bytes / (TRANSFER_GBPS * 1e3) for batch in batches]
+    transfer_us = sum(transport_us)
+    compute_us = sum(batch.compute_us for batch in batches)
+    batch_us = sum(
+        max(bus, batch.compute_us) for bus, batch in zip(transport_us, batches)
     )
     calls = (
         0
@@ -815,7 +882,7 @@ def pack_selected(
         if batches_per_call == 0
         else ceil_div(len(batches), batches_per_call)
     )
-    dispatch_us = DISPATCH_US * calls
+    dispatch_us = CALL_US * calls
     metrics = PlanMetrics(
         useful_weight_bytes=useful_bytes,
         padded_weight_bytes=padded_bytes,
@@ -855,8 +922,9 @@ def pack_selected(
         transport_bytes=transport_bytes,
         buffer_padding_bytes=max(0, split_bytes - weight_bytes),
         transfer_us=transfer_us,
+        compute_us=compute_us,
         dispatch_us=dispatch_us,
-        estimated_us=transfer_us + dispatch_us,
+        estimated_us=batch_us + dispatch_us,
     )
     return Plan(
         model=model,
@@ -970,8 +1038,9 @@ def print_packing(
     )
     print(
         f"  transfer={m.transfer_us / 1e3:.2f} ms "
+        f"compute={m.compute_us / 1e3:.2f} ms "
         f"dispatch={m.dispatch_us / 1e3:.2f} ms "
-        f"estimate={m.estimated_us / 1e3:.2f} ms (no compute)"
+        f"estimate={m.estimated_us / 1e3:.2f} ms"
     )
     for index, batch in enumerate(plan.batches[:4]):
         names = ", ".join(
