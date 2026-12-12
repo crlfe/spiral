@@ -31,8 +31,10 @@ NPU attached.
   Weight chunks are rounded down to whole quads, or to a pair or single below
   four tiles, so a group never crosses a 16-column row boundary. Without an
   explicit `LxC`, an op uses the grid with the least padded work per active
-  group and shares its wave's groups. `--tile-repeat N` calls the tile kernel
-  N times per receive as a compute-cost probe; its result is not validated.
+  group and shares its wave's groups. Each group splits its column band
+  across the four computes, so a narrow op does not move the full group
+  strip. `--tile-repeat N` calls the tile kernel N times per receive as a
+  compute-cost probe; its result is not validated.
 - `control.py`: pinned control-route check; `--run` reprograms a compute-tile
   program-memory slot. `--mlir-route` and `--mlir-pm` emit the two module
   variants.

@@ -56,11 +56,12 @@ work-versus-dispatch difference is visible by comparing two rep counts.
 ``--early-return tile|zero|store`` makes a kernel return immediately for
 timing probes. ``--tile-repeat N`` runs the tile kernel N times per receive;
 its output is not validated, so use it only as a timing probe. The tile
-kernel groups four 16-column tiles per activation row. Without an explicit
-LxC, an op takes the grid with the least padded tile work per active group
-and shares its wave's groups. The report includes the total transported
-bytes and the logical weight bytes, so the weight bandwidth excludes band
-and buffer padding.
+kernel groups four 16-column tiles per activation row. Within a band the
+four computes take distinct column slices, so a narrow op moves only its
+own columns. Without an explicit LxC, an op takes the grid with the least
+padded tile work per active group and shares its wave's groups. The report
+includes the total transported bytes and the logical weight bytes, so the
+weight bandwidth excludes band and buffer padding.
 """
 
 from __future__ import annotations
@@ -230,17 +231,25 @@ def _shape(text: str) -> tuple[int, int] | None:
 def _auto_grid(rows: int, cols: int, quant: str, max_groups: int) -> tuple[int, int]:
     """Return the L x C grid with the least padded work per active group."""
     tile_rows = TILE_ROWS[quant]
-    per_group = CONFIG.computes_per_group * COMPUTE_COLUMNS
+    computes = CONFIG.computes_per_group
+    per_group = computes * COMPUTE_COLUMNS
     best = None
     for row_groups in range(1, max_groups + 1):
         for col_groups in range(1, max_groups // row_groups + 1):
             row_unit = row_groups * tile_rows
             padded_rows = _ceil_div(rows, row_unit) * row_unit
             col_unit = col_groups * per_group
-            padded_cols = _ceil_div(cols, col_unit) * col_unit
+            bands = _ceil_div(cols, col_unit)
+            if bands == 1:
+                slice_cols = _ceil_div(cols, col_groups * computes)
+                slice_tiles = _ceil_div(slice_cols, COLUMN_TILE)
+                slice_tiles += (-slice_tiles) % 4
+                slice_tiles = min(slice_tiles, COMPUTE_COLUMNS // COLUMN_TILE)
+                padded_cols = col_groups * computes * slice_tiles * COLUMN_TILE
+            else:
+                padded_cols = bands * col_unit
             tiles = (padded_rows // tile_rows) * (padded_cols // COLUMN_TILE)
             groups = row_groups * col_groups
-            bands = _ceil_div(cols, col_unit)
             key = (tiles / groups, tiles, bands, groups, row_groups)
             if best is None or key < best[0]:
                 best = (key, row_groups, col_groups)
@@ -309,7 +318,7 @@ def _parse_op(item: str, index: int) -> Mmul:
     )
 
 
-def parse_waves(spec: str) -> tuple[tuple[Mmul, ...], ...]:
+def parse_waves(spec: str, broadcast_all: bool = False) -> tuple[tuple[Mmul, ...], ...]:
     """Parse comma-separated wave members separated by semicolons."""
     waves = []
     names = set()
@@ -333,7 +342,16 @@ def parse_waves(spec: str) -> tuple[tuple[Mmul, ...], ...]:
                 op.row_groups * op.col_groups for op in wave if not op.auto_grid
             )
             auto_ops = [op for op in wave if op.auto_grid]
-            if auto_ops:
+            if auto_ops and broadcast_all:
+                for position, op in enumerate(wave):
+                    if op.auto_grid:
+                        wave[position] = replace(
+                            op,
+                            row_groups=1,
+                            col_groups=CONFIG.groups,
+                            auto_grid=False,
+                        )
+            elif auto_ops:
                 budget = (CONFIG.groups - explicit_groups) // len(auto_ops)
                 if budget < 1:
                     raise ValueError(
@@ -392,6 +410,13 @@ def _make_entry(mmul: Mmul, config: DesignConfig) -> _Entry:
         for index in range(row_bands)
     )
     col_tiles = COMPUTE_COLUMNS // COLUMN_TILE
+    computes = config.computes_per_group
+    if col_bands == 1:
+        # The group's computes each take a distinct slice of the output width.
+        slice_cols = _ceil_div(mmul.cols, mmul.col_groups * computes)
+        col_tiles = _ceil_div(slice_cols, COLUMN_TILE)
+        col_tiles += (-col_tiles) % 4
+        col_tiles = min(col_tiles, COMPUTE_COLUMNS // COLUMN_TILE)
     # The tile kernel runs whole quads, and a quad must not cross a 16-column
     # row boundary, so keep whole quads. Below four tiles, a pair or a single
     # is the only valid group (three would start a pair at column 31).
@@ -602,23 +627,26 @@ def _tile_contribution(tile_id: int, tile_rows: int, tile_elems: int) -> np.ndar
     return _pattern(indices, tile_id).astype(np.float32).sum(axis=0)
 
 
-def _expected_bands(entry: _Entry) -> list[np.ndarray]:
+def _expected_bands(entry: _Entry, computes: int) -> list[list[np.ndarray]]:
+    total_rows = sum(entry.row_tiles)
     bands = []
-    tile_elems = entry.tile_elems
-    tile_id = 0
     for band in range(entry.col_bands):
-        accum = np.zeros(COMPUTE_COLUMNS, dtype=np.float32)
-        for row_tiles in entry.row_tiles:
-            for tile_index in range(row_tiles * entry.col_tiles):
-                col_tile = tile_index % entry.col_tiles
-                start = col_tile * COLUMN_TILE
-                accum[start : start + COLUMN_TILE] += _tile_contribution(
-                    tile_id,
-                    entry.tile_rows,
-                    tile_elems,
-                )
-                tile_id += 1
-        bands.append(accum.astype(BF16))
+        per_compute = []
+        for compute in range(computes):
+            accum = np.zeros(COMPUTE_COLUMNS, dtype=np.float32)
+            for row in range(total_rows):
+                for col_tile in range(entry.col_tiles):
+                    tile_id = (
+                        (band * total_rows + row) * computes + compute
+                    ) * entry.col_tiles + col_tile
+                    start = col_tile * COLUMN_TILE
+                    accum[start : start + COLUMN_TILE] += _tile_contribution(
+                        tile_id,
+                        entry.tile_rows,
+                        entry.tile_elems,
+                    )
+            per_compute.append(accum.astype(BF16))
+        bands.append(per_compute)
     return bands
 
 
@@ -670,26 +698,33 @@ def _fill_sources(
             )
 
     for entry in plan.entries:
-        stream = np.zeros(entry.total_words, dtype=np.int32)
-        stream_bf = stream.view(BF16)
-        tile_id = 0
-        position = 0
-        for _ in range(entry.col_bands):
-            for row_tiles in entry.row_tiles:
-                for _ in range(row_tiles * entry.col_tiles):
-                    stream_bf[position : position + entry.tile_elems] = _pattern(
-                        np.arange(entry.tile_elems),
-                        tile_id,
-                    )
-                    position += entry.tile_stride
-                    tile_id += 1
+        total_rows = sum(entry.row_tiles)
+        streams = []
+        for compute in range(computes):
+            stream = np.zeros(entry.slots * split_words, dtype=np.int32)
+            stream_bf = stream.view(BF16)
+            position = 0
+            for band in range(entry.col_bands):
+                for row in range(total_rows):
+                    for col_tile in range(entry.col_tiles):
+                        tile_id = (
+                            (band * total_rows + row) * computes + compute
+                        ) * entry.col_tiles + col_tile
+                        stream_bf[position : position + entry.tile_elems] = _pattern(
+                            np.arange(entry.tile_elems),
+                            tile_id,
+                        )
+                        position += entry.tile_stride
+            streams.append(stream)
 
         per_group = entry.slots * computes * split_words
         for group_index in range(len(entry.active_groups)):
             group_base = entry.split_offset + group_index * per_group
             for slot in range(entry.slots):
-                chunk = stream[slot * split_words : (slot + 1) * split_words]
                 for compute in range(computes):
+                    chunk = streams[compute][
+                        slot * split_words : (slot + 1) * split_words
+                    ]
                     base = group_base + (slot * computes + compute) * split_words
                     split[base : base + len(chunk)] = chunk
 
@@ -698,7 +733,7 @@ def _fill_expected(
     plan: _Plan, expected: np.ndarray, computes: int, out_w: int
 ) -> None:
     for entry in plan.entries:
-        bands = _expected_bands(entry)
+        bands = _expected_bands(entry, computes)
         per_group = entry.out_objects * computes * out_w
         region = None
         for group_index in range(len(entry.write_groups)):
@@ -707,9 +742,8 @@ def _fill_expected(
             region = region.reshape(-1, COMPUTE_COLUMNS)
             for object_index in range(entry.out_objects):
                 band = min(object_index // entry.outs, entry.col_bands - 1)
-                region[object_index * computes : (object_index + 1) * computes, :] = (
-                    bands[band]
-                )
+                for compute in range(computes):
+                    region[object_index * computes + compute, :] = bands[band][compute]
 
 
 def build(
@@ -721,7 +755,7 @@ def build(
     tile_repeat: int = 1,
 ):
     """Return the resolved MLIR module for one simulated mmul list."""
-    waves = parse_waves(DEFAULT_SPEC) if waves is None else waves
+    waves = parse_waves(DEFAULT_SPEC, broadcast_all) if waves is None else waves
     skipped = {item for item in skip.split(",") if item}
     design = Design(config)
     plan = _prepare(config, waves, broadcast_all)
@@ -1025,7 +1059,7 @@ def simulate(
 ):
     return build(
         CONFIG,
-        parse_waves(spec),
+        parse_waves(spec, bool(broadcast_all)),
         bool(broadcast_all),
         reps,
         skip,
@@ -1042,7 +1076,7 @@ def run(
     skip: str = "",
     tile_repeat: int = 1,
 ) -> int:
-    waves = parse_waves(spec)
+    waves = parse_waves(spec, broadcast_all)
     plan = _prepare(CONFIG, waves, broadcast_all)
     computes = CONFIG.computes_per_group
 
@@ -1223,7 +1257,7 @@ def main(argv=None) -> int:
             text = str(
                 build(
                     CONFIG,
-                    parse_waves(spec),
+                    parse_waves(spec, broadcast_all),
                     broadcast_all,
                     args.reps,
                     skip,
