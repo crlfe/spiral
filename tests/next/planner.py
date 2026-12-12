@@ -24,6 +24,9 @@ Group model:
   Most shapes land between those extremes.
 - Independent matrices can occupy disjoint group grids. Idle whole groups only
   when there is no concurrent work to fill them.
+- A unit is ready only after every matrix in its ``deps`` finishes. A batch is
+  one frontier, so a producer and its consumer never share a batch. The model
+  graph is enforced for active scope.
 
 Outputs:
 
@@ -76,6 +79,10 @@ class Matmul:
     quant: str
     resident_count: int = 1
     active_count: int = 1
+
+    # Producer matrices that must finish before this one starts. Dependencies
+    # are enforced for active scope, where each matrix has one copy in flight.
+    deps: tuple[str, ...] = ()
 
     # TODO: record per-expert scale/bias, activation layout and output kind.
 
@@ -535,32 +542,116 @@ MODELS: tuple[Model, ...] = (
     Model(
         "gemma4_e2b_q4_0",
         (
-            Matmul("ffn_gate_6144", 1536, 6144, "q4_0", resident_count=15),
-            Matmul("ffn_up_6144", 1536, 6144, "q4_0", resident_count=15),
-            Matmul("ffn_down_6144", 6144, 1536, "q4_0", resident_count=15),
-            Matmul("ffn_gate_12288", 1536, 12288, "q4_0", resident_count=20),
-            Matmul("ffn_up_12288", 1536, 12288, "q4_0", resident_count=20),
-            Matmul("ffn_down_12288", 12288, 1536, "q4_0", resident_count=20),
+            Matmul(
+                "ffn_gate_6144",
+                1536,
+                6144,
+                "q4_0",
+                resident_count=15,
+                deps=("attn_k", "attn_v", "inp_proj"),
+            ),
+            Matmul(
+                "ffn_up_6144",
+                1536,
+                6144,
+                "q4_0",
+                resident_count=15,
+                deps=("attn_k", "attn_v", "inp_proj"),
+            ),
+            Matmul(
+                "ffn_down_6144",
+                6144,
+                1536,
+                "q4_0",
+                resident_count=15,
+                deps=("ffn_gate_6144", "ffn_up_6144"),
+            ),
+            Matmul(
+                "ffn_gate_12288",
+                1536,
+                12288,
+                "q4_0",
+                resident_count=20,
+                deps=("attn_k", "attn_v", "inp_proj"),
+            ),
+            Matmul(
+                "ffn_up_12288",
+                1536,
+                12288,
+                "q4_0",
+                resident_count=20,
+                deps=("attn_k", "attn_v", "inp_proj"),
+            ),
+            Matmul(
+                "ffn_down_12288",
+                12288,
+                1536,
+                "q4_0",
+                resident_count=20,
+                deps=("ffn_gate_12288", "ffn_up_12288"),
+            ),
             Matmul("attn_k", 1536, 512, "q4_0", resident_count=15),
             Matmul("attn_v", 1536, 512, "q4_0", resident_count=15),
-            Matmul("inp_gate", 1536, 256, "q4_0", resident_count=35),
-            Matmul("inp_proj", 1536, 256, "q4_0", resident_count=35),
+            Matmul(
+                "inp_gate",
+                1536,
+                256,
+                "q4_0",
+                resident_count=35,
+                deps=("per_layer_model_proj",),
+            ),
+            Matmul(
+                "inp_proj", 1536, 256, "q4_0", resident_count=35, deps=("inp_gate",)
+            ),
             Matmul("per_layer_model_proj", 1536, 8960, "f16", resident_count=1),
-            Matmul("token_embd_head", 1536, 262144, "q6_k", resident_count=1),
+            Matmul(
+                "token_embd_head",
+                1536,
+                262144,
+                "q6_k",
+                resident_count=1,
+                deps=("ffn_down_6144", "ffn_down_12288"),
+            ),
         ),
-        "Dense target; one 64-row tile is sufficient for Q4_0.",
+        "Dense target; one 64-row tile is sufficient for Q4_0. One-layer deps: "
+        "PLE->inp_gate->inp_proj, attention and inp_proj->FFN gate/up->down, "
+        "head last; the attention output itself is not in the inventory.",
     ),
     Model(
         "gemma4_26b_a4b_q4_0",
         (
             Matmul("ffn_gate_up_exps", 2816, 1408, "q4_0", 128, 8),
-            Matmul("ffn_down_exps", 704, 2816, "q4_0", 128, 8),
+            Matmul(
+                "ffn_down_exps",
+                704,
+                2816,
+                "q4_0",
+                128,
+                8,
+                deps=("ffn_gate_up_exps",),
+            ),
             Matmul("ffn_gate", 2816, 2112, "q4_0", resident_count=30),
             Matmul("ffn_up", 2816, 2112, "q4_0", resident_count=30),
-            Matmul("ffn_down", 2112, 2816, "q4_0", resident_count=30),
-            Matmul("token_embd_head", 2816, 262144, "q6_k", resident_count=1),
+            Matmul(
+                "ffn_down",
+                2112,
+                2816,
+                "q4_0",
+                resident_count=30,
+                deps=("ffn_gate", "ffn_up"),
+            ),
+            Matmul(
+                "token_embd_head",
+                2816,
+                262144,
+                "q6_k",
+                resident_count=1,
+                deps=("ffn_down_exps", "ffn_down"),
+            ),
         ),
-        "MoE target: 128 experts, 8 active; 704/2112 need 64-row tiles.",
+        "MoE target: 128 experts, 8 active; 704/2112 need 64-row tiles. Deps: "
+        "expert gate/up->expert down, dense gate/up->dense down, head last. "
+        "Attention and per-expert pipelining are not modeled.",
     ),
     Model(
         "qwen3.6_35b_a3b",
@@ -814,8 +905,10 @@ def pack_selected(
 
     Each unit is one column band over all reduction rows with an L*C group cost.
     Packing uses only the group count; the plan runner owns the (L, C)
-    placement onto the eight groups. Matrix dependencies are not enforced yet;
-    the active-copy limit is the only concurrency constraint.
+    placement onto the eight groups. A unit is only ready when every matrix in
+    its ``deps`` has finished, and a batch never mixes a producer with its
+    consumer. Dependencies apply to active scope; resident scope schedules every
+    weight copy and does not model layer instances yet.
 
     ``batches_per_call`` groups consecutive batches into one control program.
     Zero means one control program for the whole plan.
@@ -833,11 +926,28 @@ def pack_selected(
         )
         for cost in selected
     ]
+    deps = {cost.matmul.name: cost.matmul.deps for cost in selected}
+    has_deps = any(deps.values())
+    if has_deps and scope != "active":
+        # Resident scope schedules every weight copy; layer instances and their
+        # ordering are not modeled yet, so the graph does not apply.
+        has_deps = False
+    if has_deps:
+        unknown = {dep for names in deps.values() for dep in names if dep not in deps}
+        if unknown:
+            raise ValueError(f"unknown dependencies: {sorted(unknown)}")
+    done: set[str] = set()
     batches: list[Batch] = []
 
     while True:
         candidates = []
+        blocked = []
         for matrix_index, cost in enumerate(selected):
+            if all(units == 0 for units in remaining[matrix_index]):
+                continue
+            if has_deps and not all(dep in done for dep in cost.matmul.deps):
+                blocked.append(cost.matmul.name)
+                continue
             active = [
                 copy for copy, units in enumerate(remaining[matrix_index]) if units > 0
             ][: cost.matmul.active_count]
@@ -845,6 +955,11 @@ def pack_selected(
                 unit_index = cost.grids_per_copy - remaining[matrix_index][copy]
                 candidates.append((cost, matrix_index, copy, unit_index))
         if not candidates:
+            if blocked:
+                raise RuntimeError(
+                    "dependency cycle or unscheduled prerequisites: "
+                    + ", ".join(sorted(blocked))
+                )
             break
 
         candidates.sort(
@@ -896,6 +1011,9 @@ def pack_selected(
                 )
             )
         batches.append(Batch(tuple(items)))
+        for matrix_index, cost in enumerate(selected):
+            if all(units == 0 for units in remaining[matrix_index]):
+                done.add(cost.matmul.name)
 
     used_slots = sum(batch.groups_used for batch in batches)
     idle_slots = sum(batch.idle_groups for batch in batches)
@@ -974,7 +1092,7 @@ def pack_selected(
         dispatch_us=dispatch_us,
         estimated_us=batch_us + dispatch_us,
     )
-    return Plan(
+    plan = Plan(
         model=model,
         algorithm="pack",
         scope=scope,
@@ -983,6 +1101,34 @@ def pack_selected(
         batches=batches,
         metrics=metrics,
     )
+    if has_deps:
+        errors = check_dependencies(plan)
+        if errors:
+            raise ValueError("dependency check failed: " + "; ".join(errors))
+    return plan
+
+
+def check_dependencies(plan: Plan) -> list[str]:
+    """Return violations of the model's producer/consumer edges in a plan."""
+    first: dict[str, int] = {}
+    last: dict[str, int] = {}
+    for index, batch in enumerate(plan.batches):
+        for item in batch.items:
+            name = item.matmul.name
+            first.setdefault(name, index)
+            last[name] = index
+    by_name = {matmul.name: matmul for matmul in plan.model.matmuls}
+    errors = []
+    for name, start in first.items():
+        for dep in by_name[name].deps:
+            if dep not in first:
+                errors.append(f"{name}: dependency {dep} is not scheduled")
+            elif last[dep] >= start:
+                errors.append(
+                    f"{name}: starts at batch {start} but "
+                    f"{dep} ends at batch {last[dep]}"
+                )
+    return errors
 
 
 def pack_model(
@@ -1069,6 +1215,10 @@ def print_packing(
     print_selected(model, plan.selected)
     m = plan.metrics
     print(f"\npacking: {model.name} scope={plan.scope} algorithm={plan.algorithm}")
+    edges = [(m.name, dep) for m in model.matmuls for dep in m.deps]
+    if edges:
+        state = "check=ok" if plan.scope == "active" else "ignored for resident scope"
+        print(f"  dependencies: {len(edges)} edges, {state}")
     print(
         f"  batches={m.serial_batches} calls={m.calls} units={m.grid_units} "
         f"streams={sum(batch.streams for batch in plan.batches)} "
