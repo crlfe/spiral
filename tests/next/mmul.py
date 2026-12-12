@@ -96,7 +96,7 @@ from design import (
 )
 
 CONFIG = DesignConfig(
-    input_split_bytes=8 * 1024,
+    input_split_bytes=2 * 1024,
     compute_split_bytes=8 * 1024,
     accum_bytes=2 * 1024,
     config_bytes=1 * 1024,
