@@ -201,6 +201,7 @@ class _Entry:
     bcast_words: int
     split_words: int
     out_words: int
+    bcast_all: bool
 
     @property
     def row_bands_config(self) -> int:
@@ -327,7 +328,7 @@ def _parse_op(item: str, index: int) -> Mmul:
     )
 
 
-def parse_waves(spec: str, broadcast_all: bool = False) -> tuple[tuple[Mmul, ...], ...]:
+def parse_waves(spec: str, bcast_mode: str = "auto") -> tuple[tuple[Mmul, ...], ...]:
     """Parse comma-separated wave members separated by semicolons."""
     waves = []
     names = set()
@@ -347,11 +348,13 @@ def parse_waves(spec: str, broadcast_all: bool = False) -> tuple[tuple[Mmul, ...
             index += 1
             wave.append(op)
         if wave:
+            if bcast_mode == "all" and len(wave) > 1:
+                raise ValueError("--bcast all cannot run multi-op waves")
             explicit_groups = sum(
                 op.row_groups * op.col_groups for op in wave if not op.auto_grid
             )
             auto_ops = [op for op in wave if op.auto_grid]
-            if auto_ops and broadcast_all:
+            if auto_ops and bcast_mode == "all":
                 for position, op in enumerate(wave):
                     if op.auto_grid:
                         wave[position] = replace(
@@ -498,6 +501,7 @@ def _make_entry(mmul: Mmul, config: DesignConfig) -> _Entry:
         bcast_words=0,
         split_words=0,
         out_words=0,
+        bcast_all=False,
     )
 
 
@@ -554,7 +558,7 @@ def _place_waves(
 def _make_plan(
     config: DesignConfig,
     ops: tuple[Mmul, ...],
-    broadcast_all: bool,
+    bcast_mode: str,
     waves: tuple[tuple[int, ...], ...],
 ) -> _Plan:
     computes = config.computes_per_group
@@ -562,9 +566,21 @@ def _make_plan(
     split_cursor = 0
     out_cursor = 0
     entries = []
-    for mmul in ops:
+    wave_lengths = {index: len(wave) for wave in waves for index in wave}
+    for index, mmul in enumerate(ops):
         entry = _make_entry(mmul, config)
-        bcast_streams = 1 if broadcast_all else len(entry.active_groups)
+        if bcast_mode == "all":
+            bcast_all = True
+        elif bcast_mode == "group":
+            bcast_all = False
+        else:
+            bcast_all = (
+                wave_lengths.get(index, 0) == 1
+                and mmul.row_groups == 1
+                and mmul.col_groups == config.groups
+                and (mmul.group_start or 0) == 0
+            )
+        bcast_streams = 1 if bcast_all else len(entry.active_groups)
         bcast_words = bcast_streams * entry.bcast_objects * config.input_bcast_words
         split_words = (
             len(entry.active_groups) * entry.slots * computes * config.input_split_words
@@ -581,6 +597,7 @@ def _make_plan(
                 bcast_words=bcast_words,
                 split_words=split_words,
                 out_words=out_words,
+                bcast_all=bcast_all,
             )
         )
         bcast_cursor += bcast_words
@@ -615,12 +632,14 @@ def _validate_broadcast_all(
 def _prepare(
     config: DesignConfig,
     waves: tuple[tuple[Mmul, ...], ...],
-    broadcast_all: bool,
+    bcast_mode: str,
 ) -> _Plan:
+    if bcast_mode not in ("auto", "group", "all"):
+        raise ValueError(f"unknown broadcast mode {bcast_mode!r}")
     placed, wave_indices = _place_waves(waves, config.groups)
-    if broadcast_all:
+    if bcast_mode == "all":
         _validate_broadcast_all(placed, wave_indices, config.groups)
-    return _make_plan(config, placed, broadcast_all, wave_indices)
+    return _make_plan(config, placed, bcast_mode, wave_indices)
 
 
 def _tap(total_words: int, offset: int, length: int) -> TensorAccessPattern:
@@ -691,12 +710,11 @@ def _fill_sources(
     split: np.ndarray,
     computes: int,
     split_words: int,
-    broadcast_all: bool,
 ) -> None:
     bcast.view(BF16)[:] = np.asarray(1.0, dtype=BF16)
     for entry in plan.entries:
         per_group = entry.bcast_objects * (CONFIG.input_bcast_bytes // 4)
-        if broadcast_all:
+        if entry.bcast_all:
             regions = [(entry.bcast_offset, True)]
         else:
             regions = [
@@ -761,16 +779,16 @@ def _fill_expected(
 def build(
     config: DesignConfig = CONFIG,
     waves: tuple[tuple[Mmul, ...], ...] | None = None,
-    broadcast_all: bool = False,
+    bcast_mode: str = "auto",
     reps: int = 1,
     skip: str = "",
     tile_repeat: int = 1,
 ):
     """Return the resolved MLIR module for one simulated mmul list."""
-    waves = parse_waves(DEFAULT_SPEC, broadcast_all) if waves is None else waves
+    waves = parse_waves(DEFAULT_SPEC, bcast_mode) if waves is None else waves
     skipped = {item for item in skip.split(",") if item}
     design = Design(config)
-    plan = _prepare(config, waves, broadcast_all)
+    plan = _prepare(config, waves, bcast_mode)
     computes = config.computes_per_group
     out_w = config.output_words
     bc_w = config.input_bcast_words
@@ -991,7 +1009,7 @@ extern "C" void mmul_store(const float *accum, int32_t *out) {{
     def control(ctx: ControlContext, bcast_src, split_src, out_dst):
         def transfer(entry, task_group):
             per_group_bcast = entry.bcast_objects * bc_w
-            if broadcast_all:
+            if entry.bcast_all:
                 if entry.bcast_words:
                     ctx.broadcast_all.fill(
                         bcast_src,
@@ -1064,15 +1082,15 @@ def simulate(
     out: iron.Out,
     *,
     spec: iron.CompileTime[str] = DEFAULT_SPEC,
-    broadcast_all: iron.CompileTime[int] = 0,
+    bcast_mode: iron.CompileTime[str] = "auto",
     reps: iron.CompileTime[int] = 1,
     skip: iron.CompileTime[str] = "",
     tile_repeat: iron.CompileTime[int] = 1,
 ):
     return build(
         CONFIG,
-        parse_waves(spec, bool(broadcast_all)),
-        bool(broadcast_all),
+        parse_waves(spec, bcast_mode),
+        bcast_mode,
         reps,
         skip,
         tile_repeat,
@@ -1081,15 +1099,15 @@ def simulate(
 
 def run(
     spec: str,
-    broadcast_all: bool = False,
+    bcast_mode: str = "auto",
     reps: int = 1,
     warmup: int = WARMUP,
     iters: int = ITERS,
     skip: str = "",
     tile_repeat: int = 1,
 ) -> int:
-    waves = parse_waves(spec, broadcast_all)
-    plan = _prepare(CONFIG, waves, broadcast_all)
+    waves = parse_waves(spec, bcast_mode)
+    plan = _prepare(CONFIG, waves, bcast_mode)
     computes = CONFIG.computes_per_group
 
     bcast_np = np.zeros((plan.bcast_words,), dtype=np.int32)
@@ -1100,7 +1118,6 @@ def run(
         split_np,
         computes,
         CONFIG.input_split_words,
-        broadcast_all,
     )
     out = iron.zeros((plan.out_words,), dtype=np.int32)
     bench = run_iters(
@@ -1109,7 +1126,7 @@ def run(
         iron.tensor(split_np),
         out,
         spec=spec,
-        broadcast_all=int(broadcast_all),
+        bcast_mode=bcast_mode,
         reps=reps,
         skip=skip,
         tile_repeat=tile_repeat,
@@ -1145,7 +1162,12 @@ def run(
     split_objects = split_bytes // CONFIG.input_split_bytes
     out_objects = out_bytes // CONFIG.output_bytes
     total_bands = sum(entry.col_bands for entry in plan.entries)
-    mode = "all" if broadcast_all else "group"
+    all_entries = sum(1 for entry in plan.entries if entry.bcast_all)
+    mode = (
+        f"auto ({all_entries}/{len(plan.entries)} all)"
+        if bcast_mode == "auto"
+        else bcast_mode
+    )
     skipped = f", early-return={skip}" if skip else ""
     repeat = f", tile-repeat={tile_repeat}" if tile_repeat != 1 else ""
     print(
@@ -1224,9 +1246,12 @@ def main(argv=None) -> int:
     )
     parser.add_argument(
         "--bcast",
-        choices=("group", "all"),
-        default="group",
-        help="broadcast activations per group, or once from group 0",
+        choices=("auto", "group", "all"),
+        default="auto",
+        help=(
+            "auto uses one broadcast for single-wave L=1, C=all ops; "
+            "group or all force the mode"
+        ),
     )
     parser.add_argument(
         "--reps",
@@ -1262,15 +1287,15 @@ def main(argv=None) -> int:
         parser.error("--iters must be positive")
 
     spec = ";".join(args.op) if args.op else DEFAULT_SPEC
-    broadcast_all = args.bcast == "all"
+    bcast_mode = args.bcast
     skip = ",".join(args.early_return)
     try:
         if args.mlir is not None:
             text = str(
                 build(
                     CONFIG,
-                    parse_waves(spec, broadcast_all),
-                    broadcast_all,
+                    parse_waves(spec, bcast_mode),
+                    bcast_mode,
                     args.reps,
                     skip,
                     args.tile_repeat,
@@ -1279,7 +1304,7 @@ def main(argv=None) -> int:
         else:
             return run(
                 spec,
-                broadcast_all,
+                bcast_mode,
                 args.reps,
                 args.warmup,
                 args.iters,

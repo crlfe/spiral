@@ -9,7 +9,7 @@ NPU attached.
 ## Tests
 
 - `smoke.py`: full dataflow with toy int32 compute;
-  `--bcast group|all`.
+  `--bcast auto|group|all`.
 - `memory.py`: mmul-shaped transport bandwidth probe.
 - `dynamic_dma.py`: mixed-size compute-pushed receives through
   `src/next/dynamic_dma.py`; `--check` validates the generated IR without the
@@ -26,7 +26,7 @@ NPU attached.
   next one. Each `--op` is one wave and its comma-separated members must fit
   together. Members use
   `[NAME:]ROWSxCOLS:QUANT[:LxC[@START]]`; repeat `--op` for later waves. Also
-  supports `--bcast group|all`, `--reps N`, `--early-return tile|zero|store`
+  supports `--bcast auto|group|all`, `--reps N`, `--early-return tile|zero|store`
   timing probes, `run_iters` timing, and total and logical-weight bandwidth.
   Weight chunks use the largest of 1, 2, 4, or 8 tiles that fits the
   compute receive, so a group never crosses a 16-column row boundary.
@@ -59,7 +59,7 @@ python tests/next/mmul.py --op ffn_gate:2816x2112:q4_0:4x2
 python tests/next/mmul.py --op ffn_down:704x2816:q4_0:1x4
 python tests/next/mmul.py \
     --op down:704x2816:q4_0:1x4,gate:2048x512:q4_k:1x4
-python tests/next/mmul.py --bcast all
+python tests/next/mmul.py --bcast group
 python tests/next/mmul.py --reps 2
 python tests/next/mmul.py --early-return tile
 python tests/next/control.py --run
