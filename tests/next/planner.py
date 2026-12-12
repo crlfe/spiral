@@ -273,8 +273,14 @@ class GridCost:
         )
 
     @property
+    def bcast_all(self) -> bool:
+        """A single L=1, C=all op can share one config and activation stream."""
+        return self.grid.row_groups == 1 and self.grid.col_groups == GROUPS
+
+    @property
     def bcast_bytes_per_copy(self) -> int:
-        return self.grid.groups * self.bcast_objects * INPUT_BCAST_WORDS * 4
+        streams = 1 if self.bcast_all else self.grid.groups
+        return streams * self.bcast_objects * INPUT_BCAST_WORDS * 4
 
     @property
     def output_bytes_per_copy(self) -> int:
@@ -1065,7 +1071,7 @@ def print_selected(
         selected = select_model(model, weights)
     print(f"\nselected grids: {model.name}")
     print(
-        "  matrix                   prows   pcols   L  C  groups  chains "
+        "  matrix                   prows   pcols   L  C  groups  bc  chains "
         " est_b   units  pad"
     )
     for cost in selected:
@@ -1073,7 +1079,7 @@ def print_selected(
             f"  {cost.matmul.name:24s} {cost.padded_rows:7d} "
             f"{cost.padded_cols:7d} {cost.grid.row_groups:3d} "
             f"{cost.grid.col_groups:2d} {cost.active_groups:6d} "
-            f"{cost.chains:6d} {cost.batches:7d} "
+            f"{'all' if cost.bcast_all else 'grp':>3s} {cost.chains:6d} {cost.batches:7d} "
             f"{cost.grids_per_copy:6d} {cost.padding_fraction:5.2f}"
         )
 
