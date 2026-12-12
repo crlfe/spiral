@@ -41,8 +41,8 @@ NPU attached.
 - `chain.py`: runtime-configured east cascade chains.
 - `planner.py`: planner for packing matmuls into cascade chains.
   `--algorithm online` scores one grid per matrix; `optimal` coordinate-searches
-  every grid candidate. Grid units pack by group count; placing them on the
-  eight groups is left to a plan runner. Reports padding, idle groups,
+  every grid candidate. Column-band units pack by group count; placing them on
+  the eight groups is left to a plan runner. Reports padding, idle groups,
   buffer-rounded transport, and measured wave/stream fixed costs across model
   inventories and tile sets.
 

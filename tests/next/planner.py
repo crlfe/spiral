@@ -13,6 +13,9 @@ Group model:
 - A matrix uses an L x C grid of groups. L groups form a chain and divide the
   rows; C groups cover independent column bands. The grid uses L*C groups and
   C*COMPUTES_PER_GROUP chains of length L.
+- The scheduling unit is one column band over all reduction rows. Row bands are
+  internal to the unit, as they are inside one mmul operation; they are not
+  independently schedulable because they accumulate into one output.
 - A compute tile covers 512 output columns (32 transport tiles), so a group's
   four computes cover 2048 columns before slicing. With a 64-row tile,
   (L, C) = (1, 8) covers 64x16384, (2, 4) covers 128x8192, and (8, 1) covers
@@ -33,9 +36,8 @@ Outputs:
   into control programs with ``--batches-per-call``; zero puts the whole plan
   in one call.
 
-TODO: fill in the model and tile tables from the target artifacts, calibrate
-the placeholder bandwidth table, then build the online heuristic and the
-slower reference/optimal planner.
+TODO: fill in the model and tile tables from the target artifacts, then add
+dependencies and the resident/active semantics.
 """
 
 from __future__ import annotations
@@ -165,7 +167,8 @@ class GridCost:
 
     @property
     def grids_per_copy(self) -> int:
-        return self.row_blocks * self.col_blocks
+        """Schedulable units per copy: one per column band."""
+        return self.col_blocks
 
     @property
     def row_padding(self) -> int:
@@ -190,10 +193,14 @@ class GridCost:
         return 1.0 - self.useful_weight_elems / self.padded_weight_elems
 
     @property
+    def unit_cols(self) -> int:
+        """Padded output columns in one column-band unit."""
+        return self.padded_cols // self.col_blocks
+
+    @property
     def unit_weight_bytes(self) -> int:
         bits = QUANT_BITS_PER_WEIGHT[self.matmul.quant]
-        unit_cols = self.padded_cols // self.col_blocks
-        return round(self.grid.rows * unit_cols * bits / 8)
+        return round(self.padded_rows * self.unit_cols * bits / 8)
 
     @property
     def rows_per_group(self) -> int:
@@ -246,37 +253,35 @@ class GridCost:
         )
 
     @property
+    def row_bands_config(self) -> int:
+        return self.row_bands + self.row_bands % 2
+
+    @property
     def total_tiles(self) -> int:
         return self.col_blocks * sum(
             rows * self.col_tiles_per_compute for rows in self.row_tiles
         )
 
     @property
-    def total_words(self) -> int:
-        return self.total_tiles * self.tile_words
+    def unit_total_tiles(self) -> int:
+        return sum(rows * self.col_tiles_per_compute for rows in self.row_tiles)
 
     @property
-    def slots(self) -> int:
-        return ceil_div(self.total_words, INPUT_SPLIT_WORDS)
+    def unit_total_words(self) -> int:
+        return self.unit_total_tiles * self.tile_words
 
     @property
-    def bcast_objects(self) -> int:
-        row_bands_config = self.row_bands + self.row_bands % 2
-        return 1 + self.col_blocks * row_bands_config + 1
+    def unit_slots(self) -> int:
+        return ceil_div(self.unit_total_words, INPUT_SPLIT_WORDS)
+
+    @property
+    def unit_bcast_objects(self) -> int:
+        # One config, the even activation objects, then the ring pad.
+        return 1 + self.row_bands_config + 1
 
     @property
     def outs(self) -> int:
         return ceil_div(COMPUTE_COLUMNS * TOKEN_BYTES, OUTPUT_WORDS * 4)
-
-    @property
-    def out_objects(self) -> int:
-        return self.col_blocks * self.outs + ring_pad(self.col_blocks * self.outs)
-
-    @property
-    def split_bytes_per_copy(self) -> int:
-        return (
-            self.grid.groups * self.slots * COMPUTES_PER_GROUP * INPUT_SPLIT_WORDS * 4
-        )
 
     @property
     def bcast_all(self) -> bool:
@@ -284,27 +289,41 @@ class GridCost:
         return self.grid.bcast_all
 
     @property
-    def bcast_bytes_per_copy(self) -> int:
+    def unit_bcast_bytes(self) -> int:
         streams = 1 if self.bcast_all else self.grid.groups
-        return streams * self.bcast_objects * INPUT_BCAST_WORDS * 4
+        return streams * self.unit_bcast_objects * INPUT_BCAST_WORDS * 4
 
     @property
-    def output_bytes_per_copy(self) -> int:
+    def unit_split_bytes(self) -> int:
+        return (
+            self.grid.groups
+            * self.unit_slots
+            * COMPUTES_PER_GROUP
+            * INPUT_SPLIT_WORDS
+            * 4
+        )
+
+    @property
+    def unit_out_objects(self) -> int:
+        return self.outs + ring_pad(self.outs)
+
+    @property
+    def unit_output_bytes(self) -> int:
         return (
             self.grid.col_groups
-            * self.out_objects
+            * self.unit_out_objects
             * COMPUTES_PER_GROUP
             * OUTPUT_WORDS
             * 4
         )
 
     @property
+    def unit_transport_bytes(self) -> int:
+        return self.unit_split_bytes + self.unit_bcast_bytes + self.unit_output_bytes
+
+    @property
     def transport_bytes_per_copy(self) -> int:
-        return (
-            self.split_bytes_per_copy
-            + self.bcast_bytes_per_copy
-            + self.output_bytes_per_copy
-        )
+        return self.grids_per_copy * self.unit_transport_bytes
 
     @property
     def transfer_us(self) -> float:
@@ -337,13 +356,12 @@ class GridCost:
         return (self.matmul.resident_count + concurrent - 1) // concurrent
 
 
-def transport_share(cost: GridCost, unit_index: int) -> tuple[int, int, int]:
-    """Return one grid unit's share of its copy's transport bytes."""
-    parts = cost.grids_per_copy
+def transport_share(cost: GridCost) -> tuple[int, int, int]:
+    """Return one column-band unit's transport bytes."""
     return (
-        share(cost.bcast_bytes_per_copy, parts, unit_index),
-        share(cost.split_bytes_per_copy, parts, unit_index),
-        share(cost.output_bytes_per_copy, parts, unit_index),
+        cost.unit_bcast_bytes,
+        cost.unit_split_bytes,
+        cost.unit_output_bytes,
     )
 
 
@@ -355,12 +373,12 @@ class Assignment:
     grid: GridShape
     batch: int
 
-    # TODO: add the row/column block, padding, and expected tiles.
+    # TODO: add the column band, copy index, padding, and expected tiles.
 
 
 @dataclass(frozen=True)
 class PackedItem:
-    """One grid unit scheduled in a batch."""
+    """One column-band unit scheduled in a batch."""
 
     matmul: Matmul
     copy_index: int
@@ -392,7 +410,7 @@ class PackedItem:
 
 @dataclass(frozen=True)
 class Batch:
-    """One 8-group batch of grid units."""
+    """One 8-group batch of column-band units."""
 
     items: tuple[PackedItem, ...]
 
@@ -608,11 +626,6 @@ def ring_pad(objects: int) -> int:
     return (-objects) % RING_SLOTS
 
 
-def share(total: int, parts: int, index: int) -> int:
-    """Split ``total`` across ``parts`` with the remainder on the low indexes."""
-    return total // parts + (1 if index < total % parts else 0)
-
-
 def row_tiles(rows: int, tile_rows: int) -> int:
     """Number of row tiles needed for a matrix."""
     return (rows + tile_rows - 1) // tile_rows
@@ -761,12 +774,12 @@ def pack_selected(
     batches_per_call: int = 0,
     fixed_cost: bool = True,
 ) -> Plan:
-    """Greedily pack selected grid units into 8-group batches.
+    """Greedily pack selected column-band units into 8-group batches.
 
-    Each grid unit is independent work with an L*C group cost. Packing uses only
-    the group count; the plan runner owns the (L, C) placement onto the eight
-    groups. Matrix dependencies are not enforced yet; the active-copy limit is
-    the only concurrency constraint.
+    Each unit is one column band over all reduction rows with an L*C group cost.
+    Packing uses only the group count; the plan runner owns the (L, C)
+    placement onto the eight groups. Matrix dependencies are not enforced yet;
+    the active-copy limit is the only concurrency constraint.
 
     ``batches_per_call`` groups consecutive batches into one control program.
     Zero means one control program for the whole plan.
@@ -811,9 +824,9 @@ def pack_selected(
             remaining[matrix_index][copy] -= 1
 
         if not chosen:
-            raise RuntimeError("could not schedule any grid unit")
+            raise RuntimeError("could not schedule any column band")
 
-        # A copy may have several independent grid units. Fill leftover group
+        # A copy may have several column bands. Fill leftover group
         # slots from any candidate that still fits, not just the copies already
         # chosen for this batch.
         progressed = True
@@ -832,7 +845,7 @@ def pack_selected(
 
         items = []
         for cost, matrix_index, copy, unit_index in chosen:
-            bcast_bytes, split_bytes, output_bytes = transport_share(cost, unit_index)
+            bcast_bytes, split_bytes, output_bytes = transport_share(cost)
             items.append(
                 PackedItem(
                     matmul=cost.matmul,
@@ -1076,7 +1089,7 @@ def print_selected(
     print(f"\nselected grids: {model.name}")
     print(
         "  matrix                   prows   pcols   L  C  groups  bc  chains "
-        " est_b   units  pad"
+        " est_b   bands  pad"
     )
     for cost in selected:
         print(
@@ -1096,7 +1109,7 @@ def print_grid_candidates(model: Model) -> None:
             print(f"{matmul.name}: no tile shape for {matmul.quant}")
             continue
         print(f"\n{matmul.name} ({matmul.rows}x{matmul.cols} {matmul.quant})")
-        print("  L  C  groups    rows    cols   rpad   cpad  chains  grids")
+        print("  L  C  groups    rows    cols   rpad   cpad  chains  bands")
         for tile in tiles:
             for cost in grid_candidates(matmul, tile):
                 print(
@@ -1246,7 +1259,7 @@ def main(argv=None) -> int:
     parser.add_argument(
         "--model",
         choices=tuple(MODEL_BY_NAME),
-        help="print one model's inventory; planning is TODO",
+        help="print one model's inventory",
     )
     parser.add_argument(
         "--grids",
