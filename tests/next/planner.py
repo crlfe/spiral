@@ -29,8 +29,9 @@ Outputs:
 - active and idle groups, and the split-channel count;
 - chain count/length, concurrent matrices, and serial batches;
 - buffer-rounded broadcast, split and output transport bytes;
-- a first-order transfer/dispatch estimate. Batches are grouped into control
-  programs with ``--batches-per-call``; zero puts the whole plan in one call.
+- a first-order transfer/compute/fixed/dispatch estimate. Batches are grouped
+  into control programs with ``--batches-per-call``; zero puts the whole plan
+  in one call.
 
 TODO: fill in the model and tile tables from the target artifacts, calibrate
 the placeholder bandwidth table, then build the online heuristic and the
@@ -132,6 +133,11 @@ class GridShape:
     @property
     def chains(self) -> int:
         return self.col_groups * COMPUTES_PER_GROUP
+
+    @property
+    def bcast_all(self) -> bool:
+        """A single L=1, C=all op can share one config and activation stream."""
+        return self.row_groups == 1 and self.col_groups == GROUPS
 
 
 @dataclass(frozen=True)
@@ -275,7 +281,7 @@ class GridCost:
     @property
     def bcast_all(self) -> bool:
         """A single L=1, C=all op can share one config and activation stream."""
-        return self.grid.row_groups == 1 and self.grid.col_groups == GROUPS
+        return self.grid.bcast_all
 
     @property
     def bcast_bytes_per_copy(self) -> int:
@@ -371,6 +377,11 @@ class PackedItem:
         return self.grid.groups
 
     @property
+    def streams(self) -> int:
+        """Broadcast streams needed by this item."""
+        return 1 if self.grid.bcast_all else self.grid.groups
+
+    @property
     def chains(self) -> int:
         return self.grid.chains
 
@@ -392,6 +403,15 @@ class Batch:
     @property
     def idle_groups(self) -> int:
         return GROUPS - self.groups_used
+
+    @property
+    def streams(self) -> int:
+        return sum(item.streams for item in self.items)
+
+    @property
+    def fixed_us(self) -> float:
+        """Wave floor plus broadcast-stream and item setup."""
+        return WAVE_US + STREAM_US * self.streams + ITEM_US * len(self.items)
 
     @property
     def chains(self) -> int:
@@ -450,6 +470,7 @@ class PlanMetrics:
     buffer_padding_bytes: int = 0
     transfer_us: float = 0.0
     compute_us: float = 0.0
+    fixed_us: float = 0.0
     dispatch_us: float = 0.0
     estimated_us: float = 0.0
     # TODO: add tile-seconds and the transfer/compute overlap estimate.
@@ -568,6 +589,14 @@ RING_SLOTS = 2
 TRANSFER_GBPS = 56.0
 CALL_US = 10.0
 COMPUTE_NS_PER_ROW = 0.08
+
+# Interleaved one-boot probe (2026-12-12) over 64x16384-equivalent q4_0 waves,
+# 5 rounds x 100 iterations, medians: one 1x8 wave 26.5 us, one 2x4 wave
+# 38.2 us, eight 1x1 waves 39.3 us. The fit is a ~13 us wave floor, ~1.7 us
+# per broadcast stream, and ~0.2 us per item.
+WAVE_US = 13.0
+STREAM_US = 1.7
+ITEM_US = 0.2
 
 
 def ceil_div(value: int, divisor: int) -> int:
@@ -730,6 +759,7 @@ def pack_selected(
     selected: tuple[GridCost, ...],
     scope: str = "active",
     batches_per_call: int = 0,
+    fixed_cost: bool = True,
 ) -> Plan:
     """Greedily pack selected grid units into 8-group batches.
 
@@ -838,8 +868,10 @@ def pack_selected(
     transport_us = [batch.transport_bytes / (TRANSFER_GBPS * 1e3) for batch in batches]
     transfer_us = sum(transport_us)
     compute_us = sum(batch.compute_us for batch in batches)
+    fixed_us = sum(batch.fixed_us for batch in batches) if fixed_cost else 0.0
     batch_us = sum(
-        max(bus, batch.compute_us) for bus, batch in zip(transport_us, batches)
+        max(bus, batch.compute_us) + (batch.fixed_us if fixed_cost else 0.0)
+        for bus, batch in zip(transport_us, batches)
     )
     calls = (
         0
@@ -889,6 +921,7 @@ def pack_selected(
         buffer_padding_bytes=max(0, split_bytes - weight_bytes),
         transfer_us=transfer_us,
         compute_us=compute_us,
+        fixed_us=fixed_us,
         dispatch_us=dispatch_us,
         estimated_us=batch_us + dispatch_us,
     )
@@ -908,6 +941,7 @@ def pack_model(
     weights: ScoreWeights = SCORE_WEIGHTS,
     scope: str = "active",
     batches_per_call: int = 0,
+    fixed_cost: bool = True,
 ) -> Plan:
     """Select one grid per matrix, then pack it."""
     return pack_selected(
@@ -915,6 +949,7 @@ def pack_model(
         select_model(model, weights),
         scope,
         batches_per_call,
+        fixed_cost,
     )
 
 
@@ -925,6 +960,7 @@ def plan_joint(
     top_k: int = 10,
     passes: int = 2,
     batches_per_call: int = 0,
+    fixed_cost: bool = True,
 ) -> Plan:
     """Coordinate-descend over the top grid candidates per matrix.
 
@@ -934,7 +970,7 @@ def plan_joint(
     """
     candidates = [top_grids(matmul, weights, top_k) for matmul in model.matmuls]
     chosen = [options[0] for options in candidates]
-    best = pack_selected(model, tuple(chosen), scope, batches_per_call)
+    best = pack_selected(model, tuple(chosen), scope, batches_per_call, fixed_cost)
     for _ in range(passes):
         improved = False
         for index, options in enumerate(candidates):
@@ -944,7 +980,9 @@ def plan_joint(
                     continue
                 trial = list(chosen)
                 trial[index] = candidate
-                plan = pack_selected(model, tuple(trial), scope, batches_per_call)
+                plan = pack_selected(
+                    model, tuple(trial), scope, batches_per_call, fixed_cost
+                )
                 if plan.metrics.estimated_us < best.metrics.estimated_us:
                     best = plan
                     chosen = trial
@@ -963,10 +1001,11 @@ def print_packing(
     top_k: int = 10,
     batches_per_call: int = 0,
     algorithm: str = "online",
+    fixed_cost: bool = True,
 ) -> None:
     """Print the selected grids and the resulting batch summary."""
     if algorithm == "optimal":
-        plan = plan_optimal(model, weights, scope, batches_per_call)
+        plan = plan_optimal(model, weights, scope, batches_per_call, fixed_cost)
     elif joint:
         plan = plan_joint(
             model,
@@ -974,14 +1013,16 @@ def print_packing(
             scope,
             top_k,
             batches_per_call=batches_per_call,
+            fixed_cost=fixed_cost,
         )
     else:
-        plan = plan_online(model, weights, scope, batches_per_call)
+        plan = plan_online(model, weights, scope, batches_per_call, fixed_cost)
     print_selected(model, plan.selected)
     m = plan.metrics
     print(f"\npacking: {model.name} scope={plan.scope} algorithm={plan.algorithm}")
     print(
         f"  batches={m.serial_batches} calls={m.calls} units={m.grid_units} "
+        f"streams={sum(batch.streams for batch in plan.batches)} "
         f"used_group_slots={m.compute_tiles_used // COMPUTES_PER_GROUP} "
         f"idle_group_slots={m.idle_groups} "
         f"idle_tiles={m.idle_compute_tiles}"
@@ -1007,6 +1048,7 @@ def print_packing(
     print(
         f"  transfer={m.transfer_us / 1e3:.2f} ms "
         f"compute={m.compute_us / 1e3:.2f} ms "
+        f"fixed={m.fixed_us / 1e3:.2f} ms "
         f"dispatch={m.dispatch_us / 1e3:.2f} ms "
         f"estimate={m.estimated_us / 1e3:.2f} ms"
     )
@@ -1083,9 +1125,10 @@ def _descend(
     chosen: tuple[GridCost, ...],
     scope: str,
     batches_per_call: int,
+    fixed_cost: bool = True,
 ) -> Plan:
     """Exhaustive coordinate descent over every grid candidate."""
-    best = pack_selected(model, chosen, scope, batches_per_call)
+    best = pack_selected(model, chosen, scope, batches_per_call, fixed_cost)
     while True:
         improved = False
         for index, options in enumerate(candidates):
@@ -1095,7 +1138,9 @@ def _descend(
                     continue
                 trial = list(chosen)
                 trial[index] = candidate
-                plan = pack_selected(model, tuple(trial), scope, batches_per_call)
+                plan = pack_selected(
+                    model, tuple(trial), scope, batches_per_call, fixed_cost
+                )
                 if _plan_key(plan) < _plan_key(best):
                     best = plan
                     chosen = tuple(trial)
@@ -1110,9 +1155,10 @@ def plan_online(
     weights: ScoreWeights = SCORE_WEIGHTS,
     scope: str = "active",
     batches_per_call: int = 0,
+    fixed_cost: bool = True,
 ) -> Plan:
     """Fast planner: score one grid per matrix, then pack it."""
-    plan = pack_model(model, weights, scope, batches_per_call)
+    plan = pack_model(model, weights, scope, batches_per_call, fixed_cost)
     plan.algorithm = "online"
     return plan
 
@@ -1122,6 +1168,7 @@ def plan_optimal(
     weights: ScoreWeights = SCORE_WEIGHTS,
     scope: str = "active",
     batches_per_call: int = 0,
+    fixed_cost: bool = True,
 ) -> Plan:
     """Exhaustive planner over every legal grid candidate.
 
@@ -1158,7 +1205,7 @@ def plan_optimal(
 
     best = None
     for seed in seeds:
-        plan = _descend(model, candidates, seed, scope, batches_per_call)
+        plan = _descend(model, candidates, seed, scope, batches_per_call, fixed_cost)
         if best is None or _plan_key(plan) < _plan_key(best):
             best = plan
     assert best is not None
@@ -1251,6 +1298,15 @@ def main(argv=None) -> int:
             "an exhaustive coordinate search over all grid candidates"
         ),
     )
+    parser.add_argument(
+        "--fixed-cost",
+        choices=("on", "off"),
+        default="on",
+        help=(
+            "include the measured wave floor, broadcast-stream and per-item "
+            "costs (default: on)"
+        ),
+    )
     args = parser.parse_args(argv)
 
     if args.top_k < 1:
@@ -1284,6 +1340,7 @@ def main(argv=None) -> int:
             top_k=args.top_k,
             batches_per_call=args.batches_per_call,
             algorithm=args.algorithm,
+            fixed_cost=args.fixed_cost == "on",
         )
     return 0
 

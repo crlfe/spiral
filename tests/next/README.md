@@ -42,8 +42,9 @@ NPU attached.
 - `planner.py`: planner for packing matmuls into cascade chains.
   `--algorithm online` scores one grid per matrix; `optimal` coordinate-searches
   every grid candidate. Grid units pack by group count; placing them on the
-  eight groups is left to a plan runner. Reports padding, idle groups, and
-  buffer-rounded transport costs across model inventories and tile sets.
+  eight groups is left to a plan runner. Reports padding, idle groups,
+  buffer-rounded transport, and measured wave/stream fixed costs across model
+  inventories and tile sets.
 
 ## Examples
 
