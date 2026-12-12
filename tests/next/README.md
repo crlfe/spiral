@@ -45,6 +45,10 @@ NPU attached.
   the eight groups is left to a plan runner. Reports padding, idle groups,
   buffer-rounded transport, and measured wave/stream fixed costs across model
   inventories and tile sets.
+- `run_plan.py`: run a `planner.py` plan through the mmul harness. Each
+  column-band unit becomes one `Mmul` op, each planner batch one wave. Prints
+  the plan estimate, then the measured wave time and traffic; `--batch` and
+  `--limit-batches` select subsets.
 
 ## Examples
 
@@ -77,6 +81,8 @@ python tests/next/planner.py --model gemma4_26b_a4b_q4_0 --pack
 python tests/next/planner.py --model gemma4_26b_a4b_q4_0 --pack --joint
 python tests/next/planner.py --model gemma4_26b_a4b_q4_0 --pack --scope resident
 python tests/next/planner.py --model gemma4_26b_a4b_q4_0 --pack --batches-per-call 64
+python tests/next/run_plan.py --model gemma4_e2b_q4_0 --algorithm optimal
+python tests/next/run_plan.py --model gemma4_e2b_q4_0 --batch 19
 ```
 
 Each test inserts `src/next` on `sys.path` itself; no environment setup beyond
