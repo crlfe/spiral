@@ -431,17 +431,20 @@ def _make_entry(mmul: Mmul, config: DesignConfig) -> _Entry:
     # is the only valid group (three would start a pair at column 31).
     assert col_tiles % 4 == 0, f"{col_tiles} column tiles is not quad-aligned"
     tile_words = tile_stride // TOKEN_BYTES
-    tiles_per_object = config.compute_split_words // tile_words
-    if tiles_per_object < 1:
+    capacity = config.compute_split_words // tile_words
+    if capacity < 1:
         raise ValueError(
             f"{mmul.name}: {tile_bytes}-byte tile exceeds "
             f"{config.compute_split_bytes or config.input_split_bytes}-byte "
             "compute split buffer"
         )
-    if tiles_per_object >= 4:
-        tiles_per_object -= tiles_per_object % 4
-    elif tiles_per_object == 3:
-        tiles_per_object = 2
+    # Largest of 1, 2, 4, 8 tiles that fits. The q4_0 and q2 A/Bs found the
+    # cap at 8 neutral-to-better than the odd sizes 12 and 28; the unused
+    # buffer mattered less than the smaller receives.
+    # TODO: let the planner pick the chunk from measured cost, including a
+    # tail-aware size. A short tail is a shorter receive, not padding, so
+    # avoiding it is not a goal by itself.
+    tiles_per_object = max(size for size in (8, 4, 2, 1) if size <= capacity)
     objects_per_row_band = [
         _ceil_div(row_tile_count * col_tiles, tiles_per_object)
         for row_tile_count in row_tiles
