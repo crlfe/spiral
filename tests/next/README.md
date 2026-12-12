@@ -1,4 +1,4 @@
-> Role: orientation. Current as of 2026-12-10. History: `git log -- tests/next/README.md`.
+> Role: orientation. Current as of 2026-12-11. History: `git log -- tests/next/README.md`.
 
 # `tests/next` tests
 
@@ -11,6 +11,12 @@ NPU attached.
 - `smoke.py`: full dataflow with toy int32 compute;
   `--bcast group|all`.
 - `memory.py`: mmul-shaped transport bandwidth probe.
+- `dynamic_dma.py`: mixed-size compute-pushed receives through
+  `src/next/dynamic_dma.py`; `--check` validates the generated IR without the
+  NPU.
+- `dynamic_sequence.py`: runtime config sequencing through `DynamicReceive`.
+  One compiled shape runs several `(count, size)` pairs, including even, odd
+  and multi-pair loops.
 - `mmul.py`: simulate a list of mmul operations through the data flow with a
   vectorized bf16 multiply. The tile kernel is in `mmul_tile.aie.cc`, which is
   part of the JIT cache key via `source_files`. Weight tiles are read as
@@ -37,6 +43,10 @@ NPU attached.
 python tests/next/smoke.py
 python tests/next/smoke.py --bcast all
 python tests/next/memory.py
+python tests/next/dynamic_dma.py
+python tests/next/dynamic_dma.py --check
+python tests/next/dynamic_sequence.py
+python tests/next/dynamic_sequence.py --check
 python tests/next/mmul.py
 python tests/next/mmul.py --op gate:1536x12288:q4_0 --op down:12288x1536:q4_0
 python tests/next/mmul.py --op ffn_gate:2816x2112:q4_0:4x2

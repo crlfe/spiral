@@ -1,4 +1,4 @@
-> Role: reference. Current as of 2026-12-10. History: `git log -- src/next/README.md`.
+> Role: reference. Current as of 2026-12-11. History: `git log -- src/next/README.md`.
 
 # Next-Generation Swing Architecture
 
@@ -14,6 +14,8 @@ a problem in the previous design.
 ## Files
 
 - `design.py`: fixed topology, contexts, rings, and DMA programs.
+- `dynamic_dma.py`: compute-pushed channels and a ping-pong receive with
+  runtime-patched transfer lengths.
 - `pinned.py`: pinned switchbox and shim routing for the broadcast tree.
 
 Tests and benchmarks live in [`../../tests/next`](../../tests/next).
