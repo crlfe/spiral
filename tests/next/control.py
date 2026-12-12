@@ -200,7 +200,7 @@ def build(config: DesignConfig = CONFIG):
             group.control_bcast.fill(words, group=task_group)
         task_group.finish()
 
-    def compute(ctx: ComputeContext):
+    def compute(ctx: ComputeContext, split_receive):
         pass
 
     return design.build(control, [words_ty], compute, [])
@@ -238,7 +238,7 @@ extern "C" void pm_slot(const int32_t *bcast, int32_t *out) {{
 """,
     )
 
-    def compute(ctx: ComputeContext, kernel):
+    def compute(ctx: ComputeContext, split_receive, kernel):
         for r in range(rounds):
             bcast = ctx.input_bcast[r % RING_SLOTS]
             out = ctx.output[r % RING_SLOTS]

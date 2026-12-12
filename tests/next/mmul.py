@@ -165,6 +165,10 @@ class _Entry:
     tile_bytes: int
     tile_elems: int
     tile_stride: int
+    tile_words: int
+    total_words: int
+    slots: int
+    tail_words: int
     outs: int
     bcast_pad: int
     split_pad: int
@@ -186,10 +190,6 @@ class _Entry:
     def bcast_objects(self) -> int:
         # One config object, the even number of activation objects, then pad.
         return 1 + self.col_bands * self.row_bands_config + self.bcast_pad
-
-    @property
-    def split_objects(self) -> int:
-        return self.col_bands * self.weight_objects + self.split_pad
 
     @property
     def out_objects(self) -> int:
@@ -337,17 +337,24 @@ def _make_entry(mmul: Mmul, config: DesignConfig) -> _Entry:
         for index in range(row_bands)
     )
     col_tiles = COMPUTE_COLUMNS // COLUMN_TILE
-    tiles_per_object = config.input_split_bytes // tile_bytes
+    tile_words = tile_stride // TOKEN_BYTES
+    tiles_per_object = config.input_split_words // tile_words
     if tiles_per_object < 1:
         raise ValueError(
             f"{mmul.name}: {tile_bytes}-byte tile exceeds "
-            f"{config.input_split_bytes}-byte split object"
+            f"{config.input_split_bytes}-byte split buffer"
         )
-    objects_per_row_band = []
-    for row_tile_count in row_tiles:
-        objects = _ceil_div(row_tile_count * col_tiles, tiles_per_object)
-        objects_per_row_band.append(objects + objects % 2)
+    objects_per_row_band = [
+        _ceil_div(row_tile_count * col_tiles, tiles_per_object)
+        for row_tile_count in row_tiles
+    ]
     weight_objects = sum(objects_per_row_band)
+    total_tiles = col_bands * sum(
+        row_tile_count * col_tiles for row_tile_count in row_tiles
+    )
+    total_words = total_tiles * tile_words
+    slots = _ceil_div(total_words, config.input_split_words)
+    tail_words = slots * config.input_split_words - total_words
     outs = _ceil_div(COMPUTE_COLUMNS * TOKEN_BYTES, config.output_bytes)
 
     row_bands_config = row_bands + row_bands % 2
@@ -374,6 +381,10 @@ def _make_entry(mmul: Mmul, config: DesignConfig) -> _Entry:
         tile_bytes=tile_bytes,
         tile_elems=tile_elems,
         tile_stride=tile_stride,
+        tile_words=tile_words,
+        total_words=total_words,
+        slots=slots,
+        tail_words=tail_words,
         outs=outs,
         bcast_pad=1,
         split_pad=0,
@@ -455,10 +466,7 @@ def _make_plan(
         bcast_streams = 1 if broadcast_all else len(entry.active_groups)
         bcast_words = bcast_streams * entry.bcast_objects * config.input_bcast_words
         split_words = (
-            len(entry.active_groups)
-            * entry.split_objects
-            * computes
-            * config.input_split_words
+            len(entry.active_groups) * entry.slots * computes * config.input_split_words
         )
         out_words = (
             len(entry.write_groups) * entry.out_objects * computes * config.output_words
@@ -533,25 +541,19 @@ def _tile_contribution(tile_id: int, tile_rows: int, tile_elems: int) -> np.ndar
 def _expected_bands(entry: _Entry) -> list[np.ndarray]:
     bands = []
     tile_elems = entry.tile_elems
+    tile_id = 0
     for band in range(entry.col_bands):
         accum = np.zeros(COMPUTE_COLUMNS, dtype=np.float32)
-        local_object = 0
-        for row_tiles, objects in zip(entry.row_tiles, entry.objects_per_row_band):
-            for weight_object in range(objects):
-                object_index = band * entry.weight_objects + local_object
-                for slot in range(entry.tiles_per_object):
-                    tile_index = weight_object * entry.tiles_per_object + slot
-                    if tile_index >= row_tiles * entry.col_tiles:
-                        break
-                    col_tile = tile_index % entry.col_tiles
-                    tile_id = object_index * entry.tiles_per_object + slot
-                    start = col_tile * COLUMN_TILE
-                    accum[start : start + COLUMN_TILE] += _tile_contribution(
-                        tile_id,
-                        entry.tile_rows,
-                        tile_elems,
-                    )
-                local_object += 1
+        for row_tiles in entry.row_tiles:
+            for tile_index in range(row_tiles * entry.col_tiles):
+                col_tile = tile_index % entry.col_tiles
+                start = col_tile * COLUMN_TILE
+                accum[start : start + COLUMN_TILE] += _tile_contribution(
+                    tile_id,
+                    entry.tile_rows,
+                    tile_elems,
+                )
+                tile_id += 1
         bands.append(accum.astype(BF16))
     return bands
 
@@ -570,6 +572,8 @@ def _config_words(entry: _Entry, write: bool) -> list[int]:
     words[9] = entry.split_pad
     words[10] = entry.out_pad if write else 0
     words[11] = entry.tile_stride
+    words[12] = entry.tail_words
+    words[13] = entry.tile_words
     for index, row_tiles in enumerate(entry.row_tiles):
         words[ROW_TILES_BASE + index] = row_tiles
     for index, objects in enumerate(entry.objects_per_row_band):
@@ -601,22 +605,29 @@ def _fill_sources(
                 dtype=np.int32,
             )
 
-    split_bf = split.view(BF16)
     for entry in plan.entries:
-        tile_elems = entry.tile_elems
-        per_group = entry.split_objects * computes * split_words
-        for group_index in range(len(entry.active_groups)):
-            group_base = entry.split_offset + group_index * per_group
-            for stream_object in range(entry.split_objects * computes):
-                local_object = stream_object // computes
-                object_base = (group_base + stream_object * split_words) * 2
-                for slot in range(entry.tiles_per_object):
-                    tile_id = local_object * entry.tiles_per_object + slot
-                    start = object_base + slot * entry.tile_stride
-                    split_bf[start : start + tile_elems] = _pattern(
-                        np.arange(tile_elems),
+        stream = np.zeros(entry.total_words, dtype=np.int32)
+        stream_bf = stream.view(BF16)
+        tile_id = 0
+        position = 0
+        for _ in range(entry.col_bands):
+            for row_tiles in entry.row_tiles:
+                for _ in range(row_tiles * entry.col_tiles):
+                    stream_bf[position : position + entry.tile_elems] = _pattern(
+                        np.arange(entry.tile_elems),
                         tile_id,
                     )
+                    position += entry.tile_stride
+                    tile_id += 1
+
+        per_group = entry.slots * computes * split_words
+        for group_index in range(len(entry.active_groups)):
+            group_base = entry.split_offset + group_index * per_group
+            for slot in range(entry.slots):
+                chunk = stream[slot * split_words : (slot + 1) * split_words]
+                for compute in range(computes):
+                    base = group_base + (slot * computes + compute) * split_words
+                    split[base : base + len(chunk)] = chunk
 
 
 def _fill_expected(
@@ -739,13 +750,12 @@ extern "C" void mmul_store(const float *accum, int32_t *out) {{
             np.int32,
             np.int32,
             np.int32,
-            np.int32,
         ],
         source_file=str(TILE_SOURCE),
         compile_flags=tile_flags,
     )
 
-    def compute(ctx: ComputeContext, zero, store, tile, config):
+    def compute(ctx: ComputeContext, split_receive, zero, store, tile, config):
         cfg = ctx.config
         config_slot = ctx.input_bcast[0]
         config_slot.cons.acquire(1)
@@ -758,6 +768,8 @@ extern "C" void mmul_store(const float *accum, int32_t *out) {{
         one = arith.constant(index_ty, 1)
         two = arith.constant(index_ty, 2)
         zero_i32 = arith.constant(i32, 0)
+        one_i32 = arith.constant(i32, 1)
+        two_i32 = arith.constant(i32, 2)
         row_tiles_base = arith.constant(index_ty, ROW_TILES_BASE)
         objects_base = arith.constant(index_ty, OBJECTS_BASE)
 
@@ -770,45 +782,83 @@ extern "C" void mmul_store(const float *accum, int32_t *out) {{
         tiles_per_object = cfg[6]
         out_pad = cfg[10]
         tile_stride = cfg[11]
+        tail_words = cfg[12]
+        tile_words = cfg[13]
 
         def process_row_band(row_band, slot_index):
             row_tiles = cfg[arith.addi(row_tiles_base, row_band)]
             objects = cfg[arith.addi(objects_base, row_band)]
+            tiles = arith.muli(row_tiles, col_tiles)
             bcast = ctx.input_bcast[slot_index]
             bcast.cons.acquire(1)
-            for obj in range_(0, objects, 2):
-                weight = ctx.input_split[0]
-                weight.cons.acquire(1)
-                tile(
-                    bcast.buf,
-                    weight.buf,
-                    ctx.accum,
-                    obj,
-                    0,
-                    tile_rows,
-                    tile_elems,
-                    tile_stride,
-                    tiles_per_object,
-                    row_tiles,
-                    col_tiles,
-                )
-                weight.prod.release(1)
-                weight = ctx.input_split[1]
-                weight.cons.acquire(1)
-                tile(
-                    bcast.buf,
-                    weight.buf,
-                    ctx.accum,
-                    obj,
-                    1,
-                    tile_rows,
-                    tile_elems,
-                    tile_stride,
-                    tiles_per_object,
-                    row_tiles,
-                    col_tiles,
-                )
-                weight.prod.release(1)
+
+            def live(obj):
+                remaining = arith.subi(tiles, arith.muli(obj, tiles_per_object))
+                return arith.minsi(tiles_per_object, remaining)
+
+            def words(obj):
+                return arith.muli(live(obj), tile_words)
+
+            def first(obj):
+                return arith.muli(obj, tiles_per_object)
+
+            with if_(arith.cmpi(CmpIPredicate.sgt, tiles, zero_i32)):
+                split_receive.start(0, words(zero_i32))
+                for pair in range_(objects // 2):
+                    p2 = arith.muli(arith.index_cast(i32, pair), two_i32)
+                    odd = arith.addi(p2, one_i32)
+                    split_receive.start(1, words(odd))
+                    weight = split_receive.take(0)
+                    tile(
+                        bcast.buf,
+                        weight,
+                        ctx.accum,
+                        first(p2),
+                        live(p2),
+                        tile_rows,
+                        tile_elems,
+                        tile_stride,
+                        row_tiles,
+                        col_tiles,
+                    )
+                    split_receive.release(0)
+
+                    nxt = arith.addi(p2, two_i32)
+                    with if_(arith.cmpi(CmpIPredicate.slt, nxt, objects)):
+                        split_receive.start(0, words(nxt))
+                    weight = split_receive.take(1)
+                    tile(
+                        bcast.buf,
+                        weight,
+                        ctx.accum,
+                        first(odd),
+                        live(odd),
+                        tile_rows,
+                        tile_elems,
+                        tile_stride,
+                        row_tiles,
+                        col_tiles,
+                    )
+                    split_receive.release(1)
+
+                with if_(
+                    arith.cmpi(CmpIPredicate.eq, arith.remui(objects, two_i32), one_i32)
+                ):
+                    last = arith.subi(objects, one_i32)
+                    weight = split_receive.take(0)
+                    tile(
+                        bcast.buf,
+                        weight,
+                        ctx.accum,
+                        first(last),
+                        live(last),
+                        tile_rows,
+                        tile_elems,
+                        tile_stride,
+                        row_tiles,
+                        col_tiles,
+                    )
+                    split_receive.release(0)
             bcast.prod.release(1)
 
         write_cond = arith.cmpi(CmpIPredicate.ne, write, zero_i32)
@@ -830,6 +880,11 @@ extern "C" void mmul_store(const float *accum, int32_t *out) {{
                     output.prod.acquire(1)
                     store(ctx.accum, output.buf)
                     output.cons.release(1)
+
+        with if_(arith.cmpi(CmpIPredicate.ne, tail_words, zero_i32)):
+            split_receive.start(0, tail_words)
+            split_receive.take(0)
+            split_receive.release(0)
 
         # The config consumed slot 0 and each band used an even number of
         # activation slots. The stream closes with one pad object in slot 1.
@@ -871,7 +926,7 @@ extern "C" void mmul_store(const float *accum, int32_t *out) {{
                         group=task_group,
                         wait=True,
                     )
-            per_group_split = entry.split_objects * computes * sp_w
+            per_group_split = entry.slots * computes * sp_w
             if per_group_split:
                 for i, g in enumerate(entry.active_groups):
                     ctx.groups[g].input_split.fill(

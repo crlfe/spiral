@@ -95,21 +95,22 @@ extern "C" void smoke_add(
 """,
     )
 
-    def compute(ctx: ComputeContext, kernel):
+    def compute(ctx: ComputeContext, split_receive, kernel):
         # The Worker wraps this body in while(true), so one pass consumes one
         # full turn. Every slot: the MemTile DMA walks its ring one full
         # compute iteration ahead, so a partial consumer would stall the next
         # ping-pong turn.
+        split_receive.start(0, sp_w)
+        split_receive.start(1, sp_w)
         for s in range(slots):
             bcast = ctx.input_bcast[s]
-            split = ctx.input_split[s]
             out = ctx.output[s]
             bcast.cons.acquire(1)
-            split.cons.acquire(1)
+            split = split_receive.take(s)
             out.prod.acquire(1)
-            kernel(bcast.buf, split.buf, out.buf)
+            kernel(bcast.buf, split, out.buf)
             out.cons.release(1)
-            split.prod.release(1)
+            split_receive.release(s)
             bcast.prod.release(1)
 
     # Each flow is one stream. The receiving ring slots segment that stream;

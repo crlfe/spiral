@@ -114,7 +114,7 @@ extern "C" void memory_split(
 """,
     )
 
-    def compute(ctx: ComputeContext, bcast_kernel, split_kernel):
+    def compute(ctx: ComputeContext, split_receive, bcast_kernel, split_kernel):
         # The Worker wraps this in while(true): one pass is one ring turn. The
         # broadcast kernel overwrites the output; the split kernel adds, so
         # the last broadcast and its eight split inputs remain in the result.
@@ -127,10 +127,11 @@ extern "C" void memory_split(
                 bcast_kernel(bcast.buf, out.buf)
                 bcast.prod.release(1)
                 for w in range(SPLITS_PER_BCAST):
-                    split = ctx.input_split[w % slots]
-                    split.cons.acquire(1)
-                    split_kernel(split.buf, out.buf)
-                    split.prod.release(1)
+                    slot = w % slots
+                    split_receive.start(slot, sp_w)
+                    split = split_receive.take(slot)
+                    split_kernel(split, out.buf)
+                    split_receive.release(slot)
             out.cons.release(1)
 
     bcast_taps = _stream_taps(groups, BCAST_INPUTS * bc_w)

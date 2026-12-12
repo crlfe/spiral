@@ -23,6 +23,7 @@ from aie.iron import (
     Worker,
 )
 from aie.iron.device import NPU2, Device, Tile
+from dynamic_dma import DynamicReceive
 from pinned import PinnedShimStream, make_pinned_routing
 
 WORD_BYTES = 4
@@ -77,7 +78,6 @@ class _MemTileRings(NamedTuple):
 
 class _ComputeTileRings(NamedTuple):
     input_bcast: Ring
-    input_split: Ring
     output: Ring
 
 
@@ -156,7 +156,6 @@ class ControlContext(NamedTuple):
 
 class ComputeContext(NamedTuple):
     input_bcast: Ring
-    input_split: Ring
     output: Ring
     accum: Buffer | None
     config: Buffer | None
@@ -209,6 +208,20 @@ class Design:
         self._ct_rings = [
             [
                 _make_ct_rings(f"g{g}_ct{c}", self._tiles[g].cts[c], config)
+                for c in range(self.config.computes_per_group)
+            ]
+            for g in range(self.config.groups)
+        ]
+        self._ct_receives = [
+            [
+                DynamicReceive(
+                    f"g{g}_ct{c}_split",
+                    self._tiles[g].cts[c],
+                    config.input_split_words,
+                    channel=self._flows.groups[g]
+                    .input_split_mt_cts[c]
+                    .endpoint(self._tiles[g].cts[c]),
+                )
                 for c in range(self.config.computes_per_group)
             ]
             for g in range(self.config.groups)
@@ -275,6 +288,7 @@ class Design:
                         self._tiles[g].cts[c],
                         self._flows.groups[g],
                         self._ct_rings[g][c],
+                        self._ct_receives[g][c],
                         c,
                     )
                 )
@@ -289,24 +303,30 @@ class Design:
                     f"got {len(compute_fns)}"
                 )
 
-        def compute_body(*args, _compute):
-            # The routing object rides last in fn_args so IRON resolves it at
-            # device scope; the worker body itself ignores it.
-            return _compute(*args[:-1])
+        def compute_body(*args, _compute, _receive, _nargs):
+            # The routing object and the receive's device args ride after the
+            # compute args so IRON resolves them at device scope; the body
+            # itself ignores them and uses the receive object.
+            return _compute(args[0], _receive, *args[1 : 1 + _nargs])
 
         workers = [
             Worker(
-                partial(compute_body, _compute=compute_fns[g]),
+                partial(
+                    compute_body,
+                    _compute=compute_fns[g],
+                    _receive=self._ct_receives[g][c],
+                    _nargs=len(compute_args),
+                ),
                 [
                     ComputeContext(
                         input_bcast=rings.input_bcast,
-                        input_split=rings.input_split,
                         output=rings.output,
                         accum=self._ct_accums[g][c],
                         config=self._ct_configs[g][c],
                     ),
                     *compute_args,
                     routing,
+                    *self._ct_receives[g][c].device_args(),
                 ],
                 tile=ct,
             )
@@ -355,7 +375,12 @@ def _make_group_flows(g: int, tiles: _DeviceGroupTiles) -> _GroupFlows:
     return _GroupFlows(
         input_split_st_mt=Flow(tiles.st, tiles.mt, name=f"{prefix}_input_split_st_mt"),
         input_split_mt_cts=tuple(
-            Flow(tiles.mt, ct, name=f"{prefix}_input_split_mt_ct{c}")
+            Flow(
+                tiles.mt,
+                ct,
+                dst_channel=1,
+                name=f"{prefix}_input_split_mt_ct{c}",
+            )
             for c, ct in enumerate(tiles.cts)
         ),
         output_cts_mt=tuple(
@@ -418,9 +443,6 @@ def _make_ct_rings(name: str, tile: Tile, config: DesignConfig) -> _ComputeTileR
     return _ComputeTileRings(
         input_bcast=_make_ring(
             f"{name}_input_bcast", tile, RING_SLOTS, config.input_bcast_words
-        ),
-        input_split=_make_ring(
-            f"{name}_input_split", tile, RING_SLOTS, config.input_split_words
         ),
         output=_make_ring(f"{name}_output", tile, RING_SLOTS, config.output_words),
     )
@@ -514,7 +536,11 @@ def _make_mt_dma(
 
 
 def _make_ct_dma(
-    tile: Tile, flows: _GroupFlows, rings: _ComputeTileRings, compute_index: int
+    tile: Tile,
+    flows: _GroupFlows,
+    rings: _ComputeTileRings,
+    receive: DynamicReceive,
+    compute_index: int,
 ) -> TileDma:
     return TileDma(
         tile,
@@ -524,11 +550,7 @@ def _make_ct_dma(
                 channel=0,
                 bds=[_make_bd_fill(slot) for slot in rings.input_bcast],
             ),
-            DmaChannel(
-                direction=DMAChannelDir.S2MM,
-                channel=flows.input_split_mt_cts[compute_index].endpoint(tile),
-                bds=[_make_bd_fill(slot) for slot in rings.input_split],
-            ),
+            receive.channel,
             DmaChannel(
                 direction=DMAChannelDir.MM2S,
                 channel=flows.output_cts_mt[compute_index].endpoint(tile),

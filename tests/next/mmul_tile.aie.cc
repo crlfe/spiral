@@ -18,12 +18,11 @@ extern "C" void mmul_tile(
     const int32_t *act,
     const int32_t *weights,
     float *accum,
-    int32_t object_index,
-    int32_t object_offset,
+    int32_t first_tile,
+    int32_t live_tiles,
     int32_t tile_rows,
     int32_t tile_elems,
     int32_t tile_stride,
-    int32_t tiles_per_object,
     int32_t row_tiles,
     int32_t col_tiles
 ) {
@@ -31,12 +30,11 @@ extern "C" void mmul_tile(
     (void)act;
     (void)weights;
     (void)accum;
-    (void)object_index;
-    (void)object_offset;
+    (void)first_tile;
+    (void)live_tiles;
     (void)tile_rows;
     (void)tile_elems;
     (void)tile_stride;
-    (void)tiles_per_object;
     (void)row_tiles;
     (void)col_tiles;
     return;
@@ -44,8 +42,7 @@ extern "C" void mmul_tile(
 
     const bfloat16 *a = reinterpret_cast<const bfloat16 *>(act);
     const bfloat16 *w = reinterpret_cast<const bfloat16 *>(weights);
-    int first_tile = (object_index + object_offset) * tiles_per_object;
-    for (int slot = 0; slot < tiles_per_object; ++slot) {
+    for (int slot = 0; slot < live_tiles; ++slot) {
         int tile_index = first_tile + slot;
         if (tile_index >= row_tiles * col_tiles) break;
         int row_tile = tile_index / col_tiles;

@@ -133,7 +133,7 @@ extern "C" void chain_step(const int32_t *bcast, int32_t *out) {
 """,
     )
 
-    def compute(ctx: ComputeContext, kernel):
+    def compute(ctx: ComputeContext, split_receive, kernel):
         for s in range(RING_SLOTS):
             bcast = ctx.input_bcast[s]
             out = ctx.output[s]
