@@ -13,8 +13,12 @@ Group model:
 - A matrix uses an L x C grid of groups. L groups form a chain and divide the
   rows; C groups cover independent column bands. The grid uses L*C groups and
   C*COMPUTES_PER_GROUP chains of length L.
-- With a 64x16 tile, (L, C) = (1, 8) covers 64x512, (2, 4) covers 128x256,
-  and (8, 1) covers 512x64. Most shapes land between those extremes.
+- A compute tile covers 512 output columns (32 transport tiles), so a group's
+  four computes cover 2048 columns before slicing. With a 64-row tile,
+  (L, C) = (1, 8) covers 64x16384, (2, 4) covers 128x8192, and (8, 1) covers
+  512x2048. A matrix narrower than its band divides each group's four computes
+  into slices, so its padded width is the matrix width rounded to 64 columns.
+  Most shapes land between those extremes.
 - Independent matrices can occupy disjoint group grids. Idle whole groups only
   when there is no concurrent work to fill them.
 
@@ -44,6 +48,7 @@ GROUPS = 8
 COMPUTES_PER_GROUP = 4
 COMPUTE_TILES = GROUPS * COMPUTES_PER_GROUP
 COLUMN_TILE = 16
+COMPUTE_COLUMNS = 512
 
 
 @dataclass(frozen=True)
@@ -86,7 +91,11 @@ class Model:
 
 @dataclass(frozen=True)
 class TileShape:
-    """One supported weight tile shape."""
+    """One supported weight tile shape.
+
+    ``cols`` is the transport tile width (16); a compute tile covers
+    ``COMPUTE_COLUMNS`` output columns.
+    """
 
     quant: str
     rows: int
@@ -100,8 +109,8 @@ class GridShape:
     """An L x C group grid for one matrix or matrix group.
 
     L is the number of groups in each row chain. C is the number of independent
-    column bands. The four computes in a group always cover four column tiles,
-    so a grid uses C*4 chains of length L.
+    column bands. The four computes in a group cover four 512-column slices, so
+    a grid spans C * 4 * 512 columns before a narrow matrix is sliced.
     """
 
     row_groups: int
@@ -118,7 +127,7 @@ class GridShape:
 
     @property
     def cols(self) -> int:
-        return self.col_groups * COMPUTES_PER_GROUP * self.tile.cols
+        return self.col_groups * COMPUTES_PER_GROUP * COMPUTE_COLUMNS
 
     @property
     def chains(self) -> int:
@@ -177,7 +186,8 @@ class GridCost:
     @property
     def unit_weight_bytes(self) -> int:
         bits = QUANT_BITS_PER_WEIGHT[self.matmul.quant]
-        return round(self.grid.rows * self.grid.cols * bits / 8)
+        unit_cols = self.padded_cols // self.col_blocks
+        return round(self.grid.rows * unit_cols * bits / 8)
 
     @property
     def rows_per_group(self) -> int:
@@ -185,9 +195,21 @@ class GridCost:
         return self.padded_rows // self.grid.row_groups
 
     @property
+    def col_tiles_per_compute(self) -> int:
+        """Transport tiles per compute in one band, after column slicing."""
+        return self.padded_cols // (
+            self.col_blocks * self.grid.col_groups * COMPUTES_PER_GROUP * COLUMN_TILE
+        )
+
+    @property
     def split_objects_per_band(self) -> int:
+        # TODO: derive the object size from tiles_per_object (largest of 1, 2,
+        # 4, 8 that fits) and evaluate tail-aware sizes from measured cost.
+        # A short tail is a shorter receive, not padding.
         bits = QUANT_BITS_PER_WEIGHT[self.matmul.quant]
-        weight_bytes = math.ceil(self.rows_per_group * COLUMN_TILE * bits / 8)
+        weight_bytes = math.ceil(
+            self.rows_per_group * self.col_tiles_per_compute * COLUMN_TILE * bits / 8
+        )
         return ceil_div(weight_bytes, SPLIT_OBJECT_BYTES)
 
     @property
@@ -196,7 +218,8 @@ class GridCost:
 
     @property
     def output_objects_per_band(self) -> int:
-        return ceil_div(COLUMN_TILE * TOKEN_BYTES, OUTPUT_OBJECT_BYTES)
+        output_bytes = self.col_tiles_per_compute * COLUMN_TILE * TOKEN_BYTES
+        return ceil_div(output_bytes, OUTPUT_OBJECT_BYTES)
 
     @property
     def split_bytes_per_copy(self) -> int:
@@ -383,6 +406,8 @@ MODELS: tuple[Model, ...] = (
             Matmul("attn_k", 1536, 512, "q4_0", resident_count=15),
             Matmul("attn_v", 1536, 512, "q4_0", resident_count=15),
             Matmul("inp_gate", 1536, 256, "q4_0", resident_count=35),
+            Matmul("inp_proj", 1536, 256, "q4_0", resident_count=35),
+            Matmul("per_layer_model_proj", 1536, 8960, "f16", resident_count=1),
             Matmul("token_embd_head", 1536, 262144, "q6_k", resident_count=1),
         ),
         "Dense target; one 64-row tile is sufficient for Q4_0.",
@@ -452,7 +477,7 @@ QUANT_BITS_PER_WEIGHT = {
 # with the fixed Design buffers in src/next/design.py.
 TOKEN_BYTES = 2
 BCAST_OBJECT_BYTES = 1024
-SPLIT_OBJECT_BYTES = 4096
+SPLIT_OBJECT_BYTES = 8192
 OUTPUT_OBJECT_BYTES = 1024
 RING_SLOTS = 2
 
@@ -551,13 +576,21 @@ def grid_cost(
     grid = grid_shape(row_groups, col_groups, tile)
     row_blocks = row_tiles(matmul.rows, grid.rows)
     col_blocks = col_tiles(matmul.cols, grid.cols)
+    if col_blocks == 1:
+        slice_cols = ceil_div(matmul.cols, col_groups * COMPUTES_PER_GROUP)
+        slice_tiles = col_tiles(slice_cols, COLUMN_TILE)
+        slice_tiles += (-slice_tiles) % 4
+        slice_tiles = min(slice_tiles, COMPUTE_COLUMNS // COLUMN_TILE)
+        padded_cols = col_groups * COMPUTES_PER_GROUP * slice_tiles * COLUMN_TILE
+    else:
+        padded_cols = col_blocks * grid.cols
     return GridCost(
         matmul=matmul,
         grid=grid,
         row_blocks=row_blocks,
         col_blocks=col_blocks,
         padded_rows=row_blocks * grid.rows,
-        padded_cols=col_blocks * grid.cols,
+        padded_cols=padded_cols,
     )
 
 
@@ -713,35 +746,26 @@ def pack_selected(
             raise RuntimeError("could not schedule any grid unit")
 
         # A copy may have several independent grid units. Fill leftover group
-        # slots from copies already selected in this batch.
+        # slots from any candidate that still fits, not just the copies already
+        # chosen for this batch.
         progressed = True
         while progressed and free_mask:
             progressed = False
-            index = 0
-            while index < len(chosen) and free_mask:
-                groups, cost, matrix_index, copy, _, _ = chosen[index]
-                if remaining[matrix_index][copy] > 0:
-                    mask = allocate_grid(
-                        free_mask,
-                        cost.grid.row_groups,
-                        cost.grid.col_groups,
-                    )
-                    if mask is not None:
-                        unit_index = cost.grids_per_copy - remaining[matrix_index][copy]
-                        chosen.append(
-                            [
-                                groups,
-                                cost,
-                                matrix_index,
-                                copy,
-                                unit_index,
-                                mask,
-                            ]
-                        )
-                        remaining[matrix_index][copy] -= 1
-                        free_mask &= ~mask
-                        progressed = True
-                index += 1
+            for groups, cost, matrix_index, copy, _ in candidates:
+                if remaining[matrix_index][copy] <= 0:
+                    continue
+                mask = allocate_grid(
+                    free_mask,
+                    cost.grid.row_groups,
+                    cost.grid.col_groups,
+                )
+                if mask is None:
+                    continue
+                unit_index = cost.grids_per_copy - remaining[matrix_index][copy]
+                chosen.append([groups, cost, matrix_index, copy, unit_index, mask])
+                remaining[matrix_index][copy] -= 1
+                free_mask &= ~mask
+                progressed = True
 
         items = []
         for entry in chosen:
