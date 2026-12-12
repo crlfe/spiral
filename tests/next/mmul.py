@@ -54,9 +54,9 @@ Timing comes from ``run_iters`` with 5 warmup and 20 measured iterations.
 ``--reps`` repeats the whole control program inside one call, so the
 work-versus-dispatch difference is visible by comparing two rep counts.
 ``--early-return tile|zero|store`` makes a kernel return immediately for
-timing probes. ``--tile-variant simple|unroll4|pipelined4`` selects the tile
-inner-loop schedule. The report includes the total transported bytes and the
-logical weight bytes, so the weight bandwidth excludes band and buffer padding.
+timing probes. The tile kernel groups four 16-column tiles per activation
+row. The report includes the total transported bytes and the logical weight
+bytes, so the weight bandwidth excludes band and buffer padding.
 """
 
 from __future__ import annotations
@@ -90,7 +90,11 @@ from design import (
     DesignConfig,
 )
 
-CONFIG = DesignConfig(accum_bytes=2 * 1024, config_bytes=1 * 1024)
+CONFIG = DesignConfig(
+    compute_split_bytes=8 * 1024,
+    accum_bytes=2 * 1024,
+    config_bytes=1 * 1024,
+)
 BF16 = np.dtype(bfloat16)
 CONFIG_WORDS = CONFIG.config_bytes // 4
 MAX_ROW_BANDS = 64
@@ -318,6 +322,8 @@ def _make_entry(mmul: Mmul, config: DesignConfig) -> _Entry:
     """Return one entry for ``mmul`` with per-band object counts."""
     bits = QUANT_BITS_PER_WEIGHT[mmul.quant]
     tile_rows = TILE_ROWS[mmul.quant]
+    # The grouped kernel unrolls the row loop by four without a tail.
+    assert tile_rows % 4 == 0, f"{mmul.quant} tile rows {tile_rows} not 4-aligned"
     tile_bytes = math.ceil(tile_rows * COLUMN_TILE * bits / 8)
     tile_stride = tile_bytes // TOKEN_BYTES
     tile_elems = tile_stride - tile_stride % 32
@@ -337,13 +343,22 @@ def _make_entry(mmul: Mmul, config: DesignConfig) -> _Entry:
         for index in range(row_bands)
     )
     col_tiles = COMPUTE_COLUMNS // COLUMN_TILE
+    # The tile kernel runs whole quads, and a quad must not cross a 16-column
+    # row boundary, so keep whole quads. Below four tiles, a pair or a single
+    # is the only valid group (three would start a pair at column 31).
+    assert col_tiles % 4 == 0, f"{col_tiles} column tiles is not quad-aligned"
     tile_words = tile_stride // TOKEN_BYTES
-    tiles_per_object = config.input_split_words // tile_words
+    tiles_per_object = config.compute_split_words // tile_words
     if tiles_per_object < 1:
         raise ValueError(
             f"{mmul.name}: {tile_bytes}-byte tile exceeds "
-            f"{config.input_split_bytes}-byte split buffer"
+            f"{config.compute_split_bytes or config.input_split_bytes}-byte "
+            "compute split buffer"
         )
+    if tiles_per_object >= 4:
+        tiles_per_object -= tiles_per_object % 4
+    elif tiles_per_object == 3:
+        tiles_per_object = 2
     objects_per_row_band = [
         _ceil_div(row_tile_count * col_tiles, tiles_per_object)
         for row_tile_count in row_tiles
@@ -654,13 +669,10 @@ def build(
     broadcast_all: bool = False,
     reps: int = 1,
     skip: str = "",
-    variant: str = "pipelined4",
 ):
     """Return the resolved MLIR module for one simulated mmul list."""
     waves = parse_waves(DEFAULT_SPEC) if waves is None else waves
     skipped = {item for item in skip.split(",") if item}
-    if variant not in ("simple", "unroll4", "pipelined4"):
-        raise ValueError(f"unknown tile variant {variant!r}")
     design = Design(config)
     plan = _prepare(config, waves, broadcast_all)
     computes = config.computes_per_group
@@ -669,7 +681,7 @@ def build(
     sp_w = config.input_split_words
 
     bcast_ty = np.ndarray[(config.input_bcast_words,), np.dtype[np.int32]]
-    split_ty = np.ndarray[(config.input_split_words,), np.dtype[np.int32]]
+    split_ty = np.ndarray[(config.compute_split_words,), np.dtype[np.int32]]
     accum_ty = np.ndarray[(ACCUM_ELEMS,), np.dtype[np.float32]]
     config_ty = np.ndarray[(CONFIG_WORDS,), np.dtype[np.int32]]
     out_ty = np.ndarray[(out_w,), np.dtype[np.int32]]
@@ -731,14 +743,13 @@ extern "C" void mmul_store(const float *accum, int32_t *out) {{
 }}
 """,
     )
-    variant_id = {"simple": 0, "unroll4": 1, "pipelined4": 2}[variant]
     tile_flags = [
         f"-DMMUL_TILE_COLUMNS={COLUMN_TILE}",
-        f"-DMMUL_TILE_VARIANT={variant_id}",
         f"-DMMUL_TILE_EARLY_RETURN={int('tile' in skipped)}",
+        f"-I{Path(__file__).resolve().parents[2] / 'src'}",
     ]
     tile_kernel = iron.ExternalFunction(
-        "mmul_tile",
+        "mmul_tile_grouped",
         arg_types=[
             bcast_ty,
             split_ty,
@@ -978,7 +989,6 @@ def simulate(
     broadcast_all: iron.CompileTime[int] = 0,
     reps: iron.CompileTime[int] = 1,
     skip: iron.CompileTime[str] = "",
-    variant: iron.CompileTime[str] = "pipelined4",
 ):
     return build(
         CONFIG,
@@ -986,7 +996,6 @@ def simulate(
         bool(broadcast_all),
         reps,
         skip,
-        variant,
     )
 
 
@@ -997,7 +1006,6 @@ def run(
     warmup: int = WARMUP,
     iters: int = ITERS,
     skip: str = "",
-    variant: str = "pipelined4",
 ) -> int:
     waves = parse_waves(spec)
     plan = _prepare(CONFIG, waves, broadcast_all)
@@ -1023,7 +1031,6 @@ def run(
         broadcast_all=int(broadcast_all),
         reps=reps,
         skip=skip,
-        variant=variant,
         warmup=warmup,
         iters=iters,
     )
@@ -1151,12 +1158,6 @@ def main(argv=None) -> int:
         default=[],
         help="make the named kernel return immediately (timing probe)",
     )
-    parser.add_argument(
-        "--tile-variant",
-        choices=("simple", "unroll4", "pipelined4"),
-        default="pipelined4",
-        help="tile inner-loop schedule (default: pipelined4)",
-    )
     parser.add_argument("--warmup", type=int, default=WARMUP)
     parser.add_argument("--iters", type=int, default=ITERS)
     args = parser.parse_args(argv)
@@ -1180,7 +1181,6 @@ def main(argv=None) -> int:
                     broadcast_all,
                     args.reps,
                     skip,
-                    args.tile_variant,
                 )
             )
         else:
@@ -1191,7 +1191,6 @@ def main(argv=None) -> int:
                 args.warmup,
                 args.iters,
                 skip,
-                args.tile_variant,
             )
     except ValueError as err:
         parser.error(str(err))

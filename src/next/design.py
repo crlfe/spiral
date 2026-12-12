@@ -88,6 +88,7 @@ class DesignConfig:
 
     input_bcast_bytes: int = 1 * 1024
     input_split_bytes: int = 4 * 1024
+    compute_split_bytes: int = 0
     output_bytes: int = 1 * 1024
     accum_bytes: int = 0
     config_bytes: int = 0
@@ -106,7 +107,7 @@ class DesignConfig:
             "output_bytes",
         ):
             self._assert_positive_multiple(name, 64)
-        for name in ("accum_bytes", "config_bytes"):
+        for name in ("accum_bytes", "config_bytes", "compute_split_bytes"):
             value = getattr(self, name)
             if value < 0 or value % 64:
                 raise ValueError(f"{name}={value} must be zero or a multiple of 64")
@@ -125,6 +126,10 @@ class DesignConfig:
     @property
     def input_split_words(self) -> int:
         return self.input_split_bytes // WORD_BYTES
+
+    @property
+    def compute_split_words(self) -> int:
+        return (self.compute_split_bytes or self.input_split_bytes) // WORD_BYTES
 
     @property
     def output_words(self) -> int:
@@ -217,7 +222,7 @@ class Design:
                 DynamicReceive(
                     f"g{g}_ct{c}_split",
                     self._tiles[g].cts[c],
-                    config.input_split_words,
+                    config.compute_split_words,
                     channel=self._flows.groups[g]
                     .input_split_mt_cts[c]
                     .endpoint(self._tiles[g].cts[c]),

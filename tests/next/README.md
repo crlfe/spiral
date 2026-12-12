@@ -1,4 +1,4 @@
-> Role: orientation. Current as of 2026-12-11. History: `git log -- tests/next/README.md`.
+> Role: orientation. Current as of 2026-12-12. History: `git log -- tests/next/README.md`.
 
 # `tests/next` tests
 
@@ -27,8 +27,9 @@ NPU attached.
   together. Members use
   `[NAME:]ROWSxCOLS:QUANT[:LxC[@START]]`; repeat `--op` for later waves. Also
   supports `--bcast group|all`, `--reps N`, `--early-return tile|zero|store`
-  timing probes, `--tile-variant simple|unroll4|pipelined4` schedules,
-  `run_iters` timing, and total and logical-weight bandwidth.
+  timing probes, `run_iters` timing, and total and logical-weight bandwidth.
+  Weight chunks are rounded down to whole quads, or to a pair or single below
+  four tiles, so a group never crosses a 16-column row boundary.
 - `control.py`: pinned control-route check; `--run` reprograms a compute-tile
   program-memory slot. `--mlir-route` and `--mlir-pm` emit the two module
   variants.
@@ -56,7 +57,6 @@ python tests/next/mmul.py \
 python tests/next/mmul.py --bcast all
 python tests/next/mmul.py --reps 2
 python tests/next/mmul.py --early-return tile
-python tests/next/mmul.py --tile-variant unroll4
 python tests/next/control.py --run
 python tests/next/control.py --run --bcast all
 python tests/next/chain.py
