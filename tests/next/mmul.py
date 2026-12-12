@@ -54,11 +54,13 @@ Timing comes from ``run_iters`` with 5 warmup and 20 measured iterations.
 ``--reps`` repeats the whole control program inside one call, so the
 work-versus-dispatch difference is visible by comparing two rep counts.
 ``--early-return tile|zero|store`` makes a kernel return immediately for
-timing probes. The tile kernel groups four 16-column tiles per activation
-row. Without an explicit LxC, an op takes the grid with the least padded
-tile work per active group and shares its wave's groups. The report includes
-the total transported bytes and the logical weight bytes, so the weight
-bandwidth excludes band and buffer padding.
+timing probes. ``--tile-repeat N`` runs the tile kernel N times per receive;
+its output is not validated, so use it only as a timing probe. The tile
+kernel groups four 16-column tiles per activation row. Without an explicit
+LxC, an op takes the grid with the least padded tile work per active group
+and shares its wave's groups. The report includes the total transported
+bytes and the logical weight bytes, so the weight bandwidth excludes band
+and buffer padding.
 """
 
 from __future__ import annotations
@@ -716,6 +718,7 @@ def build(
     broadcast_all: bool = False,
     reps: int = 1,
     skip: str = "",
+    tile_repeat: int = 1,
 ):
     """Return the resolved MLIR module for one simulated mmul list."""
     waves = parse_waves(DEFAULT_SPEC) if waves is None else waves
@@ -860,6 +863,21 @@ extern "C" void mmul_store(const float *accum, int32_t *out) {{
             def first(obj):
                 return arith.muli(obj, tiles_per_object)
 
+            def run_tile(buffer, offset, count):
+                for _ in range(tile_repeat):
+                    tile(
+                        bcast.buf,
+                        buffer,
+                        ctx.accum,
+                        offset,
+                        count,
+                        tile_rows,
+                        tile_elems,
+                        tile_stride,
+                        row_tiles,
+                        col_tiles,
+                    )
+
             with if_(arith.cmpi(CmpIPredicate.sgt, tiles, zero_i32)):
                 split_receive.start(0, words(zero_i32))
                 for pair in range_(objects // 2):
@@ -867,36 +885,14 @@ extern "C" void mmul_store(const float *accum, int32_t *out) {{
                     odd = arith.addi(p2, one_i32)
                     split_receive.start(1, words(odd))
                     weight = split_receive.take(0)
-                    tile(
-                        bcast.buf,
-                        weight,
-                        ctx.accum,
-                        first(p2),
-                        live(p2),
-                        tile_rows,
-                        tile_elems,
-                        tile_stride,
-                        row_tiles,
-                        col_tiles,
-                    )
+                    run_tile(weight, first(p2), live(p2))
                     split_receive.release(0)
 
                     nxt = arith.addi(p2, two_i32)
                     with if_(arith.cmpi(CmpIPredicate.slt, nxt, objects)):
                         split_receive.start(0, words(nxt))
                     weight = split_receive.take(1)
-                    tile(
-                        bcast.buf,
-                        weight,
-                        ctx.accum,
-                        first(odd),
-                        live(odd),
-                        tile_rows,
-                        tile_elems,
-                        tile_stride,
-                        row_tiles,
-                        col_tiles,
-                    )
+                    run_tile(weight, first(odd), live(odd))
                     split_receive.release(1)
 
                 with if_(
@@ -904,18 +900,7 @@ extern "C" void mmul_store(const float *accum, int32_t *out) {{
                 ):
                     last = arith.subi(objects, one_i32)
                     weight = split_receive.take(0)
-                    tile(
-                        bcast.buf,
-                        weight,
-                        ctx.accum,
-                        first(last),
-                        live(last),
-                        tile_rows,
-                        tile_elems,
-                        tile_stride,
-                        row_tiles,
-                        col_tiles,
-                    )
+                    run_tile(weight, first(last), live(last))
                     split_receive.release(0)
             bcast.prod.release(1)
 
@@ -1036,6 +1021,7 @@ def simulate(
     broadcast_all: iron.CompileTime[int] = 0,
     reps: iron.CompileTime[int] = 1,
     skip: iron.CompileTime[str] = "",
+    tile_repeat: iron.CompileTime[int] = 1,
 ):
     return build(
         CONFIG,
@@ -1043,6 +1029,7 @@ def simulate(
         bool(broadcast_all),
         reps,
         skip,
+        tile_repeat,
     )
 
 
@@ -1053,6 +1040,7 @@ def run(
     warmup: int = WARMUP,
     iters: int = ITERS,
     skip: str = "",
+    tile_repeat: int = 1,
 ) -> int:
     waves = parse_waves(spec)
     plan = _prepare(CONFIG, waves, broadcast_all)
@@ -1078,11 +1066,12 @@ def run(
         broadcast_all=int(broadcast_all),
         reps=reps,
         skip=skip,
+        tile_repeat=tile_repeat,
         warmup=warmup,
         iters=iters,
     )
 
-    if not skip:
+    if not skip and tile_repeat == 1:
         expected = np.zeros((plan.out_words,), dtype=np.int32)
         _fill_expected(plan, expected, computes, CONFIG.output_words)
         got = out.numpy().view(BF16)
@@ -1112,11 +1101,12 @@ def run(
     total_bands = sum(entry.col_bands for entry in plan.entries)
     mode = "all" if broadcast_all else "group"
     skipped = f", early-return={skip}" if skip else ""
+    repeat = f", tile-repeat={tile_repeat}" if tile_repeat != 1 else ""
     print(
         f"PASS: {len(mmuls)} mmuls x {reps} reps, {len(plan.waves)} waves, "
         f"{total_bands} col bands/rep, {mode} broadcast; "
         f"{bcast_objects} bcast + {split_objects} split + "
-        f"{out_objects} output objects{skipped}"
+        f"{out_objects} output objects{skipped}{repeat}"
     )
     if any(len(wave) > 1 for wave in plan.waves):
         for wave_index, wave in enumerate(plan.waves):
@@ -1182,8 +1172,8 @@ def main(argv=None) -> int:
         metavar="[NAME:]ROWSxCOLS:QUANT[:LxC[@START]]",
         help=(
             "one wave of operations; comma-separate members. Repeat --op for "
-            "later waves. An omitted grid uses L=1 and the fewest column "
-            "groups that cover the output."
+            "later waves. An omitted grid uses the L x C with the least "
+            "padded work per active group."
         ),
     )
     parser.add_argument(
@@ -1205,12 +1195,21 @@ def main(argv=None) -> int:
         default=[],
         help="make the named kernel return immediately (timing probe)",
     )
+    parser.add_argument(
+        "--tile-repeat",
+        type=int,
+        default=1,
+        metavar="N",
+        help="run the tile kernel N times per receive (compute-cost probe)",
+    )
     parser.add_argument("--warmup", type=int, default=WARMUP)
     parser.add_argument("--iters", type=int, default=ITERS)
     args = parser.parse_args(argv)
 
     if args.reps < 1:
         parser.error("--reps must be positive")
+    if args.tile_repeat < 1:
+        parser.error("--tile-repeat must be positive")
     if args.warmup < 0:
         parser.error("--warmup must be non-negative")
     if args.iters < 1:
@@ -1228,6 +1227,7 @@ def main(argv=None) -> int:
                     broadcast_all,
                     args.reps,
                     skip,
+                    args.tile_repeat,
                 )
             )
         else:
@@ -1238,6 +1238,7 @@ def main(argv=None) -> int:
                 args.warmup,
                 args.iters,
                 skip,
+                args.tile_repeat,
             )
     except ValueError as err:
         parser.error(str(err))
