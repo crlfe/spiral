@@ -40,12 +40,10 @@ extern "C" void mmul_tile_grouped(const int32_t* act,
   const bfloat16* a = reinterpret_cast<const bfloat16*>(act);
   const bfloat16* w = reinterpret_cast<const bfloat16*>(weights);
 
-  auto body = [&]<int N>(int base) {
-    const int32_t first = first_tile + base;
-    const int32_t row_tile = first / col_tiles;
-    const int32_t col_tile = first % col_tiles;
-    const bfloat16* row = a + row_tile * tile_rows;
+  int32_t col_tile = first_tile % col_tiles;
+  const bfloat16* row = a + (first_tile / col_tiles) * tile_rows;
 
+  auto body = [&]<int N>(int base) {
     aie::vector<float, MMUL_TILE_COLUMNS> acc[N];
     const bfloat16* wt[N];
     float* dst[N];
@@ -56,24 +54,31 @@ extern "C" void mmul_tile_grouped(const int32_t* act,
       acc[i] = aie::load_v<MMUL_TILE_COLUMNS>(dst[i]);
     }
 
+    int offset = 0;
     auto row_body = [&]<int R>(int rbase) {
 #pragma unroll
       for (int r = 0; r < R; ++r) {
-        const int rr = rbase + r;
-        const int offset = (rr * MMUL_TILE_COLUMNS) % tile_elems;
-        const auto a = row[rr];
+        const auto a = row[rbase + r];
 #pragma unroll
         for (int i = 0; i < N; ++i) {
           auto v = aie::load_v<MMUL_TILE_COLUMNS>(wt[i] + offset);
           acc[i] = aie::add(
               acc[i], aie::mul(v, a).template to_vector<float>());
         }
+        offset += MMUL_TILE_COLUMNS;
+        if (offset >= tile_elems) offset -= tile_elems;
       }
     };
     grouped_loop<4, 4>(tile_rows, row_body);
 
 #pragma unroll
     for (int i = 0; i < N; ++i) aie::store_v(dst[i], acc[i]);
+
+    col_tile += N;
+    if (col_tile >= col_tiles) {
+      col_tile -= col_tiles;
+      row += tile_rows;
+    }
   };
 
   grouped_loop<4>(live_tiles, body);
