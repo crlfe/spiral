@@ -621,12 +621,12 @@ COMPUTE_SPLIT_WORDS = 2048
 OUTPUT_WORDS = 256
 RING_SLOTS = 2
 
-# Active-group bandwidth on the next-design mmul harness. The 1/2/4/6/8 points
-# are the design's measured curve (8 groups ~56 GB/s); 3/5/7 are linear
-# interpolations. run_plan probes on 2026-12-12 confirmed the low end: the same
-# 10.6 MB band takes 0.22 ms as an 8x1 op and about 1.0 ms as part of a wave of
-# 1x1 ops.
-GROUP_GBPS = (0.0, 14.0, 27.0, 34.0, 41.0, 45.0, 49.0, 52.25, 55.5)
+# Active-group bandwidth on the next-design mmul harness. The 1/2/4/6 points
+# are the design's measured curve; the top point is refit from single-wave
+# probes on 2026-12-12 (0.66 to 20.7 MB, 5 rounds): t = 8.7 + 16.6*MB for the
+# minimum and 20.2 + 16.8*MB for the average, so ~60 GB/s at eight groups.
+# 3/5/7 are linear interpolations.
+GROUP_GBPS = (0.0, 14.0, 27.0, 34.0, 41.0, 45.0, 49.0, 54.5, 60.0)
 # A narrow item cannot use the whole batch's aggregate bandwidth. Its share is
 # blended between the bandwidth it would get alone and its group-proportional
 # share. 0.3 fits the mixed-wave probes: f16 1x5 + q4 1x3 is 0.65 ms and a 1x1
@@ -639,9 +639,9 @@ COMPUTE_NS_PER_ROW = 0.08
 # 5 rounds x 100 iterations, medians: one 1x8 wave 26.5 us, one 2x4 wave
 # 38.2 us, eight 1x1 waves 39.3 us. The fit is a ~13 us wave floor, ~1.7 us
 # per broadcast stream, and ~0.2 us per item.
-# TODO: the E2B runner reaches ~57.5 GB/s at eight groups and hides most of the
-# wave floor across back-to-back waves; refit both against full-plan runs.
-WAVE_US = 13.0
+# The wave floor is the single-wave intercept; back-to-back waves hide most of
+# it, so the full-plan fits use the low end of the measured range.
+WAVE_US = 9.0
 STREAM_US = 1.7
 ITEM_US = 0.2
 
