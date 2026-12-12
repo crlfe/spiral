@@ -349,7 +349,7 @@ class Assignment:
     grid: GridShape
     batch: int
 
-    # TODO: add the group mask, row/column block, padding, and expected tiles.
+    # TODO: add the row/column block, padding, and expected tiles.
 
 
 @dataclass(frozen=True)
@@ -359,14 +359,20 @@ class PackedItem:
     matmul: Matmul
     copy_index: int
     unit_index: int
-    groups: int
-    group_mask: int
-    chains: int
+    grid: GridShape
     weight_bytes: int
     bcast_bytes: int
     split_bytes: int
     output_bytes: int
     compute_us: float
+
+    @property
+    def groups(self) -> int:
+        return self.grid.groups
+
+    @property
+    def chains(self) -> int:
+        return self.grid.chains
 
     @property
     def transport_bytes(self) -> int:
@@ -382,13 +388,6 @@ class Batch:
     @property
     def groups_used(self) -> int:
         return sum(item.groups for item in self.items)
-
-    @property
-    def group_mask(self) -> int:
-        mask = 0
-        for item in self.items:
-            mask |= item.group_mask
-        return mask
 
     @property
     def idle_groups(self) -> int:
@@ -416,7 +415,7 @@ class Batch:
 
     @property
     def compute_us(self) -> float:
-        """Items occupy disjoint group masks, so the batch waits on the slowest."""
+        """Items occupy disjoint groups, so the batch waits on the slowest."""
         return max((item.compute_us for item in self.items), default=0.0)
 
     @property
@@ -604,28 +603,6 @@ def chain_capacity(chain_length: int) -> int:
     return COMPUTES_PER_GROUP * (GROUPS // chain_length)
 
 
-def allocate_grid(free_mask: int, row_groups: int, col_groups: int) -> int | None:
-    """Reserve C contiguous L-group chain runs from a group bitmask.
-
-    Groups are numbered 0..7. A chain must occupy L contiguous groups, so one
-    grid needs C disjoint runs of length L. Returns the reserved mask, or None.
-    """
-
-    def allocate(free: int, runs: int) -> int | None:
-        if runs == 0:
-            return 0
-        run_bits = (1 << row_groups) - 1
-        for start in range(GROUPS - row_groups + 1):
-            run = run_bits << start
-            if free & run == run:
-                rest = allocate(free & ~run, runs - 1)
-                if rest is not None:
-                    return run | rest
-        return None
-
-    return allocate(free_mask, col_groups)
-
-
 def grid_shape(row_groups: int, col_groups: int, tile: TileShape) -> GridShape:
     """Build and validate an L x C grid."""
     if row_groups < 1 or col_groups < 1:
@@ -756,9 +733,10 @@ def pack_selected(
 ) -> Plan:
     """Greedily pack selected grid units into 8-group batches.
 
-    This treats each grid unit as independent work with an L*C group cost. It
-    does not yet enforce actual group geometry or matrix dependencies; the
-    active-copy limit is the only concurrency constraint.
+    Each grid unit is independent work with an L*C group cost. Packing uses only
+    the group count; the plan runner owns the (L, C) placement onto the eight
+    groups. Matrix dependencies are not enforced yet; the active-copy limit is
+    the only concurrency constraint.
 
     ``batches_per_call`` groups consecutive batches into one control program.
     Zero means one control program for the whole plan.
@@ -786,31 +764,20 @@ def pack_selected(
             ][: cost.matmul.active_count]
             for copy in active:
                 unit_index = cost.grids_per_copy - remaining[matrix_index][copy]
-                candidates.append(
-                    (
-                        cost.grid.groups,
-                        cost,
-                        matrix_index,
-                        copy,
-                        unit_index,
-                    )
-                )
+                candidates.append((cost, matrix_index, copy, unit_index))
         if not candidates:
             break
 
-        candidates.sort(key=lambda item: (-item[0], item[1].matmul.name, item[3]))
-        free_mask = (1 << GROUPS) - 1
+        candidates.sort(
+            key=lambda item: (-item[0].grid.groups, item[0].matmul.name, item[2])
+        )
+        free_groups = GROUPS
         chosen = []
-        for groups, cost, matrix_index, copy, unit_index in candidates:
-            mask = allocate_grid(
-                free_mask,
-                cost.grid.row_groups,
-                cost.grid.col_groups,
-            )
-            if mask is None:
+        for cost, matrix_index, copy, unit_index in candidates:
+            if cost.grid.groups > free_groups:
                 continue
-            chosen.append([groups, cost, matrix_index, copy, unit_index, mask])
-            free_mask &= ~mask
+            chosen.append([cost, matrix_index, copy, unit_index])
+            free_groups -= cost.grid.groups
             remaining[matrix_index][copy] -= 1
 
         if not chosen:
@@ -820,36 +787,28 @@ def pack_selected(
         # slots from any candidate that still fits, not just the copies already
         # chosen for this batch.
         progressed = True
-        while progressed and free_mask:
+        while progressed and free_groups > 0:
             progressed = False
-            for groups, cost, matrix_index, copy, _ in candidates:
+            for cost, matrix_index, copy, _ in candidates:
                 if remaining[matrix_index][copy] <= 0:
                     continue
-                mask = allocate_grid(
-                    free_mask,
-                    cost.grid.row_groups,
-                    cost.grid.col_groups,
-                )
-                if mask is None:
+                if cost.grid.groups > free_groups:
                     continue
                 unit_index = cost.grids_per_copy - remaining[matrix_index][copy]
-                chosen.append([groups, cost, matrix_index, copy, unit_index, mask])
+                chosen.append([cost, matrix_index, copy, unit_index])
                 remaining[matrix_index][copy] -= 1
-                free_mask &= ~mask
+                free_groups -= cost.grid.groups
                 progressed = True
 
         items = []
-        for entry in chosen:
-            cost = entry[1]
-            bcast_bytes, split_bytes, output_bytes = transport_share(cost, entry[4])
+        for cost, matrix_index, copy, unit_index in chosen:
+            bcast_bytes, split_bytes, output_bytes = transport_share(cost, unit_index)
             items.append(
                 PackedItem(
                     matmul=cost.matmul,
-                    copy_index=entry[3],
-                    unit_index=entry[4],
-                    groups=entry[0],
-                    group_mask=entry[5],
-                    chains=cost.chains,
+                    copy_index=copy,
+                    unit_index=unit_index,
+                    grid=cost.grid,
                     weight_bytes=cost.unit_weight_bytes,
                     bcast_bytes=bcast_bytes,
                     split_bytes=split_bytes,
@@ -1057,7 +1016,7 @@ def print_packing(
         )
         print(
             f"  batch {index}: groups={batch.groups_used} "
-            f"mask={batch.group_mask:#04x} idle={batch.idle_groups} "
+            f"idle={batch.idle_groups} "
             f"chains={batch.chains} {names}"
         )
     if len(plan.batches) > 4:

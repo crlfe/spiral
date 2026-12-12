@@ -39,9 +39,11 @@ NPU attached.
   program-memory slot. `--mlir-route` and `--mlir-pm` emit the two module
   variants.
 - `chain.py`: runtime-configured east cascade chains.
-- `planner.py`: skeleton planner for packing matmuls into cascade chains;
-  compares padding, idle-tile, and buffer-rounded transport costs across model
-  inventories and tile sets.
+- `planner.py`: planner for packing matmuls into cascade chains.
+  `--algorithm online` scores one grid per matrix; `optimal` coordinate-searches
+  every grid candidate. Grid units pack by group count; placing them on the
+  eight groups is left to a plan runner. Reports padding, idle groups, and
+  buffer-rounded transport costs across model inventories and tile sets.
 
 ## Examples
 
