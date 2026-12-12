@@ -43,8 +43,8 @@ NPU attached.
   `--algorithm online` scores one grid per matrix; `optimal` coordinate-searches
   every grid candidate. Column-band units pack by group count; placing them on
   the eight groups is left to a plan runner. Reports padding, idle groups,
-  buffer-rounded transport, and measured wave/stream fixed costs across model
-  inventories and tile sets.
+  buffer-rounded transport, group-count bandwidth, and measured wave/stream
+  fixed costs across model inventories and tile sets.
 - `run_plan.py`: run a `planner.py` plan through the mmul harness. Each
   column-band unit becomes one `Mmul` op, each planner batch one wave. Prints
   the plan estimate, then the measured wave time and traffic; `--batch` and

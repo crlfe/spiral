@@ -47,7 +47,7 @@ def plan_spec(plan: planner.Plan, batches) -> str:
 
 def batch_us(batch: planner.Batch) -> float:
     """Planner's expected wall time for one batch."""
-    transfer = batch.transport_bytes / (planner.TRANSFER_GBPS * 1e3)
+    transfer = batch.transfer_us
     return max(transfer, batch.compute_us) + batch.fixed_us
 
 

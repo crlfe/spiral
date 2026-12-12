@@ -327,7 +327,7 @@ class GridCost:
 
     @property
     def transfer_us(self) -> float:
-        return self.transport_bytes_per_copy / (TRANSFER_GBPS * 1e3)
+        return self.transport_bytes_per_copy / (group_gbps(self.grid.groups) * 1e3)
 
     @property
     def compute_us(self) -> float:
@@ -459,6 +459,27 @@ class Batch:
     @property
     def transport_bytes(self) -> int:
         return self.bcast_bytes + self.split_bytes + self.output_bytes
+
+    @property
+    def transfer_us(self) -> float:
+        """Transfer time from the aggregate and per-item bandwidth limits.
+
+        The aggregate term keeps a balanced batch at the active-group rate. The
+        per-item term stops a large narrow-grid item from riding on the other
+        items' groups: a 1x1 item still gets one group's bandwidth.
+        """
+        groups = self.groups_used
+        if groups == 0:
+            return 0.0
+        aggregate = group_gbps(groups)
+        total_us = self.transport_bytes / (aggregate * 1e3)
+        item_us = 0.0
+        for item in self.items:
+            alone = group_gbps(item.groups)
+            fair = aggregate * item.groups / groups
+            share = alone + ITEM_FAIR_BLEND * (fair - alone)
+            item_us = max(item_us, item.transport_bytes / (share * 1e3))
+        return max(total_us, item_us)
 
 
 @dataclass
@@ -600,11 +621,17 @@ COMPUTE_SPLIT_WORDS = 2048
 OUTPUT_WORDS = 256
 RING_SLOTS = 2
 
-# Measured on the next-design mmul harness:
-# - a 27.5 MB f16 stream runs at ~56 GB/s;
-# - the per-wave fixed cost is ~10 us;
-# - the grouped tile kernel costs ~0.08 ns per output row.
-TRANSFER_GBPS = 56.0
+# Active-group bandwidth on the next-design mmul harness. The 1/2/4/6/8 points
+# are the design's measured curve (8 groups ~56 GB/s); 3/5/7 are linear
+# interpolations. run_plan probes on 2026-12-12 confirmed the low end: the same
+# 10.6 MB band takes 0.22 ms as an 8x1 op and about 1.0 ms as part of a wave of
+# 1x1 ops.
+GROUP_GBPS = (0.0, 14.0, 27.0, 34.0, 41.0, 45.0, 49.0, 52.25, 55.5)
+# A narrow item cannot use the whole batch's aggregate bandwidth. Its share is
+# blended between the bandwidth it would get alone and its group-proportional
+# share. 0.3 fits the mixed-wave probes: f16 1x5 + q4 1x3 is 0.65 ms and a 1x1
+# 10.6 MB band in a mixed wave is about 1.0 ms.
+ITEM_FAIR_BLEND = 0.3
 CALL_US = 10.0
 COMPUTE_NS_PER_ROW = 0.08
 
@@ -612,9 +639,18 @@ COMPUTE_NS_PER_ROW = 0.08
 # 5 rounds x 100 iterations, medians: one 1x8 wave 26.5 us, one 2x4 wave
 # 38.2 us, eight 1x1 waves 39.3 us. The fit is a ~13 us wave floor, ~1.7 us
 # per broadcast stream, and ~0.2 us per item.
+# TODO: the E2B runner reaches ~57.5 GB/s at eight groups and hides most of the
+# wave floor across back-to-back waves; refit both against full-plan runs.
 WAVE_US = 13.0
 STREAM_US = 1.7
 ITEM_US = 0.2
+
+
+def group_gbps(groups: int) -> float:
+    """Aggregate transfer bandwidth for ``groups`` active groups."""
+    if not 1 <= groups <= GROUPS:
+        raise ValueError(f"groups={groups} is outside 1..{GROUPS}")
+    return GROUP_GBPS[groups]
 
 
 def ceil_div(value: int, divisor: int) -> int:
@@ -878,7 +914,7 @@ def pack_selected(
     split_bytes = sum(batch.split_bytes for batch in batches)
     output_bytes = sum(batch.output_bytes for batch in batches)
     transport_bytes = bcast_bytes + split_bytes + output_bytes
-    transport_us = [batch.transport_bytes / (TRANSFER_GBPS * 1e3) for batch in batches]
+    transport_us = [batch.transfer_us for batch in batches]
     transfer_us = sum(transport_us)
     compute_us = sum(batch.compute_us for batch in batches)
     fixed_us = sum(batch.fixed_us for batch in batches) if fixed_cost else 0.0
