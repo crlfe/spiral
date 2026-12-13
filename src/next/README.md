@@ -1,4 +1,4 @@
-> Role: reference. Current as of 2026-12-12. History: `git log -- src/next/README.md`.
+> Role: reference. Current as of 2026-12-13. History: `git log -- src/next/README.md`.
 
 # Next-Generation Swing Architecture
 
@@ -51,6 +51,22 @@ drains only the writers.
 - Lock: NPU tile-local hardware lock. Most locks are either prod (producer acquires before writing, consumer releases when emptied) or cons (consumer acquires before reading, producer releases when filled).
 - Slot: a buffer with associated prod and cons locks.
 - Ring: fixed-depth sequence of slots
+
+### Scheduling
+
+- Wave: one frontier of independent operations issued together; no two share
+  a group.
+- Wave train (train): a run of consecutive waves whose split (weight) values are
+  all known when the train is dispatched, so the train's weights can be packed
+  into one buffer, replacing per-wave split fills with one fill per group. A
+  wave's broadcast (activations) may depend on an earlier wave's output. A train
+  ends where a result selects a later wave's weights (MoE routing, early exit,
+  speculative acceptance), because those values are not known until the
+  selecting output reaches the host.
+- Split-ahead: issue a later wave's split before the previous wave's output
+  drain completes. The mmul harness uses it by default within a train, one wave
+  ahead for a two-slot split ring; the definition of a train does not depend on
+  it, and a train-level split fill subsumes it.
 
 ### Memory
 

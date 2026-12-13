@@ -24,23 +24,29 @@ Group model:
   Most shapes land between those extremes.
 - Independent matrices can occupy disjoint group grids. Idle whole groups only
   when there is no concurrent work to fill them.
-- A unit is ready only after every matrix in its ``deps`` finishes. A batch is
-  one frontier, so a producer and its consumer never share a batch. The model
+- A unit is ready only after every matrix in its ``deps`` finishes. A wave is
+  one frontier, so a producer and its consumer never share a wave. The model
   graph is enforced for active scope.
+- A train is a run of consecutive waves whose split values are all known when
+  the train is dispatched, so its weights can be packed into one buffer. A
+  ``data`` dependency may stay inside a train: split-ahead orders the next
+  broadcast behind the producer's drain. A ``select`` dependency ends the train,
+  because the consumer's weights are not known until the producer's output
+  reaches the host.
 
 Outputs:
 
 - padded versus useful weight bytes;
 - row and column padding;
 - active and idle groups, and the split-channel count;
-- chain count/length, concurrent matrices, and serial batches;
+- chain count/length, concurrent matrices, serial waves and trains;
 - buffer-rounded broadcast, split and output transport bytes;
-- a first-order transfer/compute/fixed/dispatch estimate. Batches are grouped
-  into control programs with ``--batches-per-call``; zero puts the whole plan
-  in one call.
+- a first-order transfer/compute/fixed/dispatch estimate. Trains are capped by
+  ``--waves-per-train`` (zero: as long as the dependencies allow) and cut at
+  every ``select`` dependency.
 
-TODO: fill in the model and tile tables from the target artifacts, then add
-dependencies and the resident/active semantics.
+TODO: fill in the model and tile tables from the target artifacts, then finish
+the resident/active semantics.
 """
 
 from __future__ import annotations
@@ -55,6 +61,25 @@ COMPUTES_PER_GROUP = 4
 COMPUTE_TILES = GROUPS * COMPUTES_PER_GROUP
 COLUMN_TILE = 16
 COMPUTE_COLUMNS = 512
+
+
+@dataclass(frozen=True)
+class Dep:
+    """A producer edge into a matrix.
+
+    A ``data`` edge passes activations: the consumer's broadcast must follow
+    the producer, but its split (weights) is already known, so both may share a
+    train. A ``select`` edge chooses the consumer's weights (MoE routing, early
+    exit, speculative acceptance), so a train must end at the producer because
+    the split is not known until that output reaches the host.
+    """
+
+    name: str
+    kind: str = "data"
+
+    def __post_init__(self):
+        if self.kind not in ("data", "select"):
+            raise ValueError(f"unknown dependency kind: {self.kind!r}")
 
 
 @dataclass(frozen=True)
@@ -82,9 +107,20 @@ class Matmul:
 
     # Producer matrices that must finish before this one starts. Dependencies
     # are enforced for active scope, where each matrix has one copy in flight.
-    deps: tuple[str, ...] = ()
+    # A bare name is a ``data`` edge; use ``Dep(name, "select")`` when the
+    # producer chooses this matrix's weights.
+    deps: tuple[Dep, ...] = ()
 
     # TODO: record per-expert scale/bias, activation layout and output kind.
+
+    def __post_init__(self):
+        object.__setattr__(
+            self,
+            "deps",
+            tuple(
+                Dep(dep) if isinstance(dep, str) else dep for dep in self.deps
+            ),
+        )
 
 
 @dataclass(frozen=True)
@@ -352,14 +388,14 @@ class GridCost:
         return max(self.transfer_us, self.compute_us)
 
     @property
-    def copies_per_batch(self) -> int:
-        """Copies of this matrix that fit in one 8-group batch."""
+    def copies_per_wave(self) -> int:
+        """Copies of this matrix that fit in one 8-group wave."""
         return GROUPS // self.active_groups
 
     @property
-    def batches(self) -> int:
-        """Approximate serial batches for count copies at the model's concurrency."""
-        concurrent = min(self.matmul.active_count, self.copies_per_batch)
+    def serial_waves(self) -> int:
+        """Approximate serial waves for the resident copies."""
+        concurrent = min(self.matmul.active_count, self.copies_per_wave)
         return (self.matmul.resident_count + concurrent - 1) // concurrent
 
 
@@ -378,14 +414,14 @@ class Assignment:
 
     matmul: Matmul
     grid: GridShape
-    batch: int
+    wave: int
 
     # TODO: add the column band, copy index, padding, and expected tiles.
 
 
 @dataclass(frozen=True)
 class PackedItem:
-    """One column-band unit scheduled in a batch."""
+    """One column-band unit scheduled in a wave."""
 
     matmul: Matmul
     copy_index: int
@@ -416,8 +452,8 @@ class PackedItem:
 
 
 @dataclass(frozen=True)
-class Batch:
-    """One 8-group batch of column-band units."""
+class Wave:
+    """One 8-group wave of column-band units."""
 
     items: tuple[PackedItem, ...]
 
@@ -460,7 +496,7 @@ class Batch:
 
     @property
     def compute_us(self) -> float:
-        """Items occupy disjoint groups, so the batch waits on the slowest."""
+        """Items occupy disjoint groups, so the wave waits on the slowest."""
         return max((item.compute_us for item in self.items), default=0.0)
 
     @property
@@ -471,7 +507,7 @@ class Batch:
     def transfer_us(self) -> float:
         """Transfer time from the aggregate and per-item bandwidth limits.
 
-        The aggregate term keeps a balanced batch at the active-group rate. The
+        The aggregate term keeps a balanced wave at the active-group rate. The
         per-item term stops a large narrow-grid item from riding on the other
         items' groups: a 1x1 item still gets one group's bandwidth.
         """
@@ -505,8 +541,8 @@ class PlanMetrics:
     row_padding: int = 0
     col_padding: int = 0
     concurrent_chains: int = 0
-    serial_batches: int = 0
-    calls: int = 0
+    serial_waves: int = 0
+    trains: int = 0
     bandwidth_gbps: float = 0.0
     weight_bytes: int = 0
     bcast_bytes: int = 0
@@ -531,8 +567,15 @@ class Plan:
     scope: str = "active"
     selected: tuple[GridCost, ...] = ()
     assignments: list[Assignment] = field(default_factory=list)
-    batches: list[Batch] = field(default_factory=list)
+    waves: list[Wave] = field(default_factory=list)
+    # Train index of each wave, so a runner can split the plan at select edges.
+    train_of: tuple[int, ...] = ()
     metrics: PlanMetrics = field(default_factory=PlanMetrics)
+
+    @property
+    def train_count(self) -> int:
+        """Number of trains the plan needs."""
+        return 0 if not self.train_of else self.train_of[-1] + 1
 
     # TODO: add rejected alternatives and an explanation/score for tuning.
 
@@ -718,7 +761,7 @@ RING_SLOTS = 2
 # minimum and 20.2 + 16.8*MB for the average, so ~60 GB/s at eight groups.
 # 3/5/7 are linear interpolations.
 GROUP_GBPS = (0.0, 14.0, 27.0, 34.0, 41.0, 45.0, 49.0, 54.5, 60.0)
-# A narrow item cannot use the whole batch's aggregate bandwidth. Its share is
+# A narrow item cannot use the whole wave's aggregate bandwidth. Its share is
 # blended between the bandwidth it would get alone and its group-proportional
 # share. 0.3 fits the mixed-wave probes: f16 1x5 + q4 1x3 is 0.65 ms and a 1x1
 # 10.6 MB band in a mixed wave is about 1.0 ms.
@@ -831,7 +874,7 @@ class ScoreWeights:
     padding: float = 1.0
     work: float = 0.2
     idle: float = 0.2
-    batches: float = 0.2
+    waves: float = 0.2
 
 
 SCORE_WEIGHTS = ScoreWeights()
@@ -844,16 +887,16 @@ def grid_score(
 
     The score combines padded weight fraction, the calibrated transfer and
     compute estimate normalized by the matrix's largest candidate, idle
-    groups, and serial batches.
+    groups, and serial waves.
     """
     idle_fraction = (GROUPS - cost.active_groups) / GROUPS
     work_fraction = cost.estimated_us / max_us if max_us else 0.0
-    batch_fraction = cost.batches / cost.matmul.resident_count
+    wave_fraction = cost.serial_waves / cost.matmul.resident_count
     return (
         weights.padding * cost.padding_fraction
         + weights.work * work_fraction
         + weights.idle * idle_fraction
-        + weights.batches * batch_fraction
+        + weights.waves * wave_fraction
     )
 
 
@@ -877,7 +920,7 @@ def top_grids(
                 grid_score(cost, weights, max_us),
                 cost.padding_fraction,
                 cost.grids_per_copy,
-                cost.batches,
+                cost.serial_waves,
                 -cost.active_groups,
             ),
         )[:limit]
@@ -894,29 +937,74 @@ def select_model(model: Model, weights: ScoreWeights = SCORE_WEIGHTS):
     return tuple(select_grid(matmul, weights) for matmul in model.matmuls)
 
 
+def train_of_waves(
+    model: Model,
+    waves: list[Wave],
+    waves_per_train: int,
+    select_edges: bool = True,
+) -> tuple[int, ...]:
+    """Return the train index of each wave.
+
+    A train is a run of consecutive waves whose split values are all known at
+    dispatch, so their weights can be packed into one buffer (one fill per group
+    instead of one per wave).
+    ``waves_per_train`` caps its length; zero means as long as the graph
+    allows. A ``select`` dependency to a matrix already in the train ends it
+    even when room remains: the next wave's split is not known until that
+    producer's output reaches the host. A ``data`` dependency does not end the
+    train because split-ahead orders the next broadcast behind the drain.
+    ``select_edges`` is false where the graph is not modeled (resident scope).
+    """
+    by_name = {matmul.name: matmul for matmul in model.matmuls}
+    train_of: list[int] = []
+    train = 0
+    train_start = 0
+    members: set[str] = set()
+    for index, wave in enumerate(waves):
+        starts_train = bool(
+            waves_per_train and index - train_start >= waves_per_train
+        )
+        if not starts_train and select_edges:
+            selects = {
+                dep.name
+                for item in wave.items
+                for dep in by_name[item.matmul.name].deps
+                if dep.kind == "select"
+            }
+            starts_train = bool(selects & members)
+        if starts_train:
+            train += 1
+            train_start = index
+            members = set()
+        train_of.append(train)
+        members.update(item.matmul.name for item in wave.items)
+    return tuple(train_of)
+
+
 def pack_selected(
     model: Model,
     selected: tuple[GridCost, ...],
     scope: str = "active",
-    batches_per_call: int = 0,
+    waves_per_train: int = 0,
     fixed_cost: bool = True,
 ) -> Plan:
-    """Greedily pack selected column-band units into 8-group batches.
+    """Greedily pack selected column-band units into 8-group waves.
 
     Each unit is one column band over all reduction rows with an L*C group cost.
     Packing uses only the group count; the plan runner owns the (L, C)
     placement onto the eight groups. A unit is only ready when every matrix in
-    its ``deps`` has finished, and a batch never mixes a producer with its
+    its ``deps`` has finished, and a wave never mixes a producer with its
     consumer. Dependencies apply to active scope; resident scope schedules every
     weight copy and does not model layer instances yet.
 
-    ``batches_per_call`` groups consecutive batches into one control program.
-    Zero means one control program for the whole plan.
+    ``waves_per_train`` caps a train: consecutive waves whose weight values are
+    known at dispatch. Zero means as much of the plan as the graph allows; a
+    ``select`` dependency always starts a new train.
     """
     if scope not in ("active", "resident"):
         raise ValueError(f"unknown scope: {scope}")
-    if batches_per_call < 0:
-        raise ValueError("batches_per_call must be non-negative")
+    if waves_per_train < 0:
+        raise ValueError("waves_per_train must be non-negative")
     remaining = [
         [cost.grids_per_copy]
         * (
@@ -933,11 +1021,16 @@ def pack_selected(
         # ordering are not modeled yet, so the graph does not apply.
         has_deps = False
     if has_deps:
-        unknown = {dep for names in deps.values() for dep in names if dep not in deps}
+        unknown = {
+            dep.name
+            for names in deps.values()
+            for dep in names
+            if dep.name not in deps
+        }
         if unknown:
             raise ValueError(f"unknown dependencies: {sorted(unknown)}")
     done: set[str] = set()
-    batches: list[Batch] = []
+    waves: list[Wave] = []
 
     while True:
         candidates = []
@@ -945,7 +1038,9 @@ def pack_selected(
         for matrix_index, cost in enumerate(selected):
             if all(units == 0 for units in remaining[matrix_index]):
                 continue
-            if has_deps and not all(dep in done for dep in cost.matmul.deps):
+            if has_deps and not all(
+                dep.name in done for dep in cost.matmul.deps
+            ):
                 blocked.append(cost.matmul.name)
                 continue
             active = [
@@ -979,7 +1074,7 @@ def pack_selected(
 
         # A copy may have several column bands. Fill leftover group
         # slots from any candidate that still fits, not just the copies already
-        # chosen for this batch.
+        # chosen for this wave.
         progressed = True
         while progressed and free_groups > 0:
             progressed = False
@@ -1010,13 +1105,13 @@ def pack_selected(
                     compute_us=cost.compute_us / cost.grids_per_copy,
                 )
             )
-        batches.append(Batch(tuple(items)))
+        waves.append(Wave(tuple(items)))
         for matrix_index, cost in enumerate(selected):
             if all(units == 0 for units in remaining[matrix_index]):
                 done.add(cost.matmul.name)
 
-    used_slots = sum(batch.groups_used for batch in batches)
-    idle_slots = sum(batch.idle_groups for batch in batches)
+    used_slots = sum(wave.groups_used for wave in waves)
+    idle_slots = sum(wave.idle_groups for wave in waves)
     useful_bytes = sum(
         round(cost.useful_weight_elems * QUANT_BITS_PER_WEIGHT[cost.matmul.quant] / 8)
         * cost.matmul.resident_count
@@ -1027,27 +1122,22 @@ def pack_selected(
         * cost.matmul.resident_count
         for cost in selected
     )
-    weight_bytes = sum(batch.weight_bytes for batch in batches)
-    bcast_bytes = sum(batch.bcast_bytes for batch in batches)
-    split_bytes = sum(batch.split_bytes for batch in batches)
-    output_bytes = sum(batch.output_bytes for batch in batches)
+    weight_bytes = sum(wave.weight_bytes for wave in waves)
+    bcast_bytes = sum(wave.bcast_bytes for wave in waves)
+    split_bytes = sum(wave.split_bytes for wave in waves)
+    output_bytes = sum(wave.output_bytes for wave in waves)
     transport_bytes = bcast_bytes + split_bytes + output_bytes
-    transport_us = [batch.transfer_us for batch in batches]
+    transport_us = [wave.transfer_us for wave in waves]
     transfer_us = sum(transport_us)
-    compute_us = sum(batch.compute_us for batch in batches)
-    fixed_us = sum(batch.fixed_us for batch in batches) if fixed_cost else 0.0
-    batch_us = sum(
-        max(bus, batch.compute_us) + (batch.fixed_us if fixed_cost else 0.0)
-        for bus, batch in zip(transport_us, batches)
+    compute_us = sum(wave.compute_us for wave in waves)
+    fixed_us = sum(wave.fixed_us for wave in waves) if fixed_cost else 0.0
+    wave_us = sum(
+        max(bus, wave.compute_us) + (wave.fixed_us if fixed_cost else 0.0)
+        for bus, wave in zip(transport_us, waves)
     )
-    calls = (
-        0
-        if not batches
-        else 1
-        if batches_per_call == 0
-        else ceil_div(len(batches), batches_per_call)
-    )
-    dispatch_us = CALL_US * calls
+    train_of = train_of_waves(model, waves, waves_per_train, has_deps)
+    trains = len(set(train_of))
+    dispatch_us = CALL_US * trains
     metrics = PlanMetrics(
         useful_weight_bytes=useful_bytes,
         padded_weight_bytes=padded_bytes,
@@ -1067,7 +1157,7 @@ def pack_selected(
             for cost in selected
         ),
         compute_tiles_used=used_slots * COMPUTES_PER_GROUP,
-        active_groups=max((batch.groups_used for batch in batches), default=0),
+        active_groups=max((wave.groups_used for wave in waves), default=0),
         idle_groups=idle_slots,
         idle_compute_tiles=idle_slots * COMPUTES_PER_GROUP,
         row_padding=sum(
@@ -1076,9 +1166,9 @@ def pack_selected(
         col_padding=sum(
             cost.col_padding * cost.matmul.resident_count for cost in selected
         ),
-        concurrent_chains=max((batch.chains for batch in batches), default=0),
-        serial_batches=len(batches),
-        calls=calls,
+        concurrent_chains=max((wave.chains for wave in waves), default=0),
+        serial_waves=len(waves),
+        trains=trains,
         bandwidth_gbps=(transport_bytes / (transfer_us * 1e3) if transfer_us else 0.0),
         weight_bytes=weight_bytes,
         bcast_bytes=bcast_bytes,
@@ -1090,7 +1180,7 @@ def pack_selected(
         compute_us=compute_us,
         fixed_us=fixed_us,
         dispatch_us=dispatch_us,
-        estimated_us=batch_us + dispatch_us,
+        estimated_us=wave_us + dispatch_us,
     )
     plan = Plan(
         model=model,
@@ -1098,7 +1188,8 @@ def pack_selected(
         scope=scope,
         selected=selected,
         assignments=[Assignment(cost.matmul, cost.grid, 0) for cost in selected],
-        batches=batches,
+        waves=waves,
+        train_of=train_of,
         metrics=metrics,
     )
     if has_deps:
@@ -1112,8 +1203,8 @@ def check_dependencies(plan: Plan) -> list[str]:
     """Return violations of the model's producer/consumer edges in a plan."""
     first: dict[str, int] = {}
     last: dict[str, int] = {}
-    for index, batch in enumerate(plan.batches):
-        for item in batch.items:
+    for index, wave in enumerate(plan.waves):
+        for item in wave.items:
             name = item.matmul.name
             first.setdefault(name, index)
             last[name] = index
@@ -1121,12 +1212,12 @@ def check_dependencies(plan: Plan) -> list[str]:
     errors = []
     for name, start in first.items():
         for dep in by_name[name].deps:
-            if dep not in first:
-                errors.append(f"{name}: dependency {dep} is not scheduled")
-            elif last[dep] >= start:
+            if dep.name not in first:
+                errors.append(f"{name}: dependency {dep.name} is not scheduled")
+            elif last[dep.name] >= start:
                 errors.append(
-                    f"{name}: starts at batch {start} but "
-                    f"{dep} ends at batch {last[dep]}"
+                    f"{name}: starts at wave {start} but "
+                    f"{dep.name} ends at wave {last[dep.name]}"
                 )
     return errors
 
@@ -1135,7 +1226,7 @@ def pack_model(
     model: Model,
     weights: ScoreWeights = SCORE_WEIGHTS,
     scope: str = "active",
-    batches_per_call: int = 0,
+    waves_per_train: int = 0,
     fixed_cost: bool = True,
 ) -> Plan:
     """Select one grid per matrix, then pack it."""
@@ -1143,7 +1234,7 @@ def pack_model(
         model,
         select_model(model, weights),
         scope,
-        batches_per_call,
+        waves_per_train,
         fixed_cost,
     )
 
@@ -1154,7 +1245,7 @@ def plan_joint(
     scope: str = "active",
     top_k: int = 10,
     passes: int = 2,
-    batches_per_call: int = 0,
+    waves_per_train: int = 0,
     fixed_cost: bool = True,
 ) -> Plan:
     """Coordinate-descend over the top grid candidates per matrix.
@@ -1165,7 +1256,9 @@ def plan_joint(
     """
     candidates = [top_grids(matmul, weights, top_k) for matmul in model.matmuls]
     chosen = [options[0] for options in candidates]
-    best = pack_selected(model, tuple(chosen), scope, batches_per_call, fixed_cost)
+    best = pack_selected(
+        model, tuple(chosen), scope, waves_per_train, fixed_cost
+    )
     for _ in range(passes):
         improved = False
         for index, options in enumerate(candidates):
@@ -1176,7 +1269,7 @@ def plan_joint(
                 trial = list(chosen)
                 trial[index] = candidate
                 plan = pack_selected(
-                    model, tuple(trial), scope, batches_per_call, fixed_cost
+                    model, tuple(trial), scope, waves_per_train, fixed_cost
                 )
                 if plan.metrics.estimated_us < best.metrics.estimated_us:
                     best = plan
@@ -1194,34 +1287,39 @@ def print_packing(
     scope: str = "active",
     joint: bool = False,
     top_k: int = 10,
-    batches_per_call: int = 0,
+    waves_per_train: int = 0,
     algorithm: str = "online",
     fixed_cost: bool = True,
 ) -> None:
-    """Print the selected grids and the resulting batch summary."""
+    """Print the selected grids and the resulting wave summary."""
     if algorithm == "optimal":
-        plan = plan_optimal(model, weights, scope, batches_per_call, fixed_cost)
+        plan = plan_optimal(model, weights, scope, waves_per_train, fixed_cost)
     elif joint:
         plan = plan_joint(
             model,
             weights,
             scope,
             top_k,
-            batches_per_call=batches_per_call,
+            waves_per_train=waves_per_train,
             fixed_cost=fixed_cost,
         )
     else:
-        plan = plan_online(model, weights, scope, batches_per_call, fixed_cost)
+        plan = plan_online(model, weights, scope, waves_per_train, fixed_cost)
     print_selected(model, plan.selected)
     m = plan.metrics
     print(f"\npacking: {model.name} scope={plan.scope} algorithm={plan.algorithm}")
-    edges = [(m.name, dep) for m in model.matmuls for dep in m.deps]
+    edges = [
+        (matmul.name, dep) for matmul in model.matmuls for dep in matmul.deps
+    ]
     if edges:
+        selects = sum(1 for _, dep in edges if dep.kind == "select")
         state = "check=ok" if plan.scope == "active" else "ignored for resident scope"
-        print(f"  dependencies: {len(edges)} edges, {state}")
+        print(
+            f"  dependencies: {len(edges)} edges ({selects} select), {state}"
+        )
     print(
-        f"  batches={m.serial_batches} calls={m.calls} units={m.grid_units} "
-        f"streams={sum(batch.streams for batch in plan.batches)} "
+        f"  waves={m.serial_waves} trains={m.trains} units={m.grid_units} "
+        f"streams={sum(wave.streams for wave in plan.waves)} "
         f"used_group_slots={m.compute_tiles_used // COMPUTES_PER_GROUP} "
         f"idle_group_slots={m.idle_groups} "
         f"idle_tiles={m.idle_compute_tiles}"
@@ -1251,17 +1349,17 @@ def print_packing(
         f"dispatch={m.dispatch_us / 1e3:.2f} ms "
         f"estimate={m.estimated_us / 1e3:.2f} ms"
     )
-    for index, batch in enumerate(plan.batches[:4]):
+    for index, wave in enumerate(plan.waves[:4]):
         names = ", ".join(
-            f"{item.matmul.name}[{item.copy_index}]" for item in batch.items
+            f"{item.matmul.name}[{item.copy_index}]" for item in wave.items
         )
         print(
-            f"  batch {index}: groups={batch.groups_used} "
-            f"idle={batch.idle_groups} "
-            f"chains={batch.chains} {names}"
+            f"  wave {index}: groups={wave.groups_used} "
+            f"idle={wave.idle_groups} "
+            f"chains={wave.chains} {names}"
         )
-    if len(plan.batches) > 4:
-        print(f"  ... {len(plan.batches) - 4} more batches")
+    if len(plan.waves) > 4:
+        print(f"  ... {len(plan.waves) - 4} more waves")
 
 
 def print_selected(
@@ -1275,14 +1373,15 @@ def print_selected(
     print(f"\nselected grids: {model.name}")
     print(
         "  matrix                   prows   pcols   L  C  groups  bc  chains "
-        " est_b   bands  pad"
+        " est_w   bands  pad"
     )
     for cost in selected:
         print(
             f"  {cost.matmul.name:24s} {cost.padded_rows:7d} "
             f"{cost.padded_cols:7d} {cost.grid.row_groups:3d} "
             f"{cost.grid.col_groups:2d} {cost.active_groups:6d} "
-            f"{'all' if cost.bcast_all else 'grp':>3s} {cost.chains:6d} {cost.batches:7d} "
+            f"{'all' if cost.bcast_all else 'grp':>3s} "
+            f"{cost.chains:6d} {cost.serial_waves:7d} "
             f"{cost.grids_per_copy:6d} {cost.padding_fraction:5.2f}"
         )
 
@@ -1315,7 +1414,12 @@ def print_grid_candidates(model: Model) -> None:
 
 def _plan_key(plan: Plan) -> tuple:
     m = plan.metrics
-    return (m.estimated_us, m.padded_weight_bytes, m.serial_batches, m.idle_groups)
+    return (
+        m.estimated_us,
+        m.padded_weight_bytes,
+        m.serial_waves,
+        m.idle_groups,
+    )
 
 
 def _descend(
@@ -1323,11 +1427,11 @@ def _descend(
     candidates: tuple[tuple[GridCost, ...], ...],
     chosen: tuple[GridCost, ...],
     scope: str,
-    batches_per_call: int,
+    waves_per_train: int,
     fixed_cost: bool = True,
 ) -> Plan:
     """Exhaustive coordinate descent over every grid candidate."""
-    best = pack_selected(model, chosen, scope, batches_per_call, fixed_cost)
+    best = pack_selected(model, chosen, scope, waves_per_train, fixed_cost)
     while True:
         improved = False
         for index, options in enumerate(candidates):
@@ -1338,7 +1442,7 @@ def _descend(
                 trial = list(chosen)
                 trial[index] = candidate
                 plan = pack_selected(
-                    model, tuple(trial), scope, batches_per_call, fixed_cost
+                    model, tuple(trial), scope, waves_per_train, fixed_cost
                 )
                 if _plan_key(plan) < _plan_key(best):
                     best = plan
@@ -1353,11 +1457,11 @@ def plan_online(
     model: Model,
     weights: ScoreWeights = SCORE_WEIGHTS,
     scope: str = "active",
-    batches_per_call: int = 0,
+    waves_per_train: int = 0,
     fixed_cost: bool = True,
 ) -> Plan:
     """Fast planner: score one grid per matrix, then pack it."""
-    plan = pack_model(model, weights, scope, batches_per_call, fixed_cost)
+    plan = pack_model(model, weights, scope, waves_per_train, fixed_cost)
     plan.algorithm = "online"
     return plan
 
@@ -1366,7 +1470,7 @@ def plan_optimal(
     model: Model,
     weights: ScoreWeights = SCORE_WEIGHTS,
     scope: str = "active",
-    batches_per_call: int = 0,
+    waves_per_train: int = 0,
     fixed_cost: bool = True,
 ) -> Plan:
     """Exhaustive planner over every legal grid candidate.
@@ -1404,7 +1508,9 @@ def plan_optimal(
 
     best = None
     for seed in seeds:
-        plan = _descend(model, candidates, seed, scope, batches_per_call, fixed_cost)
+        plan = _descend(
+            model, candidates, seed, scope, waves_per_train, fixed_cost
+        )
         if best is None or _plan_key(plan) < _plan_key(best):
             best = plan
     assert best is not None
@@ -1480,12 +1586,13 @@ def main(argv=None) -> int:
         help="candidate grids per matrix for --joint (default: 10)",
     )
     parser.add_argument(
-        "--batches-per-call",
+        "--waves-per-train",
         type=int,
         default=0,
         help=(
-            "batches grouped into one control program; "
-            "0 puts all batches in one call (default: 0)"
+            "waves grouped into one train (control program); 0 means as many "
+            "as the graph allows, and a select dependency always starts a new "
+            "train (default: 0)"
         ),
     )
     parser.add_argument(
@@ -1510,8 +1617,8 @@ def main(argv=None) -> int:
 
     if args.top_k < 1:
         parser.error("--top-k must be positive")
-    if args.batches_per_call < 0:
-        parser.error("--batches-per-call must be non-negative")
+    if args.waves_per_train < 0:
+        parser.error("--waves-per-train must be non-negative")
 
     if args.list_tiles:
         for quant, shapes in TILE_SHAPES.items():
@@ -1537,7 +1644,7 @@ def main(argv=None) -> int:
             scope=args.scope,
             joint=args.joint,
             top_k=args.top_k,
-            batches_per_call=args.batches_per_call,
+            waves_per_train=args.waves_per_train,
             algorithm=args.algorithm,
             fixed_cost=args.fixed_cost == "on",
         )

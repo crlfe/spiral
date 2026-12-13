@@ -776,6 +776,15 @@ def _fill_expected(
                     region[object_index * computes + compute, :] = bands[band][compute]
 
 
+def resolve_schedule(schedule: str, waves) -> str:
+    """Resolve ``auto`` to split-ahead for a multi-wave train."""
+    if schedule not in ("auto", "serial", "split-ahead"):
+        raise ValueError(f"unknown schedule: {schedule!r}")
+    if schedule == "auto":
+        return "split-ahead" if len(waves) > 1 else "serial"
+    return schedule
+
+
 def build(
     config: DesignConfig = CONFIG,
     waves: tuple[tuple[Mmul, ...], ...] | None = None,
@@ -783,13 +792,14 @@ def build(
     reps: int = 1,
     skip: str = "",
     tile_repeat: int = 1,
-    schedule: str = "serial",
+    schedule: str = "auto",
 ):
     """Return the resolved MLIR module for one simulated mmul list."""
     waves = parse_waves(DEFAULT_SPEC, bcast_mode) if waves is None else waves
     skipped = {item for item in skip.split(",") if item}
     design = Design(config)
     plan = _prepare(config, waves, bcast_mode)
+    schedule = resolve_schedule(schedule, plan.waves)
     computes = config.computes_per_group
     out_w = config.output_words
     bc_w = config.input_bcast_words
@@ -1126,16 +1136,17 @@ def simulate(
     reps: iron.CompileTime[int] = 1,
     skip: iron.CompileTime[str] = "",
     tile_repeat: iron.CompileTime[int] = 1,
-    schedule: iron.CompileTime[str] = "serial",
+    schedule: iron.CompileTime[str] = "auto",
 ):
+    waves = parse_waves(spec, bcast_mode)
     return build(
         CONFIG,
-        parse_waves(spec, bcast_mode),
+        waves,
         bcast_mode,
         reps,
         skip,
         tile_repeat,
-        schedule,
+        resolve_schedule(schedule, waves),
     )
 
 
@@ -1147,7 +1158,7 @@ def run(
     iters: int = ITERS,
     skip: str = "",
     tile_repeat: int = 1,
-    schedule: str = "serial",
+    schedule: str = "auto",
 ) -> int:
     waves = parse_waves(spec, bcast_mode)
     plan = _prepare(CONFIG, waves, bcast_mode)
@@ -1214,7 +1225,8 @@ def run(
     )
     skipped = f", early-return={skip}" if skip else ""
     repeat = f", tile-repeat={tile_repeat}" if tile_repeat != 1 else ""
-    sched = f", schedule={schedule}" if schedule != "serial" else ""
+    resolved = resolve_schedule(schedule, plan.waves)
+    sched = f", schedule={resolved}" if resolved != "serial" else ""
     print(
         f"PASS: {len(mmuls)} mmuls x {reps} reps, {len(plan.waves)} waves, "
         f"{total_bands} col bands/rep, {mode} broadcast; "
@@ -1322,12 +1334,12 @@ def main(argv=None) -> int:
     parser.add_argument("--iters", type=int, default=ITERS)
     parser.add_argument(
         "--schedule",
-        choices=("serial", "split-ahead"),
-        default="serial",
+        choices=("auto", "serial", "split-ahead"),
+        default="auto",
         help=(
-            "serial waits for each wave's fills and drain together; split-ahead "
-            "queues the next wave's split (weight) fills before the previous "
-            "wave's output drain is awaited"
+            "auto uses split-ahead for a multi-wave train and serial for one "
+            "wave; split-ahead queues the next wave's split (weight) fills "
+            "before the previous wave's output drain is awaited"
         ),
     )
     args = parser.parse_args(argv)

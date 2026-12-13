@@ -28,9 +28,11 @@ NPU attached.
   `[NAME:]ROWSxCOLS:QUANT[:LxC[@START]]`; repeat `--op` for later waves. Also
   supports `--bcast auto|group|all`, `--reps N`, `--early-return tile|zero|store`
   timing probes, `run_iters` timing, and total and logical-weight bandwidth.
-  `--schedule split-ahead` queues each wave's split (weight) fills before the
-  previous wave's output drain is awaited; the broadcast still waits for the
-  drain because it carries activations.
+  `--schedule auto|serial|split-ahead` selects the wave schedule. Auto, the
+  default, uses split-ahead when the train has more than one wave. Split-ahead
+  queues each wave's split (weight) fills before the previous wave's output
+  drain is awaited; the broadcast still waits for the drain because it carries
+  activations.
   Weight chunks use the largest of 1, 2, 4, or 8 tiles that fits the
   compute receive, so a group never crosses a 16-column row boundary.
   Without an explicit `LxC`, an op uses the grid with the least padded work
@@ -47,14 +49,16 @@ NPU attached.
   every grid candidate. Column-band units pack by group count; placing them on
   the eight groups is left to a plan runner. Active scope also enforces the
   model's dependency edges, so a producer and consumer never share a wave.
-  Reports padding, idle groups, buffer-rounded transport, group-count
-  bandwidth, and measured wave/stream fixed costs across model inventories and
-  tile sets.
+  Consecutive waves form a train; `--waves-per-train` caps its length, and a
+  `select` dependency (one that chooses the consumer's weights) always starts a
+  new train. Reports padding, idle groups, buffer-rounded transport,
+  group-count bandwidth, trains, and measured wave/stream fixed costs across
+  model inventories and tile sets.
 - `run_plan.py`: run a `planner.py` plan through the mmul harness. Each
-  column-band unit becomes one `Mmul` op, each planner batch one wave. Prints
-  the plan estimate, then the measured wave time and traffic; `--batch` and
-  `--limit-batches` select subsets, and `--schedule serial|split-ahead` selects
-  the wave schedule.
+  column-band unit becomes one `Mmul` op, each planner wave one mmul wave.
+  Prints the plan estimate, then the measured wave time and traffic; `--wave`
+  and `--limit-waves` select subsets, and `--schedule auto|serial|split-ahead`
+  selects the wave schedule (auto is the default).
 
 ## Examples
 
@@ -86,9 +90,9 @@ python tests/next/planner.py --model gemma4_26b_a4b_q4_0 --select
 python tests/next/planner.py --model gemma4_26b_a4b_q4_0 --pack
 python tests/next/planner.py --model gemma4_26b_a4b_q4_0 --pack --joint
 python tests/next/planner.py --model gemma4_26b_a4b_q4_0 --pack --scope resident
-python tests/next/planner.py --model gemma4_26b_a4b_q4_0 --pack --batches-per-call 64
+python tests/next/planner.py --model gemma4_26b_a4b_q4_0 --pack --waves-per-train 64
 python tests/next/run_plan.py --model gemma4_e2b_q4_0 --algorithm optimal
-python tests/next/run_plan.py --model gemma4_e2b_q4_0 --batch 19
+python tests/next/run_plan.py --model gemma4_e2b_q4_0 --wave 19
 ```
 
 Each test inserts `src/next` on `sys.path` itself; no environment setup beyond
