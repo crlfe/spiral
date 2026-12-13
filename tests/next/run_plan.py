@@ -134,6 +134,12 @@ def main(argv=None) -> int:
     parser.add_argument("--warmup", type=int, default=mmul.WARMUP)
     parser.add_argument("--iters", type=int, default=mmul.ITERS)
     parser.add_argument("--reps", type=int, default=1)
+    parser.add_argument(
+        "--schedule",
+        choices=("serial", "split-ahead"),
+        default="serial",
+        help="mmul wave schedule (see tests/next/README.md)",
+    )
     args = parser.parse_args(argv)
 
     if args.warmup < 0 or args.iters < 1 or args.reps < 1:
@@ -169,6 +175,7 @@ def main(argv=None) -> int:
         reps=args.reps,
         warmup=args.warmup,
         iters=args.iters,
+        schedule=args.schedule,
     )
 
 

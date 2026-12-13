@@ -783,6 +783,7 @@ def build(
     reps: int = 1,
     skip: str = "",
     tile_repeat: int = 1,
+    schedule: str = "serial",
 ):
     """Return the resolved MLIR module for one simulated mmul list."""
     waves = parse_waves(DEFAULT_SPEC, bcast_mode) if waves is None else waves
@@ -1007,7 +1008,7 @@ extern "C" void mmul_store(const float *accum, int32_t *out) {{
             output.cons.release(1)
 
     def control(ctx: ControlContext, bcast_src, split_src, out_dst):
-        def transfer(entry, task_group):
+        def transfer_bcast(entry, task_group):
             per_group_bcast = entry.bcast_objects * bc_w
             if entry.bcast_all:
                 if entry.bcast_words:
@@ -1033,6 +1034,8 @@ extern "C" void mmul_store(const float *accum, int32_t *out) {{
                         group=task_group,
                         wait=True,
                     )
+
+        def transfer_split(entry, task_group):
             per_group_split = entry.slots * computes * sp_w
             if per_group_split:
                 for i, g in enumerate(entry.active_groups):
@@ -1046,6 +1049,8 @@ extern "C" void mmul_store(const float *accum, int32_t *out) {{
                         group=task_group,
                         wait=True,
                     )
+
+        def transfer_out(entry, task_group):
             per_group_out = entry.out_objects * computes * out_w
             if per_group_out:
                 for i, g in enumerate(entry.write_groups):
@@ -1060,12 +1065,47 @@ extern "C" void mmul_store(const float *accum, int32_t *out) {{
                         wait=True,
                     )
 
-        for _ in range_(reps):
-            for wave in plan.waves:
-                task_group = iron.TaskGroup()
-                for op_index in wave:
-                    transfer(plan.entries[op_index], task_group)
-                task_group.finish()
+        def transfer(entry, task_group):
+            transfer_bcast(entry, task_group)
+            transfer_split(entry, task_group)
+            transfer_out(entry, task_group)
+
+        if schedule == "split-ahead":
+            # The split stream carries weights and does not depend on the
+            # previous wave's output, so keep a small ring of split groups in
+            # flight and finish the oldest only after the next wave's splits
+            # are queued. The broadcast carries activations, which the
+            # previous drain must have written before they are read.
+            splits: list[iron.TaskGroup] = []
+            drains: iron.TaskGroup | None = None
+            for _ in range_(reps):
+                for wave in plan.waves:
+                    group = iron.TaskGroup()
+                    for op_index in wave:
+                        transfer_split(plan.entries[op_index], group)
+                    splits.append(group)
+                    if len(splits) > 2:
+                        splits.pop(0).finish()
+                    if drains is not None:
+                        drains.finish()
+                    drains = iron.TaskGroup()
+                    for op_index in wave:
+                        entry = plan.entries[op_index]
+                        transfer_bcast(entry, drains)
+                        transfer_out(entry, drains)
+                for group in splits:
+                    group.finish()
+                splits.clear()
+                if drains is not None:
+                    drains.finish()
+                    drains = None
+        else:
+            for _ in range_(reps):
+                for wave in plan.waves:
+                    task_group = iron.TaskGroup()
+                    for op_index in wave:
+                        transfer(plan.entries[op_index], task_group)
+                    task_group.finish()
 
     return design.build(
         control,
@@ -1086,6 +1126,7 @@ def simulate(
     reps: iron.CompileTime[int] = 1,
     skip: iron.CompileTime[str] = "",
     tile_repeat: iron.CompileTime[int] = 1,
+    schedule: iron.CompileTime[str] = "serial",
 ):
     return build(
         CONFIG,
@@ -1094,6 +1135,7 @@ def simulate(
         reps,
         skip,
         tile_repeat,
+        schedule,
     )
 
 
@@ -1105,6 +1147,7 @@ def run(
     iters: int = ITERS,
     skip: str = "",
     tile_repeat: int = 1,
+    schedule: str = "serial",
 ) -> int:
     waves = parse_waves(spec, bcast_mode)
     plan = _prepare(CONFIG, waves, bcast_mode)
@@ -1130,6 +1173,7 @@ def run(
         reps=reps,
         skip=skip,
         tile_repeat=tile_repeat,
+        schedule=schedule,
         warmup=warmup,
         iters=iters,
     )
@@ -1170,11 +1214,12 @@ def run(
     )
     skipped = f", early-return={skip}" if skip else ""
     repeat = f", tile-repeat={tile_repeat}" if tile_repeat != 1 else ""
+    sched = f", schedule={schedule}" if schedule != "serial" else ""
     print(
         f"PASS: {len(mmuls)} mmuls x {reps} reps, {len(plan.waves)} waves, "
         f"{total_bands} col bands/rep, {mode} broadcast; "
         f"{bcast_objects} bcast + {split_objects} split + "
-        f"{out_objects} output objects{skipped}{repeat}"
+        f"{out_objects} output objects{skipped}{repeat}{sched}"
     )
     if any(len(wave) > 1 for wave in plan.waves):
         for wave_index, wave in enumerate(plan.waves):
@@ -1275,6 +1320,16 @@ def main(argv=None) -> int:
     )
     parser.add_argument("--warmup", type=int, default=WARMUP)
     parser.add_argument("--iters", type=int, default=ITERS)
+    parser.add_argument(
+        "--schedule",
+        choices=("serial", "split-ahead"),
+        default="serial",
+        help=(
+            "serial waits for each wave's fills and drain together; split-ahead "
+            "queues the next wave's split (weight) fills before the previous "
+            "wave's output drain is awaited"
+        ),
+    )
     args = parser.parse_args(argv)
 
     if args.reps < 1:
@@ -1299,6 +1354,7 @@ def main(argv=None) -> int:
                     args.reps,
                     skip,
                     args.tile_repeat,
+                    args.schedule,
                 )
             )
         else:
@@ -1310,6 +1366,7 @@ def main(argv=None) -> int:
                 args.iters,
                 skip,
                 args.tile_repeat,
+                args.schedule,
             )
     except ValueError as err:
         parser.error(str(err))
