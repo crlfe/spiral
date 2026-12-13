@@ -18,6 +18,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #if defined(__linux__)
@@ -2153,6 +2154,223 @@ static void spiral_dump_flash_attn(const ggml_tensor * t) {
     ++count;
 }
 
+// First planning pass over the split graph.  This is deliberately a model:
+// it classifies matmuls, derives the matmul-only dependency DAG and packs ready
+// nodes into 8-group waves.  It does not reorder or execute anything yet;
+// SPIRAL_PLAN=1 logs the plan once per distinct graph.
+struct spiral_plan_matmul {
+    int32_t node = -1;
+    const ggml_tensor * tensor = nullptr;
+    int32_t groups = 1;
+    std::vector<int32_t> deps;
+};
+
+int32_t spiral_plan_groups(const ggml_tensor * weight) {
+    if (weight == nullptr) {
+        return 1;
+    }
+    const int64_t cols = weight->ne[1];
+    const int64_t bands = (cols + 2047) / 2048;
+    return static_cast<int32_t>(std::max<int64_t>(1, std::min<int64_t>(8, bands)));
+}
+
+void spiral_plan_collect_deps(
+    const ggml_tensor * tensor,
+    const std::unordered_map<const ggml_tensor *, int32_t> & node_index,
+    const std::vector<char> & is_matmul,
+    std::unordered_set<int32_t> & visited,
+    std::vector<int32_t> & deps) {
+    if (tensor == nullptr) {
+        return;
+    }
+    const auto it = node_index.find(tensor);
+    if (it == node_index.end()) {
+        return;
+    }
+    const int32_t index = it->second;
+    if (is_matmul[index]) {
+        if (std::find(deps.begin(), deps.end(), index) == deps.end()) {
+            deps.push_back(index);
+        }
+        return;
+    }
+    if (!visited.insert(index).second) {
+        return;
+    }
+    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+        spiral_plan_collect_deps(tensor->src[s], node_index, is_matmul, visited,
+                                 deps);
+    }
+}
+
+void spiral_plan_graph(ggml_backend_t backend, ggml_cgraph * cgraph) {
+    static const bool enabled = std::getenv("SPIRAL_PLAN") != nullptr;
+    if (!enabled || backend == nullptr || cgraph == nullptr) {
+        return;
+    }
+    static bool logged_once = false;
+    if (logged_once && std::getenv("SPIRAL_PLAN_EVERY") == nullptr) {
+        return;
+    }
+    logged_once = true;
+
+    uint64_t key = 0xcbf29ce484222325ull;
+    auto mix = [&key](uint64_t value) {
+        key ^= value;
+        key *= 0x100000001b3ull;
+    };
+    for (int32_t i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        mix(static_cast<uint64_t>(node->op));
+        for (int j = 0; j < 4; ++j) {
+            mix(static_cast<uint64_t>(node->ne[j]));
+        }
+        for (const char * p = node->name; p != nullptr && *p != '\0'; ++p) {
+            mix(static_cast<unsigned char>(*p));
+        }
+    }
+    static uint64_t last_key = 0;
+    if (key == last_key) {
+        return;
+    }
+    last_key = key;
+
+    std::unordered_map<const ggml_tensor *, int32_t> node_index;
+    node_index.reserve(static_cast<size_t>(cgraph->n_nodes) * 2);
+    for (int32_t i = 0; i < cgraph->n_nodes; ++i) {
+        node_index[cgraph->nodes[i]] = i;
+    }
+
+    std::vector<char> is_matmul(cgraph->n_nodes, 0);
+    std::vector<spiral_plan_matmul> matmuls;
+    for (int32_t i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID) {
+            continue;
+        }
+        is_matmul[i] = 1;
+        spiral_plan_matmul entry;
+        entry.node = i;
+        entry.tensor = node;
+        entry.groups = spiral_plan_groups(node->src[0]);
+        matmuls.push_back(entry);
+    }
+
+    for (auto & entry : matmuls) {
+        std::unordered_set<int32_t> visited;
+        std::vector<int32_t> deps;
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            spiral_plan_collect_deps(entry.tensor->src[s], node_index, is_matmul,
+                                     visited, deps);
+        }
+        deps.erase(std::remove(deps.begin(), deps.end(), entry.node), deps.end());
+        std::sort(deps.begin(), deps.end());
+        entry.deps = std::move(deps);
+    }
+
+    std::sort(matmuls.begin(), matmuls.end(),
+              [](const spiral_plan_matmul & a, const spiral_plan_matmul & b) {
+                  return a.node < b.node;
+              });
+
+    GGML_LOG_INFO("spiral plan: nodes=%d matmuls=%d\n", cgraph->n_nodes,
+                  static_cast<int>(matmuls.size()));
+    for (const auto & entry : matmuls) {
+        const ggml_tensor * weight = entry.tensor->src[0];
+        const int64_t k = weight != nullptr ? weight->ne[0] : 0;
+        const int64_t n = weight != nullptr ? weight->ne[1] : 0;
+        std::string deps;
+        for (int32_t dep : entry.deps) {
+            if (!deps.empty()) {
+                deps += ",";
+            }
+            deps += std::to_string(dep);
+        }
+        GGML_LOG_INFO(
+            "  mat %4d %-28s K=%lld N=%lld %-6s groups=%d deps=[%s]\n",
+            entry.node,
+            entry.tensor->name[0] != '\0' ? entry.tensor->name : "(unnamed)",
+            static_cast<long long>(k), static_cast<long long>(n),
+            weight != nullptr ? ggml_type_name(weight->type) : "?",
+            entry.groups, deps.c_str());
+    }
+
+    std::vector<char> done(matmuls.size(), 0);
+    int32_t remaining = static_cast<int32_t>(matmuls.size());
+    int32_t wave = 0;
+    while (remaining > 0) {
+        std::vector<int32_t> ready;
+        for (int32_t i = 0; i < static_cast<int32_t>(matmuls.size()); ++i) {
+            if (done[i]) {
+                continue;
+            }
+            bool ready_now = true;
+            for (int32_t dep : matmuls[i].deps) {
+                const auto at = std::find_if(
+                    matmuls.begin(), matmuls.end(),
+                    [dep](const spiral_plan_matmul & m) { return m.node == dep; });
+                if (at == matmuls.end() || !done[at - matmuls.begin()]) {
+                    ready_now = false;
+                    break;
+                }
+            }
+            if (ready_now) {
+                ready.push_back(i);
+            }
+        }
+        if (ready.empty()) {
+            GGML_LOG_INFO("spiral plan: dependency cycle, %d matmuls left\n",
+                          remaining);
+            break;
+        }
+        std::sort(ready.begin(), ready.end(), [&](int32_t a, int32_t b) {
+            if (matmuls[a].groups != matmuls[b].groups) {
+                return matmuls[a].groups > matmuls[b].groups;
+            }
+            return matmuls[a].node < matmuls[b].node;
+        });
+        int32_t budget = 8;
+        std::vector<int32_t> chosen;
+        for (int32_t index : ready) {
+            if (matmuls[index].groups > budget) {
+                continue;
+            }
+            chosen.push_back(index);
+            budget -= matmuls[index].groups;
+            if (budget == 0) {
+                break;
+            }
+        }
+        if (chosen.empty()) {
+            chosen.push_back(ready.front());
+            budget -= matmuls[chosen.front()].groups;
+        }
+        std::string line;
+        for (int32_t index : chosen) {
+            if (!line.empty()) {
+                line += ", ";
+            }
+            line += std::to_string(matmuls[index].node) + " " +
+                    (matmuls[index].tensor->name[0] != '\0'
+                         ? matmuls[index].tensor->name
+                         : "(unnamed)");
+            done[index] = 1;
+            --remaining;
+        }
+        GGML_LOG_INFO("  wave %2d groups=%d: %s\n", wave, 8 - budget,
+                      line.c_str());
+        ++wave;
+    }
+    GGML_LOG_INFO("spiral plan: %d waves\n", wave);
+}
+
+void spiral_backend_graph_optimize(
+    ggml_backend_t backend, ggml_cgraph * cgraph,
+    ggml_backend_graph_optimize_params * params) {
+    (void) params;
+    spiral_plan_graph(backend, cgraph);
+}
+
 enum ggml_status spiral_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     auto * self = static_cast<ggml_backend_spiral *>(backend->context);
     // Prefill graphs carry many more than four rows and their CPU attention
@@ -2752,7 +2970,7 @@ const ggml_backend_i spiral_backend_i = {
     /* .graph_compute           = */ spiral_graph_compute,
     /* .event_record            = */ nullptr,
     /* .event_wait              = */ nullptr,
-    /* .graph_optimize          = */ nullptr,
+    /* .graph_optimize          = */ spiral_backend_graph_optimize,
 };
 
 ggml_backend_buffer_type_t * spiral_get_extra_bufts(ggml_backend_dev_t dev) {
