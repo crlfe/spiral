@@ -104,8 +104,8 @@ CONFIG = DesignConfig(
 BF16 = np.dtype(bfloat16)
 CONFIG_WORDS = CONFIG.config_bytes // 4
 MAX_ROW_BANDS = 64
-ROW_TILES_BASE = 16
-OBJECTS_BASE = ROW_TILES_BASE + MAX_ROW_BANDS
+OBJECTS_BASE = 16
+ROW_SCHEDULE_BASE = OBJECTS_BASE + MAX_ROW_BANDS
 
 # One token is two bytes in bf16. A compute tile fills its output buffer with
 # one token's columns and keeps a float32 accumulator of the same element count.
@@ -427,12 +427,7 @@ def _make_entry(mmul: Mmul, config: DesignConfig) -> _Entry:
         # The group's computes each take a distinct slice of the output width.
         slice_cols = _ceil_div(mmul.cols, mmul.col_groups * computes)
         col_tiles = _ceil_div(slice_cols, COLUMN_TILE)
-        col_tiles += (-col_tiles) % 4
         col_tiles = min(col_tiles, COMPUTE_COLUMNS // COLUMN_TILE)
-    # The tile kernel runs whole quads, and a quad must not cross a 16-column
-    # row boundary, so keep whole quads. Below four tiles, a pair or a single
-    # is the only valid group (three would start a pair at column 31).
-    assert col_tiles % 4 == 0, f"{col_tiles} column tiles is not quad-aligned"
     tile_words = tile_stride // TOKEN_BYTES
     capacity = config.compute_split_words // tile_words
     if capacity < 1:
@@ -449,7 +444,13 @@ def _make_entry(mmul: Mmul, config: DesignConfig) -> _Entry:
     # avoiding it is not a goal by itself.
     tiles_per_object = max(size for size in (8, 4, 2, 1) if size <= capacity)
     objects_per_row_band = [
-        _ceil_div(row_tile_count * col_tiles, tiles_per_object)
+        # Full objects plus one tail finish each row without crossing into the
+        # next row tile.
+        row_tile_count
+        * (
+            col_tiles // tiles_per_object
+            + (1 if col_tiles % tiles_per_object else 0)
+        )
         for row_tile_count in row_tiles
     ]
     weight_objects = sum(objects_per_row_band)
@@ -689,16 +690,20 @@ def _config_words(entry: _Entry, write: bool) -> list[int]:
     words[3] = entry.col_tiles
     words[4] = entry.tile_rows
     words[5] = entry.tile_elems
-    words[6] = entry.tiles_per_object
     words[7] = entry.outs
     words[8] = entry.bcast_pad
     words[9] = entry.split_pad
     words[10] = entry.out_pad if write else 0
     words[11] = entry.tile_stride
     words[12] = entry.tail_words
-    words[13] = entry.tile_words
-    for index, row_tiles in enumerate(entry.row_tiles):
-        words[ROW_TILES_BASE + index] = row_tiles
+    full = entry.col_tiles // entry.tiles_per_object
+    tail = entry.col_tiles % entry.tiles_per_object
+    words[ROW_SCHEDULE_BASE] = full
+    words[ROW_SCHEDULE_BASE + 1] = entry.tiles_per_object
+    words[ROW_SCHEDULE_BASE + 2] = entry.tiles_per_object * entry.tile_words
+    words[ROW_SCHEDULE_BASE + 3] = tail
+    words[ROW_SCHEDULE_BASE + 4] = tail * entry.tile_words
+    words[ROW_SCHEDULE_BASE + 5] = full + (1 if tail else 0)
     for index, objects in enumerate(entry.objects_per_row_band):
         words[OBJECTS_BASE + index] = objects
     return words
@@ -885,7 +890,6 @@ extern "C" void mmul_store(const float *accum, int32_t *out) {{
             np.int32,
             np.int32,
             np.int32,
-            np.int32,
         ],
         source_file=str(TILE_SOURCE),
         compile_flags=tile_flags,
@@ -906,7 +910,6 @@ extern "C" void mmul_store(const float *accum, int32_t *out) {{
         zero_i32 = arith.constant(i32, 0)
         one_i32 = arith.constant(i32, 1)
         two_i32 = arith.constant(i32, 2)
-        row_tiles_base = arith.constant(index_ty, ROW_TILES_BASE)
         objects_base = arith.constant(index_ty, OBJECTS_BASE)
 
         write = cfg[0]
@@ -915,28 +918,35 @@ extern "C" void mmul_store(const float *accum, int32_t *out) {{
         col_tiles = cfg[3]
         tile_rows = cfg[4]
         tile_elems = cfg[5]
-        tiles_per_object = cfg[6]
         out_pad = cfg[10]
         tile_stride = cfg[11]
         tail_words = cfg[12]
-        tile_words = cfg[13]
+        full_count = cfg[ROW_SCHEDULE_BASE]
+        full_live = cfg[ROW_SCHEDULE_BASE + 1]
+        full_entry_words = cfg[ROW_SCHEDULE_BASE + 2]
+        tail_live = cfg[ROW_SCHEDULE_BASE + 3]
+        tail_entry_words = cfg[ROW_SCHEDULE_BASE + 4]
+        row_entries = cfg[ROW_SCHEDULE_BASE + 5]
 
         def process_row_band(row_band, slot_index):
-            row_tiles = cfg[arith.addi(row_tiles_base, row_band)]
             objects = cfg[arith.addi(objects_base, row_band)]
-            tiles = arith.muli(row_tiles, col_tiles)
             bcast = ctx.input_bcast[slot_index]
             bcast.cons.acquire(1)
 
-            def live(obj):
-                remaining = arith.subi(tiles, arith.muli(obj, tiles_per_object))
-                return arith.minsi(tiles_per_object, remaining)
-
-            def words(obj):
-                return arith.muli(live(obj), tile_words)
-
-            def first(obj):
-                return arith.muli(obj, tiles_per_object)
+            # Each object lies in one row: full_count full entries, then a
+            # tail entry whose live/words are zero when the row divides
+            # exactly. Derive the object's schedule once and reuse it.
+            def parts(obj):
+                row = arith.divui(obj, row_entries)
+                pat = arith.subi(obj, arith.muli(row, row_entries))
+                first = arith.addi(
+                    arith.muli(row, col_tiles),
+                    arith.muli(pat, full_live),
+                )
+                tail = arith.cmpi(CmpIPredicate.eq, pat, full_count)
+                live = arith.select(tail, tail_live, full_live)
+                words = arith.select(tail, tail_entry_words, full_entry_words)
+                return first, live, words
 
             def run_tile(buffer, offset, count):
                 for _ in range(tile_repeat):
@@ -949,33 +959,37 @@ extern "C" void mmul_store(const float *accum, int32_t *out) {{
                         tile_rows,
                         tile_elems,
                         tile_stride,
-                        row_tiles,
                         col_tiles,
                     )
 
-            with if_(arith.cmpi(CmpIPredicate.sgt, tiles, zero_i32)):
-                split_receive.start(0, words(zero_i32))
+            with if_(arith.cmpi(CmpIPredicate.sgt, objects, zero_i32)):
+                _, _, words0 = parts(zero_i32)
+                split_receive.start(0, words0)
                 for pair in range_(objects // 2):
                     p2 = arith.muli(arith.index_cast(i32, pair), two_i32)
                     odd = arith.addi(p2, one_i32)
-                    split_receive.start(1, words(odd))
+                    first2, live2, _ = parts(p2)
+                    first1, live1, words1 = parts(odd)
+                    split_receive.start(1, words1)
                     weight = split_receive.take(0)
-                    run_tile(weight, first(p2), live(p2))
+                    run_tile(weight, first2, live2)
                     split_receive.release(0)
 
                     nxt = arith.addi(p2, two_i32)
                     with if_(arith.cmpi(CmpIPredicate.slt, nxt, objects)):
-                        split_receive.start(0, words(nxt))
+                        _, _, words_next = parts(nxt)
+                        split_receive.start(0, words_next)
                     weight = split_receive.take(1)
-                    run_tile(weight, first(odd), live(odd))
+                    run_tile(weight, first1, live1)
                     split_receive.release(1)
 
                 with if_(
                     arith.cmpi(CmpIPredicate.eq, arith.remui(objects, two_i32), one_i32)
                 ):
                     last = arith.subi(objects, one_i32)
+                    first_last, live_last, _ = parts(last)
                     weight = split_receive.take(0)
-                    run_tile(weight, first(last), live(last))
+                    run_tile(weight, first_last, live_last)
                     split_receive.release(0)
             bcast.prod.release(1)
 

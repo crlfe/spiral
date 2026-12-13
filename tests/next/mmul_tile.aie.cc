@@ -11,9 +11,11 @@
 #define MMUL_TILE_EARLY_RETURN 0
 #endif
 
-// Quads of 16-column transport tiles. The group body loads the activation row
-// once and keeps one accumulator per tile; grouped_loop handles the pair and
-// single tails.
+// Groups of up to four 16-column transport tiles inside one row-contained
+// object. The group body loads the activation row once and keeps one
+// accumulator per tile; grouped_loop handles the pair and single tails. The
+// caller packs full objects plus a row tail, so a group never crosses a row
+// tile.
 extern "C" void mmul_tile_grouped(const int32_t* act,
                                   const int32_t* weights,
                                   float* accum,
@@ -22,7 +24,6 @@ extern "C" void mmul_tile_grouped(const int32_t* act,
                                   int32_t tile_rows,
                                   int32_t tile_elems,
                                   int32_t tile_stride,
-                                  int32_t row_tiles,
                                   int32_t col_tiles) {
 #if MMUL_TILE_EARLY_RETURN
   (void)act;
@@ -33,7 +34,6 @@ extern "C" void mmul_tile_grouped(const int32_t* act,
   (void)tile_rows;
   (void)tile_elems;
   (void)tile_stride;
-  (void)row_tiles;
   (void)col_tiles;
   return;
 #else
@@ -75,10 +75,6 @@ extern "C" void mmul_tile_grouped(const int32_t* act,
     for (int i = 0; i < N; ++i) aie::store_v(dst[i], acc[i]);
 
     col_tile += N;
-    if (col_tile >= col_tiles) {
-      col_tile -= col_tiles;
-      row += tile_rows;
-    }
   };
 
   grouped_loop<4>(live_tiles, body);

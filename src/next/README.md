@@ -30,6 +30,13 @@ to each compute tile's `TileControl` port. This keeps slot/control traffic out
 of the data buffers while keeping per-group and global modes available for both
 planes.
 
+## Split objects
+
+The host packs each row of a split stream as full objects plus one tail object,
+so an object never crosses a row tile. Compute programs can therefore process
+one row tile at a time without a row-boundary check. Column tiles are exact; the
+host does not round them up to a quad.
+
 ## Cascade chains
 
 East cascade edges connect group `g` to group `g+1` for each compute index. The

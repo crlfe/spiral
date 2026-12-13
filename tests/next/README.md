@@ -33,8 +33,10 @@ NPU attached.
   queues each wave's split (weight) fills before the previous wave's output
   drain is awaited; the broadcast still waits for the drain because it carries
   activations.
-  Weight chunks use the largest of 1, 2, 4, or 8 tiles that fits the
-  compute receive, so a group never crosses a 16-column row boundary.
+  Weight chunks use the largest of 1, 2, 4, or 8 tiles that fits the compute
+  receive. Each row is packed as full objects plus one tail object, so an
+  object never crosses a row tile; column tiles are exact and do not round to a
+  quad. The tile kernel handles the pair and single tails inside one object.
   Without an explicit `LxC`, an op uses the grid with the least padded work
   per active group and shares its wave's groups. Each group splits its column
   band across the four computes, so a narrow op does not move the full group

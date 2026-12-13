@@ -839,7 +839,6 @@ def grid_cost(
     if col_blocks == 1:
         slice_cols = ceil_div(matmul.cols, col_groups * COMPUTES_PER_GROUP)
         slice_tiles = col_tiles(slice_cols, COLUMN_TILE)
-        slice_tiles += (-slice_tiles) % 4
         slice_tiles = min(slice_tiles, COMPUTE_COLUMNS // COLUMN_TILE)
         padded_cols = col_groups * COMPUTES_PER_GROUP * slice_tiles * COLUMN_TILE
     else:
