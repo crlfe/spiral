@@ -118,6 +118,8 @@ boundary; details in `DESIGN.md` and `docs/rejected.md`.
 
 The first graph prepares weights and can take seconds. Use
 `SPIRAL_PROFILE=1` / `SPIRAL_PROFILE_GRAPH=1` / `SPIRAL_PROFILE_NODES=1` for a
-per-call or per-node profile. `SPIRAL_PLAN=1` logs the `graph_optimize` wave
-plan once; `SPIRAL_PLAN_EVERY=1` logs every distinct graph. The plan is still a
-model: it does not reorder or fuse execution yet.
+per-call or per-node profile. `SPIRAL_PLAN=1` builds and caches the
+`graph_optimize` action plan and logs each distinct graph. Add
+`SPIRAL_USE_PLAN=1` to let `graph_compute` use the planned action boundaries
+instead of re-running the matcher checks. The plan is still a model: it does not
+reorder or execute multi-action waves yet.
