@@ -61,6 +61,10 @@ NPU attached.
   Prints the plan estimate, then the measured wave time and traffic; `--wave`
   and `--limit-waves` select subsets, and `--schedule auto|serial|split-ahead`
   selects the wave schedule (auto is the default).
+- `txn_train/`: train-level flat command assembled like
+  [`txn_concat`](../poc/txn_concat/README.md), with a split-fill prologue and
+  patched per-wave bcast/drain blocks. `build_chunks.py` emits the chunks and
+  patch table; `run.py` builds and runs the C++ driver.
 
 ## Examples
 
