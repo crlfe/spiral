@@ -1,4 +1,4 @@
-> Role: orientation. Current as of 2026-12-13. History: `git log -- tests/next/README.md`.
+> Role: orientation. Current as of 2026-12-14. History: `git log -- tests/next/README.md`.
 
 # `tests/next` tests
 
@@ -65,6 +65,9 @@ NPU attached.
   [`txn_concat`](../poc/txn_concat/README.md), with a split-fill prologue and
   patched per-wave bcast/drain blocks. `build_chunks.py` emits the chunks and
   patch table; `run.py` builds and runs the C++ driver.
+- `host/`: C++ `Runner` test against a hand-written one-train, one-wave,
+  one-group plan. `src/next/build.py` emits the one-group command template and
+  xclbin; `run.py` builds and runs `runner_test`.
 
 ## Examples
 
@@ -99,6 +102,7 @@ python tests/next/planner.py --model gemma4_26b_a4b_q4_0 --pack --scope resident
 python tests/next/planner.py --model gemma4_26b_a4b_q4_0 --pack --waves-per-train 64
 python tests/next/run_plan.py --model gemma4_e2b_q4_0 --algorithm optimal
 python tests/next/run_plan.py --model gemma4_e2b_q4_0 --wave 19
+python tests/next/host/run.py
 ```
 
 Each test inserts `src/next/npu` on `sys.path` itself; no environment setup beyond

@@ -4,3 +4,4 @@ __pycache__/
 .refs/
 
 tests/next/txn_train/build/
+tests/next/host/build/

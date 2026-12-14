@@ -1,4 +1,4 @@
-> Role: reference. Current as of 2026-12-13. History: `git log -- src/next/README.md`.
+> Role: reference. Current as of 2026-12-14. History: `git log -- src/next/README.md`.
 
 # Next-Generation Swing Architecture
 
@@ -18,9 +18,20 @@ a problem in the previous design.
   runtime-patched transfer lengths.
 - `npu/grouped_loop.h`: grouped tail decomposition for C++ kernels.
 - `npu/pinned.py`: pinned switchbox and shim routing for the broadcast tree.
-- `host/plan.h`, `host/runner.h`: C++ train plan and runner API sketches.
+- `build.py`: build the fixed design and emit `build/train_template.h` and
+  `build/xclbin.txt`.
+- `npu/command.py`: command-stream chunking and template-header emission.
+- `host/plan.h`, `host/runner.h`, `host/runner.cc`: C++ train plan and runner
+  implementation.
 - [`../../integrations/llama.cpp/spiral_planner.h`](../../integrations/llama.cpp/spiral_planner.h):
   GGML-facing planner declaration.
+
+Build the initial one-group template and run the runner test:
+
+```sh
+source tools/env.sh
+python tests/next/host/run.py
+```
 
 Tests and benchmarks live in [`../../tests/next`](../../tests/next).
 

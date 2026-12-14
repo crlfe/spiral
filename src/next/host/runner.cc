@@ -1,0 +1,287 @@
+// Initial next-design train runner implementation.
+//
+// The command template comes from src/next/build.py for the fixed one-group
+// design. The runner owns the XRT device/kernel and the three train buffers:
+// configs, weights, and one combined broadcast/output buffer.
+
+#include "runner.h"
+
+#include <xrt/xrt_bo.h>
+#include <xrt/xrt_device.h>
+#include <xrt/xrt_kernel.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "train_template.h"
+
+namespace spiral::next {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+constexpr uint32_t kRunOpcode = 3;
+constexpr int kTimeoutMs = 60000;
+
+double elapsed_us(Clock::time_point start) {
+  return std::chrono::duration<double, std::micro>(Clock::now() - start)
+      .count();
+}
+
+void patch_word(std::vector<uint32_t>& words, size_t at, uint64_t value) {
+  if (at + 1 >= words.size()) throw std::runtime_error("patch out of range");
+  words[at] = static_cast<uint32_t>(value & 0xFFFFFFFFu);
+  words[at + 1] = static_cast<uint32_t>((value >> 32) & 0xFFFFFFFFu);
+}
+
+void check_bytes_for_bd(const Span& span, const char* what) {
+  if (span.offset % 4 != 0 || span.bytes % 4 != 0) {
+    throw std::runtime_error(std::string(what) + " is not word aligned");
+  }
+  if (span.bytes / 4 > 0xFFFFFFFFull) {
+    throw std::runtime_error(std::string(what) + " exceeds a BD length");
+  }
+}
+
+const Group& group_at(const Wave& wave, int g) {
+  if (g < 0 || static_cast<size_t>(g) >= wave.groups.size()) {
+    throw std::runtime_error("group index outside wave");
+  }
+  return wave.groups[g];
+}
+
+}  // namespace
+
+struct TrainWeights::Impl {
+  std::shared_ptr<xrt::bo> bo;
+  size_t bytes = 0;
+};
+
+struct TrainTicket::Impl {
+  std::unique_ptr<xrt::run> run;
+  std::shared_ptr<xrt::bo> io_bo;
+  void* io_data = nullptr;
+  std::vector<Span> outputs;
+  TrainTimings timings;
+  Clock::time_point start;
+  bool done = false;
+};
+
+struct Runner::Impl {
+  xrt::device device;
+  xrt::xclbin xclbin;
+  std::unique_ptr<xrt::hw_context> context;
+  std::unique_ptr<xrt::kernel> kernel;
+
+  explicit Impl(const std::string& artifact)
+      : device(0), xclbin(artifact) {
+    device.register_xclbin(xclbin);
+    context = std::make_unique<xrt::hw_context>(device, xclbin.get_uuid());
+    kernel = std::make_unique<xrt::kernel>(*context, "MLIR_AIE");
+  }
+
+  std::vector<uint32_t> build_command(const Train& train) const {
+    using namespace spiral::next::cmd;
+    if (train.waves.empty()) throw std::runtime_error("train has no waves");
+    if (train.weights.size() < kGroups) {
+      throw std::runtime_error("train has too few group weight spans");
+    }
+
+    std::vector<uint32_t> words(kHeader, kHeader + sizeof(kHeader) / 4);
+    words.insert(words.end(), kPrelude, kPrelude + sizeof(kPrelude) / 4);
+    for (const Patch& patch : kPreludePatches) {
+      if (patch.kind != kSplit) continue;
+      const Span& span = train.weights[patch.group];
+      check_bytes_for_bd(span, "split span");
+      patch_word(words, 4 + patch.length_word, span.bytes / 4);
+      patch_word(words, 4 + patch.offset_word, span.offset);
+    }
+
+    for (const Wave& wave : train.waves) {
+      const size_t chunk_offset = words.size();
+      words.insert(words.end(), kGroup, kGroup + sizeof(kGroup) / 4);
+      for (const Patch& patch : kGroupPatches) {
+        const Group& group = group_at(wave, patch.group);
+        const Span* span = nullptr;
+        if (patch.kind == kBcast) {
+          span = &group.input;
+        } else if (patch.kind == kOut) {
+          span = &group.output;
+        } else {
+          continue;
+        }
+        check_bytes_for_bd(*span, "group span");
+        patch_word(words, chunk_offset + patch.length_word, span->bytes / 4);
+        patch_word(words, chunk_offset + patch.offset_word, span->offset);
+      }
+    }
+
+    words.insert(words.end(), kEpilogue, kEpilogue + sizeof(kEpilogue) / 4);
+    words[2] = static_cast<uint32_t>(
+        kPreludeOps + train.waves.size() * kGroupOps + kEpilogueOps);
+    words[3] = static_cast<uint32_t>(4 * words.size());
+    return words;
+  }
+};
+
+TrainWeights::TrainWeights() = default;
+TrainWeights::~TrainWeights() = default;
+TrainWeights::TrainWeights(TrainWeights&&) noexcept = default;
+TrainWeights& TrainWeights::operator=(TrainWeights&&) noexcept = default;
+
+TrainTicket::TrainTicket() = default;
+TrainTicket::~TrainTicket() = default;
+TrainTicket::TrainTicket(TrainTicket&&) noexcept = default;
+TrainTicket& TrainTicket::operator=(TrainTicket&&) noexcept = default;
+
+const TrainTimings& TrainTicket::timings() const {
+  if (!impl_) throw std::runtime_error("empty train ticket");
+  return impl_->timings;
+}
+
+Runner::Runner(std::string artifact)
+    : impl_(std::make_unique<Impl>(artifact)) {}
+Runner::~Runner() = default;
+Runner::Runner(Runner&&) noexcept = default;
+Runner& Runner::operator=(Runner&&) noexcept = default;
+
+TrainWeights Runner::prepare(const Train& train, const WeightSource* sources,
+                             size_t count) {
+  using namespace spiral::next::cmd;
+  if (count == 0 || sources == nullptr) {
+    throw std::runtime_error("prepare needs at least one weight source");
+  }
+  size_t max_end = 0;
+  for (const Span& span : train.weights) {
+    check_bytes_for_bd(span, "split span");
+    max_end = std::max(max_end, span.offset + span.bytes);
+  }
+  if (max_end == 0) max_end = kBcW * 4;
+  if (max_end % 4 != 0) throw std::runtime_error("weight buffer not aligned");
+  auto bo = std::make_shared<xrt::bo>(
+      impl_->device, max_end, xrt::bo::flags::host_only,
+      impl_->kernel->group_id(4));
+  auto* mapped = bo->map<uint8_t*>();
+  std::memset(mapped, 0, max_end);
+  for (size_t g = 0; g < train.weights.size(); ++g) {
+    const Span& span = train.weights[g];
+    if (!span.bytes) continue;
+    const size_t source_index = (count == 1) ? 0 : g;
+    if (source_index >= count) {
+      throw std::runtime_error("missing weight source for group");
+    }
+    const WeightSource& source = sources[source_index];
+    if (!source.data) throw std::runtime_error("missing weight source data");
+    std::memcpy(mapped + span.offset, source.data, span.bytes);
+  }
+  bo->sync(XCL_BO_SYNC_BO_TO_DEVICE);
+  TrainWeights weights;
+  weights.impl_ = std::make_unique<TrainWeights::Impl>();
+  weights.impl_->bo = std::move(bo);
+  weights.impl_->bytes = max_end;
+  return weights;
+}
+
+TrainTicket Runner::submit(const Train& train, const TrainWeights& weights,
+                           const HostBuffers& buffers) {
+  using namespace spiral::next::cmd;
+  if (!weights.impl_ || !weights.impl_->bo) {
+    throw std::runtime_error("weights were not prepared");
+  }
+  auto ticket_impl = std::make_unique<TrainTicket::Impl>();
+  ticket_impl->start = Clock::now();
+
+  std::vector<uint32_t> command = impl_->build_command(train);
+  ticket_impl->timings.build_us = elapsed_us(ticket_impl->start);
+
+  size_t io_end = 0;
+  for (size_t g = 0; g < train.weights.size(); ++g) {
+    const Span& span = train.weights[g];
+    if (span.offset + span.bytes > weights.impl_->bytes) {
+      throw std::runtime_error("weight span outside prepared weights");
+    }
+  }
+  for (const Wave& wave : train.waves) {
+    for (const Group& group : wave.groups) {
+      if (group.config.bytes) {
+        throw std::runtime_error("config buffer is not in this template");
+      }
+      const size_t input_end = group.input.offset + group.input.bytes;
+      const size_t output_end = group.output.offset + group.output.bytes;
+      if (input_end > buffers.io_bytes || output_end > buffers.io_bytes) {
+        throw std::runtime_error("group span outside io buffer");
+      }
+      io_end = std::max(io_end, input_end);
+      io_end = std::max(io_end, output_end);
+    }
+  }
+  if (io_end == 0) io_end = kBcW * 4;
+  if (io_end % 4 != 0) throw std::runtime_error("io buffer not aligned");
+  if (!buffers.io) throw std::runtime_error("missing io buffer");
+
+  const auto upload_start = Clock::now();
+  auto io_bo = std::make_shared<xrt::bo>(
+      impl_->device, io_end, xrt::bo::flags::host_only,
+      impl_->kernel->group_id(3));
+  std::memset(io_bo->map<void*>(), 0, io_end);
+  std::memcpy(io_bo->map<void*>(), buffers.io,
+              std::min(buffers.io_bytes, io_end));
+  io_bo->sync(XCL_BO_SYNC_BO_TO_DEVICE);
+
+  auto insts = std::make_shared<xrt::bo>(
+      impl_->device, command.size() * 4, xrt::bo::flags::cacheable,
+      impl_->kernel->group_id(1));
+  std::memcpy(insts->map<void*>(), command.data(), command.size() * 4);
+  insts->sync(XCL_BO_SYNC_BO_TO_DEVICE);
+  ticket_impl->timings.upload_us = elapsed_us(upload_start);
+
+  const auto start = Clock::now();
+  auto run = std::make_unique<xrt::run>(*impl_->kernel);
+  run->set_arg(0, kRunOpcode);
+  run->set_arg(1, *insts);
+  run->set_arg(2, static_cast<uint32_t>(command.size() * 4));
+  run->set_arg(3, *io_bo);
+  run->set_arg(4, *weights.impl_->bo);
+  run->start();
+  ticket_impl->timings.start_us = elapsed_us(start);
+  ticket_impl->run = std::move(run);
+  ticket_impl->io_bo = io_bo;
+  ticket_impl->io_data = buffers.io;
+  for (const Wave& wave : train.waves) {
+    for (const Group& group : wave.groups) {
+      if (group.output.bytes) ticket_impl->outputs.push_back(group.output);
+    }
+  }
+  TrainTicket ticket;
+  ticket.impl_ = std::move(ticket_impl);
+  return ticket;
+}
+
+void Runner::wait(TrainTicket& ticket) {
+  if (!ticket.impl_ || !ticket.impl_->run) {
+    throw std::runtime_error("empty or already finished train ticket");
+  }
+  if (ticket.impl_->done) return;
+  const auto wait_start = Clock::now();
+  ticket.impl_->run->wait2(std::chrono::milliseconds(kTimeoutMs));
+  ticket.impl_->timings.wait_us = elapsed_us(wait_start);
+
+  const auto sync_start = Clock::now();
+  ticket.impl_->io_bo->sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+  auto* mapped = ticket.impl_->io_bo->map<const uint8_t*>();
+  if (ticket.impl_->io_data) {
+    for (const Span& span : ticket.impl_->outputs) {
+      std::memcpy(static_cast<uint8_t*>(ticket.impl_->io_data) + span.offset,
+                  mapped + span.offset, span.bytes);
+    }
+  }
+  ticket.impl_->timings.sync_us = elapsed_us(sync_start);
+  ticket.impl_->timings.total_us = elapsed_us(ticket.impl_->start);
+  ticket.impl_->done = true;
+}
+
+}  // namespace spiral::next
