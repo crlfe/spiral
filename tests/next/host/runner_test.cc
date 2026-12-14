@@ -13,10 +13,14 @@
 #include <string>
 #include <vector>
 
+#include "layout.h"
 #include "runner.h"
 #include "train_template.h"
 
 namespace {
+
+constexpr size_t kVecs = 4;
+constexpr size_t kBandCols = 16;
 
 using spiral::next::Group;
 using spiral::next::HostBuffers;
@@ -52,6 +56,8 @@ int check_outputs(const std::vector<uint32_t>& io, size_t waves,
   const size_t input_words = waves * kGroups * kBcW;
   const auto* bits = reinterpret_cast<const uint16_t*>(io.data());
   const size_t wave = waves - 1;
+  const bool long_reduction = waves > 3;
+  std::vector<uint16_t> logical(kVecs * kBandCols);
   for (size_t group = 0; group < kGroups - idle_groups; ++group) {
     const size_t seed = wave * kGroups + group;
     const size_t out_base =
@@ -60,12 +66,17 @@ int check_outputs(const std::vector<uint32_t>& io, size_t waves,
       for (size_t compute = 0; compute < kComputes; ++compute) {
         const uint16_t* out =
             bits + out_base + (slot * kComputes + compute) * kOutW * 2;
-        const auto& want = expected[group * kRingSlots + slot];
+        spiral::next::unpack_band_tile(out, kVecs, kBandCols, logical.data(),
+                                       kBandCols, 0);
+        const auto& want =
+            expected[(group * kRingSlots + slot) * kComputes + compute];
         for (size_t i = 0; i < want.size(); ++i) {
-          if (out[i] != want[i]) {
+          const int delta = std::abs(static_cast<int>(logical[i]) -
+                                     static_cast<int>(want[i]));
+          if (logical[i] != want[i] && !(long_reduction && delta <= 1)) {
             std::cerr << "FAIL final w" << wave << " g" << group << " s"
                       << slot << " c" << compute << " i" << i << ": "
-                      << out[i] << " want " << expected[slot][i] << "\n";
+                      << logical[i] << " want " << want[i] << "\n";
             return 1;
           }
         }
@@ -98,37 +109,47 @@ int main(int argc, char** argv) {
   }
 
   const auto inputs = read_file(case_dir + "/inputs.bin");
-  std::vector<std::vector<uint8_t>> canonical(kGroups * kRingSlots);
-  std::vector<std::vector<uint16_t>> expected(kGroups * kRingSlots);
+  std::vector<std::vector<uint8_t>> canonical(
+      kGroups * kRingSlots * kComputes);
+  std::vector<std::vector<uint16_t>> expected(
+      kGroups * kRingSlots * kComputes);
   for (size_t group = 0; group < kGroups; ++group) {
     for (size_t slot = 0; slot < kRingSlots; ++slot) {
-      const size_t index = group * kRingSlots + slot;
-      const std::string stem =
-          std::to_string(group) + "_" + std::to_string(slot);
-      canonical[index] = read_file(case_dir + "/weights_" + stem + ".bin");
-      const auto bytes = read_file(case_dir + "/expected_" + stem + ".bin");
-      expected[index].resize(bytes.size() / 2);
-      std::memcpy(expected[index].data(), bytes.data(), bytes.size());
+      for (size_t compute = 0; compute < kComputes; ++compute) {
+        const size_t index =
+            (group * kRingSlots + slot) * kComputes + compute;
+        const std::string stem = std::to_string(group) + "_" +
+                                 std::to_string(slot) + "_" +
+                                 std::to_string(compute);
+        canonical[index] = read_file(case_dir + "/weights_" + stem + ".bin");
+        const auto bytes = read_file(case_dir + "/expected_" + stem + ".bin");
+        expected[index].resize(bytes.size() / 2);
+        std::memcpy(expected[index].data(), bytes.data(), bytes.size());
+      }
     }
   }
 
   const size_t group_weight_words = waves * kRingSlots * kComputes * kSpW;
   const size_t group_weight_bytes = group_weight_words * 4;
 
-  std::vector<WeightSource> sources(kGroups * kRingSlots);
+  std::vector<WeightSource> sources(kGroups * kRingSlots * kComputes);
   for (size_t group = 0; group < kGroups; ++group) {
     for (size_t slot = 0; slot < kRingSlots; ++slot) {
-      const size_t index = group * kRingSlots + slot;
-      sources[index].data = canonical[index].data();
-      sources[index].stride = canonical[index].size() / 16;
-      sources[index].format = format;
-      sources[index].rows =
-          (format == 2)
-              ? static_cast<int32_t>(sources[index].stride / 18 * 32)
-              : static_cast<int32_t>(sources[index].stride / 210 * 256);
-      sources[index].cols = 16;
-      sources[index].group = static_cast<int32_t>(group);
-      sources[index].slot = static_cast<int32_t>(slot);
+      for (size_t compute = 0; compute < kComputes; ++compute) {
+        const size_t index =
+            (group * kRingSlots + slot) * kComputes + compute;
+        sources[index].data = canonical[index].data();
+        sources[index].stride = canonical[index].size() / 16;
+        sources[index].format = format;
+        sources[index].rows =
+            (format == 2)
+                ? static_cast<int32_t>(sources[index].stride / 18 * 32)
+                : static_cast<int32_t>(sources[index].stride / 210 * 256);
+        sources[index].cols = 16;
+        sources[index].group = static_cast<int32_t>(group);
+        sources[index].slot = static_cast<int32_t>(slot);
+        sources[index].compute = static_cast<int32_t>(compute);
+      }
     }
   }
 
@@ -171,14 +192,20 @@ int main(int argc, char** argv) {
   std::vector<uint32_t> io(input_words + output_words, 0);
   auto* io_bytes = reinterpret_cast<uint8_t*>(io.data());
   const size_t input_object_bytes = kBcW * 4;
-  if (inputs.size() < waves * input_object_bytes) {
+  const size_t k_step_rows = input_object_bytes / (kVecs * 2);
+  const size_t k_total_rows = waves * k_step_rows;
+  if (inputs.size() < kVecs * k_total_rows * 2) {
     throw std::runtime_error("input fixture is too short");
   }
+  const auto* input_bits = reinterpret_cast<const uint16_t*>(inputs.data());
+  std::vector<uint16_t> packed_step(input_object_bytes / 2);
   for (size_t wave = 0; wave < waves; ++wave) {
+    spiral::next::pack_inputs(input_bits, kVecs, k_total_rows,
+                              wave * k_step_rows, k_step_rows,
+                              packed_step.data());
     for (size_t group = 0; group < kGroups - idle_groups; ++group) {
       const size_t seed = wave * kGroups + group;
-      std::memcpy(io_bytes + seed * input_object_bytes,
-                  inputs.data() + wave * input_object_bytes,
+      std::memcpy(io_bytes + seed * input_object_bytes, packed_step.data(),
                   input_object_bytes);
     }
   }

@@ -93,6 +93,7 @@ struct WeightSource {
   int32_t cols = 0;             // canonical output columns
   int32_t group = -1;           // -1: every group
   int32_t slot = -1;            // -1: every output band
+  int32_t compute = -1;         // -1: every compute in the group
 };
 
 class Runner {

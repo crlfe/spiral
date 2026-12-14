@@ -244,6 +244,9 @@ TrainWeights Runner::prepare(const Train& train, const WeightSource* sources,
     if (source.slot >= kRingSlots) {
       throw std::runtime_error("weight source slot is out of range");
     }
+    if (source.compute >= kComputes) {
+      throw std::runtime_error("weight source compute is out of range");
+    }
     if ((source.format == 2 || source.format == 14) && source.rows > 0 &&
         source.cols > 0) {
       if (source.cols != 16) {
@@ -317,6 +320,7 @@ TrainWeights Runner::prepare(const Train& train, const WeightSource* sources,
       for (size_t i = 0; i < objects; ++i) {
         const size_t wave = i / (kRingSlots * kComputes);
         const size_t slot = (i / kComputes) % kRingSlots;
+        const size_t compute = i % kComputes;
         size_t source_index = count;
         int best_score = -1;
         for (size_t candidate = 0; candidate < count; ++candidate) {
@@ -329,9 +333,14 @@ TrainWeights Runner::prepare(const Train& train, const WeightSource* sources,
               source.slot != static_cast<int32_t>(slot)) {
             continue;
           }
+          if (source.compute >= 0 &&
+              source.compute != static_cast<int32_t>(compute)) {
+            continue;
+          }
           int score = 0;
-          if (source.group == static_cast<int32_t>(g)) score += 2;
-          if (source.slot == static_cast<int32_t>(slot)) score += 1;
+          if (source.group == static_cast<int32_t>(g)) score += 4;
+          if (source.slot == static_cast<int32_t>(slot)) score += 2;
+          if (source.compute == static_cast<int32_t>(compute)) score += 1;
           if (score > best_score) {
             best_score = score;
             source_index = candidate;
