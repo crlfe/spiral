@@ -28,13 +28,12 @@ def main() -> int:
             "4",
             "--bands",
             "2",
+            "--max-col-tiles",
+            "8",
             "--format",
             "q4_0",
         ],
         check=True,
-    )
-    subprocess.run(
-        [sys.executable, str(HERE / "gen_smoke.py"), str(case)], check=True
     )
     xclbin = (template / "xclbin.txt").read_text().strip()
     exe = BUILD / "spiral_next_smoke"
@@ -67,7 +66,22 @@ def main() -> int:
         ],
         check=True,
     )
-    subprocess.run([str(exe), str(case), xclbin], check=True)
+    cases = ((1536, 512), (256, 1536))
+    for rows, cols in cases:
+        case = BUILD / f"case_{rows}x{cols}"
+        subprocess.run(
+            [
+                sys.executable,
+                str(HERE / "gen_smoke.py"),
+                str(case),
+                "--rows",
+                str(rows),
+                "--cols",
+                str(cols),
+            ],
+            check=True,
+        )
+        subprocess.run([str(exe), str(case), xclbin], check=True)
     return 0
 
 

@@ -20,9 +20,7 @@
 
 namespace {
 
-constexpr int32_t kRows = 1536;
-constexpr int32_t kCols = 512;
-constexpr int64_t kColumnStride = (kRows / 32) * 18;
+
 constexpr size_t kVecs = 4;
 
 std::vector<uint8_t> read_file(const std::string& path) {
@@ -49,10 +47,20 @@ int main(int argc, char** argv) {
   const auto weight_bytes = read_file(case_dir + "/weights.bin");
   const auto input_bytes = read_file(case_dir + "/inputs.bin");
   const auto expected_bytes = read_file(case_dir + "/expected.bin");
-  if (weight_bytes.size() !=
-          static_cast<size_t>(kCols) * static_cast<size_t>(kColumnStride) ||
-      input_bytes.size() != kVecs * kRows * 2 ||
-      expected_bytes.size() != kVecs * kCols * 2) {
+  if (input_bytes.size() % (kVecs * 2) != 0) {
+    throw std::runtime_error("unexpected smoke input fixture size");
+  }
+  const int32_t kRows = static_cast<int32_t>(input_bytes.size() / (kVecs * 2));
+  if (kRows % 32 != 0) {
+    throw std::runtime_error("unexpected smoke row count");
+  }
+  const int64_t kColumnStride = (static_cast<int64_t>(kRows) / 32) * 18;
+  if (weight_bytes.size() % static_cast<size_t>(kColumnStride) != 0) {
+    throw std::runtime_error("unexpected smoke weight fixture size");
+  }
+  const int32_t kCols = static_cast<int32_t>(
+      weight_bytes.size() / static_cast<size_t>(kColumnStride));
+  if (expected_bytes.size() != static_cast<size_t>(kVecs) * kCols * 2) {
     throw std::runtime_error("unexpected smoke fixture size");
   }
 
@@ -121,11 +129,13 @@ int main(int argc, char** argv) {
                                static_cast<int>(expected[i]));
     if (delta > worst_ulp) worst_ulp = delta;
   }
+
   if (worst_ulp > 1) {
     std::cerr << "FAIL: worst bf16 ULP delta " << worst_ulp << "\n";
     return 1;
   }
-  std::cout << "PASS: cached planner+runner 1536x512 Q4_0, "
-            << elapsed_us << " us, worst bf16 ULP " << worst_ulp << "\n";
+  std::cout << "PASS: cached planner+runner " << kRows << "x" << kCols
+            << " Q4_0, " << elapsed_us << " us, worst bf16 ULP "
+            << worst_ulp << "\n";
   return 0;
 }

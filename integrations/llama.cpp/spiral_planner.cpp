@@ -60,33 +60,29 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
          column_offset += chunk_capacity) {
       const int64_t chunk_cols =
           std::min(chunk_capacity, cols - column_offset);
-      const int64_t max_group_cols =
-          static_cast<int64_t>(group_unit_cols) * max_col_tiles;
-      int64_t active_groups = (chunk_cols + max_group_cols - 1) / max_group_cols;
+      // Pick the fewest active groups that cover the chunk, then balance
+      // column tiles across them in units of min_col_tiles.
+      const int64_t unit_cols =
+          static_cast<int64_t>(group_unit_cols) * min_col_tiles;
+      if (chunk_cols % unit_cols != 0) continue;
+      const int64_t max_units_per_group = max_col_tiles / min_col_tiles;
+      const int64_t total_units = chunk_cols / unit_cols;
+      const int64_t active_groups =
+          (total_units + max_units_per_group - 1) / max_units_per_group;
       if (active_groups < 1 || active_groups > cmd::kGroups) continue;
+      if (total_units < active_groups || total_units > active_groups * max_units_per_group) {
+        continue;
+      }
 
       std::vector<int32_t> active_col_tiles;
       active_col_tiles.reserve(static_cast<size_t>(active_groups));
-      int64_t remaining = chunk_cols;
-      bool valid = true;
+      const int64_t base_units = total_units / active_groups;
+      const int64_t extra_units = total_units % active_groups;
       for (int64_t g = 0; g < active_groups; ++g) {
-        const int64_t width = std::min(remaining, max_group_cols);
-        if (width % (static_cast<int64_t>(group_unit_cols) * min_col_tiles) !=
-            0) {
-          valid = false;
-          break;
-        }
-        const int32_t col_tiles =
-            static_cast<int32_t>(width / group_unit_cols);
-        if (col_tiles < min_col_tiles || col_tiles > max_col_tiles ||
-            col_tiles % min_col_tiles != 0) {
-          valid = false;
-          break;
-        }
-        active_col_tiles.push_back(col_tiles);
-        remaining -= width;
+        const int64_t units = base_units + (g < extra_units ? 1 : 0);
+        active_col_tiles.push_back(
+            static_cast<int32_t>(units * min_col_tiles));
       }
-      if (!valid || remaining != 0) continue;
 
       PlannedTrain train;
       train.node_index = node_index;
