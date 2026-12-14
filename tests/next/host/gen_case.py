@@ -26,24 +26,28 @@ def main(argv=None) -> int:
 
     args.out.mkdir(parents=True, exist_ok=True)
     fmt = common.load_format(args.format)
-    case = common.prepare_case(fmt, args.format, 1, 256, 16)
     matrix_rows = 64 if args.format == "q4_0" else 256
     inputs, inputs_rows = mmul.make_inputs(matrix_rows, 1, 4, 8)
     cols_tiles = 16 // 8
-    weights = (
-        case.expected_weights.reshape(cols_tiles, 256, 8)
-        .transpose(1, 0, 2)
-        .reshape(256, 16)[:matrix_rows]
-    )
-    expected = inputs_rows @ weights
-    raw = np.zeros((cols_tiles, 4, 8), dtype=np.float32)
-    for col in range(16):
-        raw[col // 8, :, col % 8] = expected[:, col]
-    expected_bits = raw.astype(np.dtype("bfloat16")).view(np.uint16).reshape(-1)
-    canonical = np.asarray(case.raw, dtype=np.uint8)
-    (args.out / "weights.bin").write_bytes(canonical.tobytes())
+    sources = []
+    expected = []
+    for seed in (1, 2):
+        case = common.prepare_case(fmt, args.format, seed, 256, 16)
+        weights = (
+            case.expected_weights.reshape(cols_tiles, 256, 8)
+            .transpose(1, 0, 2)
+            .reshape(256, 16)[:matrix_rows]
+        )
+        sources.append(np.asarray(case.raw, dtype=np.uint8))
+        expected.append(inputs_rows @ weights)
+    for index, (canonical, values) in enumerate(zip(sources, expected)):
+        raw = np.zeros((cols_tiles, 4, 8), dtype=np.float32)
+        for col in range(16):
+            raw[col // 8, :, col % 8] = values[:, col]
+        bits = raw.astype(np.dtype("bfloat16")).view(np.uint16).reshape(-1)
+        (args.out / f"weights{index}.bin").write_bytes(canonical.tobytes())
+        (args.out / f"expected{index}.bin").write_bytes(bits.tobytes())
     (args.out / "inputs.bin").write_bytes(np.asarray(inputs).tobytes())
-    (args.out / "expected.bin").write_bytes(expected_bits.tobytes())
     (args.out / "format.txt").write_text(f"{args.format}\n")
     print(f"wrote {args.out} ({args.format}, {canonical.size} canonical bytes)")
     return 0

@@ -27,11 +27,6 @@ using spiral::next::TrainTicket;
 using spiral::next::TrainWeights;
 using spiral::next::WeightSource;
 
-constexpr size_t kOutputBytes = 128;
-constexpr size_t kRingSlots = 2;
-
-static_assert(spiral::next::cmd::kOutW * 2 == kOutputBytes / 2,
-              "output object must hold 64 bf16 values");
 
 std::vector<uint8_t> read_file(const std::string& path) {
   std::ifstream file(path, std::ios::binary | std::ios::ate);
@@ -47,9 +42,10 @@ std::vector<uint8_t> read_file(const std::string& path) {
 }
 
 int check_outputs(const std::vector<uint32_t>& io, size_t waves,
-                  const std::vector<uint16_t>& expected) {
+                  const std::vector<std::vector<uint16_t>>& expected) {
   constexpr size_t kGroups = spiral::next::cmd::kGroups;
   constexpr size_t kComputes = spiral::next::cmd::kComputes;
+  constexpr size_t kRingSlots = spiral::next::cmd::kRingSlots;
   constexpr size_t kBcW = spiral::next::cmd::kBcW;
   constexpr size_t kOutW = spiral::next::cmd::kOutW;
   const size_t input_words = waves * kGroups * kBcW;
@@ -57,15 +53,19 @@ int check_outputs(const std::vector<uint32_t>& io, size_t waves,
   for (size_t wave = 0; wave < waves; ++wave) {
     for (size_t group = 0; group < kGroups; ++group) {
       const size_t seed = wave * kGroups + group;
-      const size_t out_base = (input_words + seed * kComputes * kOutW) * 2;
-      for (size_t compute = 0; compute < kComputes; ++compute) {
-        const uint16_t* out = bits + out_base + compute * kOutW * 2;
-        for (size_t i = 0; i < expected.size(); ++i) {
-          if (out[i] != expected[i]) {
-            std::cerr << "FAIL w" << wave << " g" << group << " c" << compute
-                      << " i" << i << ": " << out[i] << " want " << expected[i]
-                      << "\n";
-            return 1;
+      const size_t out_base =
+          (input_words + seed * kRingSlots * kComputes * kOutW) * 2;
+      for (size_t slot = 0; slot < kRingSlots; ++slot) {
+        for (size_t compute = 0; compute < kComputes; ++compute) {
+          const uint16_t* out =
+              bits + out_base + (slot * kComputes + compute) * kOutW * 2;
+          for (size_t i = 0; i < expected[slot].size(); ++i) {
+            if (out[i] != expected[slot][i]) {
+              std::cerr << "FAIL w" << wave << " g" << group << " s" << slot
+                        << " c" << compute << " i" << i << ": " << out[i]
+                        << " want " << expected[slot][i] << "\n";
+              return 1;
+            }
           }
         }
       }
@@ -86,30 +86,38 @@ int main(int argc, char** argv) {
   const int format = std::stoi(argv[4]);
   constexpr size_t kGroups = spiral::next::cmd::kGroups;
   constexpr size_t kComputes = spiral::next::cmd::kComputes;
+  constexpr size_t kRingSlots = spiral::next::cmd::kRingSlots;
   constexpr size_t kBcW = spiral::next::cmd::kBcW;
   constexpr size_t kSpW = spiral::next::cmd::kSpW;
-  (void)kSpW;
   constexpr size_t kOutW = spiral::next::cmd::kOutW;
   if (kGroups < 1 || kComputes < 1 || waves < 1) {
     std::cerr << "invalid generated topology\n";
     return 2;
   }
 
-  const auto canonical = read_file(case_dir + "/weights.bin");
+  const auto canonical0 = read_file(case_dir + "/weights0.bin");
+  const auto canonical1 = read_file(case_dir + "/weights1.bin");
   const auto inputs = read_file(case_dir + "/inputs.bin");
-  const auto expected_bytes = read_file(case_dir + "/expected.bin");
-  std::vector<uint16_t> expected(expected_bytes.size() / 2);
-  std::memcpy(expected.data(), expected_bytes.data(), expected_bytes.size());
+  std::vector<std::vector<uint16_t>> expected(2);
+  for (size_t i = 0; i < 2; ++i) {
+    const auto bytes = read_file(case_dir + "/expected" + std::to_string(i) +
+                                 ".bin");
+    expected[i].resize(bytes.size() / 2);
+    std::memcpy(expected[i].data(), bytes.data(), bytes.size());
+  }
 
   const size_t group_weight_words = waves * kRingSlots * kComputes * kSpW;
   const size_t group_weight_bytes = group_weight_words * 4;
 
-  WeightSource source;
-  source.data = canonical.data();
-  source.stride = (format == 2) ? 144 : 210;
-  source.format = format;
-  source.rows = 256;
-  source.cols = 16;
+  WeightSource sources[2];
+  const std::vector<uint8_t>* canonical[2] = {&canonical0, &canonical1};
+  for (size_t i = 0; i < 2; ++i) {
+    sources[i].data = canonical[i]->data();
+    sources[i].stride = (format == 2) ? 144 : 210;
+    sources[i].format = format;
+    sources[i].rows = 256;
+    sources[i].cols = 16;
+  }
 
   Train train;
   train.weights.resize(kGroups);
@@ -118,7 +126,8 @@ int main(int argc, char** argv) {
   }
   train.waves.resize(waves);
   const size_t input_words = waves * kGroups * kBcW;
-  const size_t output_words = waves * kGroups * kComputes * kOutW;
+  const size_t output_words =
+      waves * kGroups * spiral::next::cmd::kRingSlots * kComputes * kOutW;
   for (size_t wave = 0; wave < waves; ++wave) {
     train.waves[wave].groups.resize(kGroups);
     for (size_t group = 0; group < kGroups; ++group) {
@@ -126,8 +135,10 @@ int main(int argc, char** argv) {
       Group& dst = train.waves[wave].groups[group];
       dst.config = {seed * kBcW * 4, kBcW * 4};
       dst.input = {seed * kBcW * 4, kBcW * 4};
-      dst.output = {(input_words + seed * kComputes * kOutW) * 4,
-                    kComputes * kOutW * 4};
+      dst.output = {
+          (input_words + seed * spiral::next::cmd::kRingSlots * kComputes *
+                             kOutW) * 4,
+          spiral::next::cmd::kRingSlots * kComputes * kOutW * 4};
     }
   }
 
@@ -149,7 +160,7 @@ int main(int argc, char** argv) {
   buffers.io_bytes = io.size() * sizeof(uint32_t);
 
   Runner runner(argv[1]);
-  TrainWeights prepared = runner.prepare(train, &source, 1);
+  TrainWeights prepared = runner.prepare(train, sources, 2);
 
   for (int iter = 0; iter < 2; ++iter) {
     std::fill(io.begin() + input_words, io.end(), 0);

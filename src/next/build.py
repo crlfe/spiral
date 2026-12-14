@@ -70,12 +70,14 @@ FORMATS = {
     "q4_0": {
         "source": Q4_0_TILE_SOURCE,
         "headers": Q4_0_HEADERS,
-        "split_bytes": 2304,
+        "split_bytes": 576,
+        "bcast_bytes": 512,
     },
     "q6_k": {
         "source": Q6_K_TILE_SOURCE,
         "headers": Q6_K_HEADERS,
         "split_bytes": 3392,
+        "bcast_bytes": 2048,
     },
 }
 
@@ -85,7 +87,7 @@ def build(groups: int, computes: int, format: str):
     config = DesignConfig(
         groups=groups,
         computes_per_group=computes,
-        input_bcast_bytes=2 * 1024,
+        input_bcast_bytes=spec["bcast_bytes"],
         input_split_bytes=spec["split_bytes"],
         output_bytes=128,
         accum_bytes=256,
@@ -180,8 +182,8 @@ def build(groups: int, computes: int, format: str):
                 buf,
                 tap=TensorAccessPattern(
                     [buf_words],
-                    g * computes * out_w,
-                    [computes * out_w],
+                    g * RING_SLOTS * computes * out_w,
+                    [RING_SLOTS * computes * out_w],
                     [1],
                 ),
                 group=task,
@@ -242,7 +244,7 @@ def emit(out: Path, groups: int, computes: int, format: str) -> None:
     config = DesignConfig(
         groups=groups,
         computes_per_group=computes,
-        input_bcast_bytes=2 * 1024,
+        input_bcast_bytes=FORMATS[format]["bcast_bytes"],
         input_split_bytes=FORMATS[format]["split_bytes"],
         output_bytes=128,
         accum_bytes=256,
@@ -254,6 +256,7 @@ def emit(out: Path, groups: int, computes: int, format: str) -> None:
         "layout": {
             "groups": groups,
             "computes": computes,
+            "ring_slots": RING_SLOTS,
             "max_waves": MAX_WAVES,
             "bc_w": config.input_bcast_words,
             "sp_w": config.input_split_words,

@@ -172,28 +172,21 @@ TrainWeights Runner::prepare(const Train& train, const WeightSource* sources,
       impl_->kernel->group_id(4));
   auto* mapped = bo->map<uint8_t*>();
   std::memset(mapped, 0, max_end);
-  for (size_t g = 0; g < train.weights.size(); ++g) {
-    const Span& span = train.weights[g];
-    if (!span.bytes) continue;
-    const size_t source_index = (count == 1) ? 0 : g;
-    if (source_index >= count) {
-      throw std::runtime_error("missing weight source for group");
-    }
-    const WeightSource& source = sources[source_index];
+
+  // Repack each canonical source once. Quantized sources map to split objects;
+  // already-prepared sources keep the old per-group copy path.
+  std::vector<std::vector<uint8_t>> tiles(count);
+  bool any_tile = false;
+  for (size_t i = 0; i < count; ++i) {
+    const WeightSource& source = sources[i];
     if (!source.data) throw std::runtime_error("missing weight source data");
     if ((source.format == 2 || source.format == 14) && source.rows > 0 &&
         source.cols > 0) {
-      // Initial single-tile path: repack one canonical 256x16 tensor and
-      // repeat its packed tile across the group's split slots.
       if (source.rows != 256 || source.cols != 16) {
         throw std::runtime_error(
             "quantized prepare currently expects a 256x16 source");
       }
-      std::vector<uint8_t> tile;
       if (source.format == 2) {
-        if (span.bytes % (2 * spiral::quants::q4_0::kPackedRecordBytes) != 0) {
-          throw std::runtime_error("Q4_0 split span is not tile aligned");
-        }
         const int64_t stride =
             source.stride > 0 ? source.stride : (256 / 32) * 18;
         std::vector<uint8_t> transport(
@@ -204,31 +197,64 @@ TrainWeights Runner::prepare(const Train& train, const WeightSource* sources,
           throw std::runtime_error("Q4_0 source repack failed");
         }
         constexpr size_t kRecord = spiral::quants::q4_0::kPackedRecordBytes;
-        tile.resize(2 * kRecord);
-        std::memcpy(tile.data(), transport.data(), kRecord);
-        std::memcpy(tile.data() + kRecord, transport.data() + 4 * kRecord,
-                    kRecord);
+        tiles[i].resize(2 * kRecord);
+        std::memcpy(tiles[i].data(), transport.data(), kRecord);
+        std::memcpy(tiles[i].data() + kRecord,
+                    transport.data() + 4 * kRecord, kRecord);
       } else {
-        if (span.bytes % spiral::quants::q6_k::kPackedTransportTileBytes !=
-            0) {
-          throw std::runtime_error("Q6_K split span is not tile aligned");
-        }
-        const int64_t stride =
-            source.stride > 0 ? source.stride : 210;
-        tile.resize(spiral::quants::q6_k::kPackedTransportTileBytes);
+        const int64_t stride = source.stride > 0 ? source.stride : 210;
+        tiles[i].resize(spiral::quants::q6_k::kPackedTransportTileBytes);
         const int64_t bytes = spiral::quants::q6_k::repack_weights(
-            source.data, stride, tile.data(), tile.size(), 256, 16);
-        if (bytes != static_cast<int64_t>(tile.size())) {
+            source.data, stride, tiles[i].data(), tiles[i].size(), 256, 16);
+        if (bytes != static_cast<int64_t>(tiles[i].size())) {
           throw std::runtime_error("Q6_K source repack failed");
         }
       }
-      for (size_t at = 0; at < span.bytes; at += tile.size()) {
-        std::memcpy(mapped + span.offset + at, tile.data(), tile.size());
-      }
-    } else {
-      std::memcpy(mapped + span.offset, source.data, span.bytes);
+      any_tile = true;
     }
   }
+  if (any_tile) {
+    for (const auto& tile : tiles) {
+      if (tile.empty()) {
+        throw std::runtime_error("mixed prepared and canonical weight sources");
+      }
+    }
+  }
+
+  for (size_t g = 0; g < train.weights.size(); ++g) {
+    const Span& span = train.weights[g];
+    if (!span.bytes) continue;
+    if (any_tile) {
+      const size_t tile_bytes = tiles[0].size();
+      if (span.bytes % tile_bytes != 0) {
+        throw std::runtime_error("split span is not tile aligned");
+      }
+      const size_t objects = span.bytes / tile_bytes;
+      for (size_t i = 0; i < objects; ++i) {
+        size_t source_index = 0;
+        if (count == 1) {
+          source_index = 0;
+        } else if (count == 2) {
+          source_index = (i / kComputes) % 2;
+        } else {
+          source_index = i % count;
+        }
+        if (source_index >= count) {
+          throw std::runtime_error("missing weight source for split object");
+        }
+        std::memcpy(mapped + span.offset + i * tile_bytes,
+                    tiles[source_index].data(), tile_bytes);
+      }
+    } else {
+      const size_t source_index = (count == 1) ? 0 : g;
+      if (source_index >= count) {
+        throw std::runtime_error("missing weight source for group");
+      }
+      std::memcpy(mapped + span.offset, sources[source_index].data,
+                  span.bytes);
+    }
+  }
+
   bo->sync(XCL_BO_SYNC_BO_TO_DEVICE);
   TrainWeights weights;
   weights.impl_ = std::make_unique<TrainWeights::Impl>();
