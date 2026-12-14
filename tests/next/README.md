@@ -65,9 +65,9 @@ NPU attached.
   [`txn_concat`](../poc/txn_concat/README.md), with a split-fill prologue and
   patched per-wave bcast/drain blocks. `build_chunks.py` emits the chunks and
   patch table; `run.py` builds and runs the C++ driver.
-- `host/`: C++ `Runner` test against a Q4_0 train. `gen_q4_case.py` emits a
-  deterministic 64-row Q4_0 fixture; `src/next/build.py` emits the 1x1 and 8x4
-  command templates; `run.py` runs one-wave and three-wave trains.
+- `host/`: C++ `Runner` test against Q4_0 and Q6_K trains. `gen_case.py`
+  emits deterministic fixtures; `src/next/build.py` emits the format-specific
+  1x1 and 8x4 command templates; `run.py` runs one-wave and three-wave trains.
 
 ## Examples
 

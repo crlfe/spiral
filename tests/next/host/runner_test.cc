@@ -27,23 +27,20 @@ using spiral::next::TrainTicket;
 using spiral::next::TrainWeights;
 using spiral::next::WeightSource;
 
-constexpr size_t kQ4CanonicalBytes = 16 * 144;
-constexpr size_t kQ4InputBytes = 512;
-constexpr size_t kQ4ExpectedBytes = 128;
-constexpr size_t kQ4SplitBytes = 2304;
+constexpr size_t kOutputBytes = 128;
 constexpr size_t kRingSlots = 2;
 
-static_assert(spiral::next::cmd::kSpW * 4 == kQ4SplitBytes,
-              "split object must match the generated split slot");
-static_assert(spiral::next::cmd::kOutW * 2 == kQ4ExpectedBytes / 2,
+static_assert(spiral::next::cmd::kOutW * 2 == kOutputBytes / 2,
               "output object must hold 64 bf16 values");
 
-std::vector<uint8_t> read_bytes(const std::string& path, size_t size) {
-  std::ifstream file(path, std::ios::binary);
+std::vector<uint8_t> read_file(const std::string& path) {
+  std::ifstream file(path, std::ios::binary | std::ios::ate);
   if (!file) throw std::runtime_error("cannot open " + path);
-  std::vector<uint8_t> bytes(size);
-  file.read(reinterpret_cast<char*>(bytes.data()), bytes.size());
-  if (file.gcount() != static_cast<std::streamsize>(size)) {
+  const std::streamsize size = file.tellg();
+  file.seekg(0);
+  std::vector<uint8_t> bytes(static_cast<size_t>(size));
+  file.read(reinterpret_cast<char*>(bytes.data()), size);
+  if (file.gcount() != size) {
     throw std::runtime_error("short read from " + path);
   }
   return bytes;
@@ -80,12 +77,13 @@ int check_outputs(const std::vector<uint32_t>& io, size_t waves,
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc < 4) {
-    std::cerr << "usage: runner_test XCLBIN WAVES CASE_DIR\n";
+  if (argc < 5) {
+    std::cerr << "usage: runner_test XCLBIN WAVES CASE_DIR FORMAT\n";
     return 2;
   }
   const size_t waves = std::stoul(argv[2]);
   const std::string case_dir = argv[3];
+  const int format = std::stoi(argv[4]);
   constexpr size_t kGroups = spiral::next::cmd::kGroups;
   constexpr size_t kComputes = spiral::next::cmd::kComputes;
   constexpr size_t kBcW = spiral::next::cmd::kBcW;
@@ -97,11 +95,10 @@ int main(int argc, char** argv) {
     return 2;
   }
 
-  const auto canonical = read_bytes(case_dir + "/weights.bin", kQ4CanonicalBytes);
-  const auto inputs = read_bytes(case_dir + "/inputs.bin", kQ4InputBytes);
-  const auto expected_bytes =
-      read_bytes(case_dir + "/expected.bin", kQ4ExpectedBytes);
-  std::vector<uint16_t> expected(kQ4ExpectedBytes / 2);
+  const auto canonical = read_file(case_dir + "/weights.bin");
+  const auto inputs = read_file(case_dir + "/inputs.bin");
+  const auto expected_bytes = read_file(case_dir + "/expected.bin");
+  std::vector<uint16_t> expected(expected_bytes.size() / 2);
   std::memcpy(expected.data(), expected_bytes.data(), expected_bytes.size());
 
   const size_t group_weight_words = waves * kRingSlots * kComputes * kSpW;
@@ -109,8 +106,8 @@ int main(int argc, char** argv) {
 
   WeightSource source;
   source.data = canonical.data();
-  source.stride = 144;
-  source.format = 2;
+  source.stride = (format == 2) ? 144 : 210;
+  source.format = format;
   source.rows = 256;
   source.cols = 16;
 
@@ -136,7 +133,7 @@ int main(int argc, char** argv) {
 
   std::vector<uint32_t> configs(waves * kGroups * kBcW, 0);
   for (size_t seed = 0; seed < waves * kGroups; ++seed) {
-    configs[seed * kBcW] = 2;  // ggml_type Q4_0
+    configs[seed * kBcW] = format;
   }
 
   std::vector<uint32_t> io(input_words + output_words, 0);
@@ -170,7 +167,7 @@ int main(int argc, char** argv) {
               << " us, total " << timings.total_us << " us\n";
   }
 
-  std::cout << "PASS: Q4_0 " << kGroups << "x" << kComputes << ", "
-            << waves << " waves\n";
+  std::cout << "PASS: format " << format << " " << kGroups << "x"
+            << kComputes << ", " << waves << " waves\n";
   return 0;
 }

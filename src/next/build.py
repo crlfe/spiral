@@ -2,7 +2,7 @@
 
 The template is the full fixed topology: eight groups, four computes per
 group, with runtime-patched config, split, broadcast and output addresses. The
-compute program is a native Q4_0 transport tile with a config-selected format.
+compute program is a native Q4_0 or Q6_K transport tile.
 
 Outputs, under ``--out`` (default ``src/next/build``):
 
@@ -12,7 +12,7 @@ Outputs, under ``--out`` (default ``src/next/build``):
 Build the default 8x4 design, or a smaller bring-up shape:
 
     python src/next/build.py
-    python src/next/build.py --groups 1 --computes 1 --out /tmp/q4_1x1
+    python src/next/build.py --format q6_k --groups 1 --computes 1
 """
 
 from __future__ import annotations
@@ -48,6 +48,7 @@ from design import (  # noqa: E402
 MAX_WAVES = 16
 CONFIG_LEN = 16
 Q4_0_TILE_SOURCE = NPU_DIR / "q4_0_tile.aie.cc"
+Q6_K_TILE_SOURCE = NPU_DIR / "q6_k_tile.aie.cc"
 Q4_0_HEADERS = [
     SRC_ROOT / "quants/q4_0/layout.h",
     SRC_ROOT / "quants/q4_0/unpack.aie.h",
@@ -56,14 +57,36 @@ Q4_0_HEADERS = [
     SRC_ROOT / "quants/common/scale.aie.h",
     SRC_ROOT / "quants/common/tile.h",
 ]
+Q6_K_HEADERS = [
+    SRC_ROOT / "quants/q6_k/layout.h",
+    SRC_ROOT / "quants/q6_k/unpack.aie.h",
+    SRC_ROOT / "quants/q6_k/mmul.aie.h",
+    SRC_ROOT / "quants/common/q6_scale.aie.h",
+    SRC_ROOT / "quants/common/mmul.aie.h",
+    SRC_ROOT / "quants/common/scale.aie.h",
+    SRC_ROOT / "quants/common/tile.h",
+]
+FORMATS = {
+    "q4_0": {
+        "source": Q4_0_TILE_SOURCE,
+        "headers": Q4_0_HEADERS,
+        "split_bytes": 2304,
+    },
+    "q6_k": {
+        "source": Q6_K_TILE_SOURCE,
+        "headers": Q6_K_HEADERS,
+        "split_bytes": 3392,
+    },
+}
 
 
-def build(groups: int, computes: int):
+def build(groups: int, computes: int, format: str):
+    spec = FORMATS[format]
     config = DesignConfig(
         groups=groups,
         computes_per_group=computes,
         input_bcast_bytes=2 * 1024,
-        input_split_bytes=3 * 768,
+        input_split_bytes=spec["split_bytes"],
         output_bytes=128,
         accum_bytes=256,
         config_bytes=64,
@@ -77,7 +100,7 @@ def build(groups: int, computes: int):
 
     design = Design(config)
     kernel = iron.ExternalFunction(
-        "q4_0_tile",
+        f"{format}_tile",
         arg_types=[
             np.ndarray[(sp_w,), np.dtype[np.int32]],
             np.ndarray[(bc_w,), np.dtype[np.int32]],
@@ -86,10 +109,10 @@ def build(groups: int, computes: int):
             np.ndarray[(out_w,), np.dtype[np.int32]],
         ],
         include_dirs=[str(SRC_ROOT)],
-        source_file=str(Q4_0_TILE_SOURCE),
+        source_file=str(spec["source"]),
     )
 
-    def compute(ctx: ComputeContext, split_receive, q4_0_tile):
+    def compute(ctx: ComputeContext, split_receive, tile_kernel):
         config_obj = ctx.input_bcast[0]
         input_obj = ctx.input_bcast[1]
         config_obj.cons.acquire(1)
@@ -101,7 +124,7 @@ def build(groups: int, computes: int):
         for slot in range(RING_SLOTS):
             out = ctx.output[slot]
             out.prod.acquire(1)
-            q4_0_tile(
+            tile_kernel(
                 splits[slot],
                 input_obj.buf,
                 config_obj.buf,
@@ -179,22 +202,34 @@ def build(groups: int, computes: int):
     )
 
 
-@iron.jit(source_files=[str(Q4_0_TILE_SOURCE), *Q4_0_HEADERS])
-def train_q4(
+@iron.jit(
+    source_files=[
+        str(Q4_0_TILE_SOURCE),
+        str(Q6_K_TILE_SOURCE),
+        *Q4_0_HEADERS,
+        *Q6_K_HEADERS,
+    ]
+)
+def train_tile(
     buf: iron.InOut,
     split: iron.In,
     config: iron.In,
     *,
     groups: iron.CompileTime[int] = 8,
     computes: iron.CompileTime[int] = 4,
+    format: iron.CompileTime[str] = "q4_0",
 ):
-    return build(groups, computes)
+    return build(groups, computes, format)
 
 
-def emit(out: Path, groups: int, computes: int) -> None:
-    spec = train_q4.specialize(groups=groups, computes=computes)
+def emit(out: Path, groups: int, computes: int, format: str) -> None:
+    spec = train_tile.specialize(
+        groups=groups, computes=computes, format=format
+    )
     xclbin, _ = spec.compile()
-    words = train_q4.instructions(groups=groups, computes=computes)
+    words = train_tile.instructions(
+        groups=groups, computes=computes, format=format
+    )
 
     gh, gp, gw, ge = split_stream(words)
     prelude_entries = patches(gp, "prelude")
@@ -208,7 +243,7 @@ def emit(out: Path, groups: int, computes: int) -> None:
         groups=groups,
         computes_per_group=computes,
         input_bcast_bytes=2 * 1024,
-        input_split_bytes=3 * 768,
+        input_split_bytes=FORMATS[format]["split_bytes"],
         output_bytes=128,
         accum_bytes=256,
         config_bytes=64,
@@ -261,8 +296,9 @@ def main(argv=None) -> int:
     )
     parser.add_argument("--groups", type=int, default=8)
     parser.add_argument("--computes", type=int, default=4)
+    parser.add_argument("--format", choices=sorted(FORMATS), default="q4_0")
     args = parser.parse_args(argv)
-    emit(args.out, args.groups, args.computes)
+    emit(args.out, args.groups, args.computes, args.format)
     return 0
 
 

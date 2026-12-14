@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the Q4_0 template, compile the runner test, and run it."""
+"""Build quantized templates, compile the runner test, and run it."""
 
 from __future__ import annotations
 
@@ -12,17 +12,28 @@ ROOT = HERE.parents[2]
 BUILD = HERE / "build"
 
 
-CASES = ((1, 1, 1), (8, 4, 3))
+CASES = (
+    ("q4_0", 2, 1, 1, 1),
+    ("q4_0", 2, 8, 4, 3),
+    ("q6_k", 14, 1, 1, 1),
+    ("q6_k", 14, 8, 4, 3),
+)
 
 
 def main() -> int:
-    case = BUILD / "q4_case"
-    subprocess.run(
-        [sys.executable, str(HERE / "gen_q4_case.py"), str(case)],
-        check=True,
-    )
-    for groups, computes, waves in CASES:
-        build = BUILD / f"{groups}x{computes}"
+    for name, format_code, groups, computes, waves in CASES:
+        case = BUILD / f"case_{name}"
+        subprocess.run(
+            [
+                sys.executable,
+                str(HERE / "gen_case.py"),
+                str(case),
+                "--format",
+                name,
+            ],
+            check=True,
+        )
+        build = BUILD / f"{name}_{groups}x{computes}"
         subprocess.run(
             [
                 sys.executable,
@@ -33,6 +44,8 @@ def main() -> int:
                 str(groups),
                 "--computes",
                 str(computes),
+                "--format",
+                name,
             ],
             check=True,
         )
@@ -57,7 +70,8 @@ def main() -> int:
             check=True,
         )
         subprocess.run(
-            [str(exe), xclbin, str(waves), str(case)], check=True
+            [str(exe), xclbin, str(waves), str(case), str(format_code)],
+            check=True,
         )
     return 0
 
