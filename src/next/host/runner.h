@@ -95,6 +95,7 @@ struct WeightSource {
   int32_t slot = -1;            // -1: every output band
   int32_t compute = -1;         // -1: every compute in the group
   int32_t col_tile = -1;        // -1: every column tile for that compute
+  int32_t chunk = -1;           // -1: every repeated column chunk
 };
 
 class Runner {

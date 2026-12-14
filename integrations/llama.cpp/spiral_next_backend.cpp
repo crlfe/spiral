@@ -369,10 +369,12 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph) {
     return false;
   }
   const size_t step_rows = wave_input_bytes / (kVecs * 2);
-  if (first_waves.size() * step_rows > static_cast<size_t>(rows)) return false;
+  if (rows % static_cast<int64_t>(step_rows) != 0) return false;
+  const size_t k_waves = static_cast<size_t>(rows) / step_rows;
+  if (k_waves == 0 || first_waves.size() % k_waves != 0) return false;
 
   std::vector<uint16_t> activation(static_cast<size_t>(kVecs * rows), 0);
-  std::vector<uint8_t> packed_steps(first_waves.size() * wave_input_bytes, 0);
+  std::vector<uint8_t> packed_steps(k_waves * wave_input_bytes, 0);
   std::vector<TrainTicket> tickets;
   tickets.reserve(entry.chunks.size());
 
@@ -401,7 +403,7 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph) {
       return false;
     }
 
-    for (size_t wave = 0; wave < first_waves.size(); ++wave) {
+    for (size_t wave = 0; wave < k_waves; ++wave) {
       pack_inputs(activation.data(), kVecs, static_cast<size_t>(rows),
                   wave * step_rows, step_rows,
                   reinterpret_cast<uint16_t*>(
@@ -414,10 +416,11 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph) {
         return false;
       }
       for (size_t wave = 0; wave < first_waves.size(); ++wave) {
+        const size_t row_wave = wave % k_waves;
         for (const Span& input : wave_input_spans[wave]) {
           if (input.offset + input.bytes > chunk.io.size()) return false;
           std::memcpy(chunk.io.data() + input.offset,
-                      packed_steps.data() + wave * wave_input_bytes,
+                      packed_steps.data() + row_wave * wave_input_bytes,
                       input.bytes);
         }
       }

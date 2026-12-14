@@ -159,85 +159,129 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     if (weight->nb[1] <= 0 || weight->data == nullptr) continue;
 
     const size_t waves = static_cast<size_t>(rows / kTileRows);
-    const size_t input_bytes = waves * kInputBytes;
-    const size_t group_output_bytes =
-        cmd::kRingSlots * cmd::kComputes * kOutputBytes;
-    const size_t output_bytes =
-        waves * static_cast<size_t>(cmd::kGroups) * group_output_bytes;
-
-    for (int64_t column_offset = 0; column_offset < cols;
-         column_offset += chunk_capacity) {
-      const int64_t chunk_cols =
-          std::min(chunk_capacity, cols - column_offset);
-      // Pick the fewest active groups that cover the chunk, then balance
-      // column tiles across them in units of min_col_tiles.
-      const int64_t unit_cols =
-          static_cast<int64_t>(group_unit_cols) * min_col_tiles;
-      if (chunk_cols % unit_cols != 0) continue;
-      const int64_t max_units_per_group = max_col_tiles / min_col_tiles;
-      const int64_t total_units = chunk_cols / unit_cols;
+    const int64_t unit_cols =
+        static_cast<int64_t>(group_unit_cols) * min_col_tiles;
+    if (cols % unit_cols != 0) continue;
+    const int64_t max_units_per_group = max_col_tiles / min_col_tiles;
+    const int64_t total_units_all = cols / unit_cols;
+    const int64_t max_units_per_chunk =
+        static_cast<int64_t>(cmd::kGroups) * max_units_per_group;
+    const int64_t chunk_count =
+        (total_units_all + max_units_per_chunk - 1) / max_units_per_chunk;
+    if (chunk_count < 1) continue;
+    std::vector<int64_t> chunk_units;
+    chunk_units.reserve(static_cast<size_t>(chunk_count));
+    const int64_t base_chunk_units = total_units_all / chunk_count;
+    const int64_t extra_chunk_units = total_units_all % chunk_count;
+    for (int64_t c = 0; c < chunk_count; ++c) {
+      chunk_units.push_back(
+          base_chunk_units + (c < extra_chunk_units ? 1 : 0));
+    }
+    struct ChunkSpec {
+      int64_t column_offset = 0;
+      std::vector<int32_t> active_col_tiles;
+    };
+    std::vector<ChunkSpec> specs;
+    specs.reserve(static_cast<size_t>(chunk_count));
+    int64_t cursor_col = 0;
+    bool valid_chunks = true;
+    for (int64_t c = 0; c < chunk_count; ++c) {
+      const int64_t chunk_cols = chunk_units[c] * unit_cols;
+      const int64_t total_units = chunk_units[c];
       int64_t active_groups = std::min<int64_t>(cmd::kGroups, total_units);
       if (cmd::kBroadcastAll) {
-        // The global broadcast path delivers one identical config and input
-        // to every group, so all groups must be active with equal widths.
         active_groups = cmd::kGroups;
-        if (total_units % active_groups != 0) continue;
+        if (total_units % active_groups != 0) {
+          valid_chunks = false;
+          break;
+        }
       }
-      if (active_groups < 1 || active_groups > cmd::kGroups) continue;
-      if (total_units < active_groups ||
+      if (active_groups < 1 || active_groups > cmd::kGroups ||
+          total_units < active_groups ||
           total_units > active_groups * max_units_per_group) {
-        continue;
+        valid_chunks = false;
+        break;
       }
-
-      std::vector<int32_t> active_col_tiles;
-      active_col_tiles.reserve(static_cast<size_t>(active_groups));
+      ChunkSpec spec;
+      spec.column_offset = cursor_col;
       const int64_t base_units = total_units / active_groups;
       const int64_t extra_units = total_units % active_groups;
       for (int64_t g = 0; g < active_groups; ++g) {
         const int64_t units = base_units + (g < extra_units ? 1 : 0);
-        active_col_tiles.push_back(
+        spec.active_col_tiles.push_back(
             static_cast<int32_t>(units * min_col_tiles));
       }
+      specs.push_back(std::move(spec));
+      cursor_col += chunk_cols;
+    }
+    if (!valid_chunks) continue;
 
+    bool same_shape = true;
+    for (size_t c = 1; c < specs.size(); ++c) {
+      if (specs[c].active_col_tiles != specs[0].active_col_tiles) {
+        same_shape = false;
+        break;
+      }
+    }
+    const size_t phases = same_shape ? specs.size() : 1;
+    const size_t phase_count = specs.size();
+    const size_t total_waves = waves * phase_count;
+    const size_t input_bytes = waves * kInputBytes;
+    const size_t group_output_bytes =
+        cmd::kRingSlots * cmd::kComputes * kOutputBytes;
+    const size_t output_bytes =
+        total_waves * static_cast<size_t>(cmd::kGroups) * group_output_bytes;
+
+    auto build_phases = [&](const std::vector<size_t>& phase_indices,
+                            bool merged) -> PlannedTrain {
+      const size_t pcount = phase_indices.size();
+      const std::vector<int32_t>& active = specs[phase_indices[0]].active_col_tiles;
       PlannedTrain train;
       train.node_index = node_index;
       train.node_indices.push_back(node_index);
       train.input_data = static_cast<const uint8_t*>(input->data);
-      train.column_offset = column_offset;
-      train.active_col_tiles = active_col_tiles;
+      train.column_offset = specs[phase_indices[0]].column_offset;
+      train.active_col_tiles = active;
+      const size_t local_waves_total = waves * pcount;
       train.train.weights.resize(cmd::kGroups);
       size_t weight_offset = 0;
-      for (size_t g = 0; g < active_col_tiles.size(); ++g) {
+      for (size_t g = 0; g < active.size(); ++g) {
         const int32_t objects_per_band =
-            (active_col_tiles[g] + cmd::kObjectTiles - 1) /
-            cmd::kObjectTiles;
-        const size_t group_weight_bytes =
+            (active[g] + cmd::kObjectTiles - 1) / cmd::kObjectTiles;
+        const size_t per_phase_bytes =
             waves * cmd::kRingSlots * static_cast<size_t>(objects_per_band) *
             cmd::kComputes * cmd::kSpW * 4;
-        train.train.weights[g] = {weight_offset, group_weight_bytes};
-        weight_offset += group_weight_bytes;
+        const size_t group_bytes = merged ? per_phase_bytes * pcount
+                                          : per_phase_bytes;
+        train.train.weights[g] = {weight_offset, group_bytes};
+        weight_offset += group_bytes;
       }
-
       train.config_words.assign(
-          waves * static_cast<size_t>(cmd::kGroups) * cmd::kBcW, 0);
-      train.train.waves.resize(waves);
-      for (size_t wave = 0; wave < waves; ++wave) {
+          local_waves_total * static_cast<size_t>(cmd::kGroups) * cmd::kBcW, 0);
+      train.train.waves.resize(local_waves_total);
+      for (size_t wave = 0; wave < local_waves_total; ++wave) {
+        const size_t phase_local = wave / waves;
+        const size_t wave_in_chunk = wave % waves;
+        const size_t spec_index =
+            phase_indices[merged ? phase_local : 0];
+        const ChunkSpec& spec = specs[spec_index];
         Wave& out_wave = train.train.waves[wave];
         out_wave.groups.resize(cmd::kGroups);
-        for (size_t g = 0; g < active_col_tiles.size(); ++g) {
+        for (size_t g = 0; g < active.size(); ++g) {
           const size_t object = wave * cmd::kGroups + g;
           Group& group = out_wave.groups[g];
           group.config = {object * kConfigBytes, kConfigBytes};
-          group.input = {wave * kInputBytes, kInputBytes};
+          group.input = {wave_in_chunk * kInputBytes, kInputBytes};
           group.output = {input_bytes + object * group_output_bytes,
                           group_output_bytes};
           train.config_words[object * cmd::kBcW] =
               static_cast<uint32_t>(kFormatCode);
-          train.config_words[object * cmd::kBcW + 1] = (wave == 0) ? 1 : 0;
+          train.config_words[object * cmd::kBcW + 1] =
+              (wave_in_chunk == 0) ? 1 : 0;
           train.config_words[object * cmd::kBcW + 12] =
-              (wave + 1 == waves) ? 1 : 0;
+              (wave_in_chunk + 1 == waves) ? 1 : 0;
           train.config_words[object * cmd::kBcW + 15] = 1;
-          const int32_t col_tiles = active_col_tiles[g];
+          const int32_t col_tiles = active[g];
           const int32_t objects_per_band =
               (col_tiles + cmd::kObjectTiles - 1) / cmd::kObjectTiles;
           train.config_words[object * cmd::kBcW + 2] =
@@ -251,85 +295,103 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
             train.config_words[object * cmd::kBcW + 4 + obj] =
                 static_cast<uint32_t>(tiles);
           }
+          (void)spec;
         }
       }
-
-      int64_t group_column = column_offset;
-      for (size_t g = 0; g < active_col_tiles.size(); ++g) {
-        const int32_t col_tiles = active_col_tiles[g];
-        for (size_t band = 0; band < static_cast<size_t>(cmd::kRingSlots);
-             ++band) {
-          for (size_t compute = 0;
-               compute < static_cast<size_t>(cmd::kComputes); ++compute) {
-            for (int32_t col_tile = 0; col_tile < col_tiles; ++col_tile) {
-              const int64_t column =
-                  group_column +
-                  static_cast<int64_t>(
-                      (band * cmd::kComputes + compute) * col_tiles +
-                      col_tile) *
-                      kTileCols;
-              WeightSource source;
-              source.data = static_cast<const uint8_t*>(weight->data) +
-                            column * static_cast<size_t>(weight->nb[1]);
-              source.stride = weight->nb[1];
-              source.format = kFormatCode;
-              source.rows = static_cast<int32_t>(rows);
-              source.cols = kTileCols;
-              source.group = static_cast<int32_t>(g);
-              source.slot = static_cast<int32_t>(band);
-              source.compute = static_cast<int32_t>(compute);
-              source.col_tile = col_tile;
-              train.weights.push_back(source);
+      for (size_t pi = 0; pi < pcount; ++pi) {
+        const size_t spec_index = phase_indices[pi];
+        const ChunkSpec& spec = specs[spec_index];
+        int64_t group_column = spec.column_offset;
+        for (size_t g = 0; g < active.size(); ++g) {
+          const int32_t col_tiles = active[g];
+          for (size_t band = 0; band < static_cast<size_t>(cmd::kRingSlots);
+               ++band) {
+            for (size_t compute = 0;
+                 compute < static_cast<size_t>(cmd::kComputes); ++compute) {
+              for (int32_t col_tile = 0; col_tile < col_tiles; ++col_tile) {
+                const int64_t column =
+                    group_column +
+                    static_cast<int64_t>(
+                        (band * cmd::kComputes + compute) * col_tiles +
+                        col_tile) *
+                        kTileCols;
+                WeightSource source;
+                source.data = static_cast<const uint8_t*>(weight->data) +
+                              column * static_cast<size_t>(weight->nb[1]);
+                source.stride = weight->nb[1];
+                source.format = kFormatCode;
+                source.rows = static_cast<int32_t>(rows);
+                source.cols = kTileCols;
+                source.group = static_cast<int32_t>(g);
+                source.slot = static_cast<int32_t>(band);
+                source.compute = static_cast<int32_t>(compute);
+                source.col_tile = col_tile;
+                source.chunk = merged ? static_cast<int32_t>(spec_index) : -1;
+                train.weights.push_back(source);
+              }
             }
           }
+          group_column += static_cast<int64_t>(group_unit_cols) * col_tiles;
         }
-        group_column +=
-            static_cast<int64_t>(group_unit_cols) * col_tiles;
       }
-      const size_t wide_out_bytes =
-          static_cast<size_t>(cmd::kOutW) * 4;
+      const size_t wide_out_bytes = static_cast<size_t>(cmd::kOutW) * 4;
       constexpr size_t kTileOutBytes = 128;
-      const size_t final_wave = waves - 1;
-      int64_t out_column = column_offset;
-      for (size_t g = 0; g < active_col_tiles.size(); ++g) {
-        const int32_t col_tiles = active_col_tiles[g];
-        const size_t object = final_wave * cmd::kGroups + g;
-        const size_t group_io_base =
-            input_bytes + object * group_output_bytes;
-        train.train.output_spans.push_back(
-            Span{group_io_base, group_output_bytes});
-        for (int32_t band = 0; band < cmd::kRingSlots; ++band) {
-          for (int32_t compute = 0; compute < cmd::kComputes; ++compute) {
-            const size_t wide_base =
-                (static_cast<size_t>(band * cmd::kComputes + compute)) *
-                wide_out_bytes;
-            for (int32_t col_tile = 0; col_tile < col_tiles; ++col_tile) {
-              const int64_t column =
-                  out_column +
-                  static_cast<int64_t>((band * cmd::kComputes + compute) *
-                                           col_tiles +
-                                       col_tile) *
-                      kTileCols;
-              PlannedOutput out;
-              out.node_index = node_index;
-              out.group = static_cast<int32_t>(g);
-              out.band = band;
-              out.compute = compute;
-              out.col_tile = col_tile;
-              out.io_offset = group_io_base + wide_base +
-                              static_cast<size_t>(col_tile) * kTileOutBytes;
-              out.column_offset = column;
-              train.outputs.push_back(out);
+      for (size_t pi = 0; pi < pcount; ++pi) {
+        const size_t spec_index = phase_indices[pi];
+        const ChunkSpec& spec = specs[spec_index];
+        const size_t final_wave =
+            merged ? pi * waves + (waves - 1) : (waves - 1);
+        int64_t out_column = spec.column_offset;
+        for (size_t g = 0; g < active.size(); ++g) {
+          const int32_t col_tiles = active[g];
+          const size_t object = final_wave * cmd::kGroups + g;
+          const size_t group_io_base =
+              input_bytes + object * group_output_bytes;
+          train.train.output_spans.push_back(
+              Span{group_io_base, group_output_bytes});
+          for (int32_t band = 0; band < cmd::kRingSlots; ++band) {
+            for (int32_t compute = 0; compute < cmd::kComputes; ++compute) {
+              const size_t wide_base =
+                  static_cast<size_t>(band * cmd::kComputes + compute) *
+                  wide_out_bytes;
+              for (int32_t col_tile = 0; col_tile < col_tiles; ++col_tile) {
+                const int64_t column =
+                    out_column +
+                    static_cast<int64_t>(
+                        (band * cmd::kComputes + compute) * col_tiles +
+                        col_tile) *
+                        kTileCols;
+                PlannedOutput out;
+                out.node_index = node_index;
+                out.group = static_cast<int32_t>(g);
+                out.band = band;
+                out.compute = compute;
+                out.col_tile = col_tile;
+                out.io_offset = group_io_base + wide_base +
+                                static_cast<size_t>(col_tile) * kTileOutBytes;
+                out.column_offset = column;
+                train.outputs.push_back(out);
+              }
             }
           }
+          out_column += static_cast<int64_t>(group_unit_cols) * col_tiles;
         }
-        out_column +=
-            static_cast<int64_t>(group_unit_cols) * col_tiles;
       }
       train.io_bytes = input_bytes + output_bytes;
-      planned.trains.push_back(std::move(train));
+      return train;
+    };
+
+    if (same_shape && phase_count > 1) {
+      std::vector<size_t> all_phases(phase_count);
+      for (size_t i = 0; i < phase_count; ++i) all_phases[i] = i;
+      planned.trains.push_back(build_phases(all_phases, true));
+    } else {
+      for (size_t c = 0; c < phase_count; ++c) {
+        planned.trains.push_back(build_phases({c}, false));
+      }
     }
   }
+
   // Pack compatible single-chunk nodes that share the same activation into
   // one train with disjoint group sets. This is a conservative first step
   // toward planner.py's multi-op waves.
