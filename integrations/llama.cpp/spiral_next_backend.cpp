@@ -266,15 +266,16 @@ bool optimize(Cache& cache, ggml_cgraph* cgraph) {
 
 namespace {
 
-bool run_cpu_node(ggml_backend* cpu, ggml_cgraph* cgraph, int32_t node) {
-  if (cpu == nullptr) return false;
-  ggml_cgraph one{};
-  one.n_nodes = 1;
-  one.nodes = cgraph->nodes + node;
-  one.use_counts = cgraph->use_counts;
-  one.visited_hash_set = cgraph->visited_hash_set;
-  one.order = cgraph->order;
-  return ggml_backend_graph_compute(cpu, &one) == GGML_STATUS_SUCCESS;
+bool run_cpu_range(ggml_backend* cpu, ggml_cgraph* cgraph, int32_t node,
+                   int32_t count) {
+  if (cpu == nullptr || count <= 0) return false;
+  ggml_cgraph sub{};
+  sub.n_nodes = count;
+  sub.nodes = cgraph->nodes + node;
+  sub.use_counts = cgraph->use_counts;
+  sub.visited_hash_set = cgraph->visited_hash_set;
+  sub.order = cgraph->order;
+  return ggml_backend_graph_compute(cpu, &sub) == GGML_STATUS_SUCCESS;
 }
 
 bool execute_entry(Cache& cache, Entry& entry, const ggml_tensor* node) {
@@ -319,37 +320,64 @@ bool execute_entry(Cache& cache, Entry& entry, const ggml_tensor* node) {
   const int32_t max_col_tiles = spiral::next::cmd::kColTiles;
   std::vector<uint16_t> result(static_cast<size_t>(kVecs * cols), 0);
 
-  for (Chunk& chunk : entry.chunks) {
-    const auto& waves = chunk.planned.train.waves;
-    for (size_t wave = 0; wave < waves.size(); ++wave) {
-      Span input{};
-      for (const Group& group : waves[wave].groups) {
-        if (group.input.bytes != 0) {
-          input = group.input;
-          break;
-        }
+  // Pack the activation rows once per graph node and reuse the packed K
+  // steps across every column chunk.
+  const auto& first_waves = entry.chunks[0].planned.train.waves;
+  if (first_waves.empty()) return false;
+  std::vector<Span> wave_inputs(first_waves.size());
+  size_t wave_input_bytes = 0;
+  for (size_t wave = 0; wave < first_waves.size(); ++wave) {
+    for (const Group& group : first_waves[wave].groups) {
+      if (group.input.bytes != 0) {
+        wave_inputs[wave] = group.input;
+        if (wave_input_bytes == 0) wave_input_bytes = group.input.bytes;
+        break;
       }
-      if (input.bytes == 0) continue;
-      const size_t step_rows = input.bytes / (4 * 2);
-      if (input.offset + input.bytes > chunk.io.size() ||
-          (wave + 1) * step_rows > static_cast<size_t>(rows)) {
-        return false;
-      }
-      pack_inputs(activation.data(), 4, static_cast<size_t>(rows),
-                  wave * step_rows, step_rows,
-                  reinterpret_cast<uint16_t*>(chunk.io.data() + input.offset));
     }
+  }
+  if (wave_input_bytes == 0 || wave_input_bytes % (kVecs * 2) != 0) {
+    return false;
+  }
+  const size_t step_rows = wave_input_bytes / (kVecs * 2);
+  if (first_waves.size() * step_rows > static_cast<size_t>(rows)) return false;
+  std::vector<uint8_t> packed_steps(first_waves.size() * wave_input_bytes, 0);
+  for (size_t wave = 0; wave < first_waves.size(); ++wave) {
+    if (wave_inputs[wave].bytes != 0 &&
+        wave_inputs[wave].bytes != wave_input_bytes) {
+      return false;
+    }
+    pack_inputs(activation.data(), kVecs, static_cast<size_t>(rows),
+                wave * step_rows, step_rows,
+                reinterpret_cast<uint16_t*>(
+                    packed_steps.data() + wave * wave_input_bytes));
+  }
 
+  std::vector<TrainTicket> tickets;
+  tickets.reserve(entry.chunks.size());
+  for (Chunk& chunk : entry.chunks) {
+    if (chunk.planned.train.waves.size() != first_waves.size()) return false;
+    for (size_t wave = 0; wave < first_waves.size(); ++wave) {
+      const Span input = wave_inputs[wave];
+      if (input.bytes == 0) continue;
+      if (input.offset + input.bytes > chunk.io.size()) return false;
+      std::memcpy(chunk.io.data() + input.offset,
+                  packed_steps.data() + wave * wave_input_bytes,
+                  input.bytes);
+    }
     HostBuffers buffers;
     buffers.configs = chunk.planned.config_words.data();
     buffers.configs_bytes =
         chunk.planned.config_words.size() * sizeof(uint32_t);
     buffers.io = chunk.io.data();
     buffers.io_bytes = chunk.io.size();
-    auto ticket = cache.runner->submit(chunk.planned.train, *chunk.weights,
-                                       buffers);
-    cache.runner->wait(ticket);
+    tickets.push_back(cache.runner->submit(chunk.planned.train, *chunk.weights,
+                                           buffers));
+  }
+  for (size_t index = 0; index < entry.chunks.size(); ++index) {
+    Chunk& chunk = entry.chunks[index];
+    cache.runner->wait(tickets[index]);
 
+    const auto& waves = chunk.planned.train.waves;
     const Wave& final_wave = waves.back();
     int64_t group_column = chunk.planned.column_offset;
     for (size_t g = 0; g < final_wave.groups.size(); ++g) {
@@ -423,7 +451,15 @@ ComputeStatus compute(Cache& cache, ggml_cgraph* cgraph, ggml_backend* cpu) {
   }
   if (plan == nullptr) return ComputeStatus::none;
 
-  for (int32_t i = 0; i < cgraph->n_nodes; ++i) {
+  int32_t cpu_run_start = -1;
+  auto flush_cpu = [&](int32_t end) -> bool {
+    if (cpu_run_start < 0) return true;
+    const int32_t start = cpu_run_start;
+    cpu_run_start = -1;
+    return run_cpu_range(cpu, cgraph, start, end - start);
+  };
+  int32_t i = 0;
+  for (; i < cgraph->n_nodes; ++i) {
     ggml_tensor* node = cgraph->nodes[i];
     uint32_t plan_id = 0;
     uint32_t entry_index = 0;
@@ -438,13 +474,15 @@ ComputeStatus compute(Cache& cache, ggml_cgraph* cgraph, ggml_backend* cpu) {
       entry_at = plan->entry_at[i];
     }
     if (entry_at >= 0) {
+      if (!flush_cpu(i)) return ComputeStatus::failed;
       if (!execute_entry(cache, plan->entries[entry_at], node)) {
         return ComputeStatus::failed;
       }
       continue;
     }
-    if (!run_cpu_node(cpu, cgraph, i)) return ComputeStatus::failed;
+    if (cpu_run_start < 0) cpu_run_start = i;
   }
+  if (!flush_cpu(cgraph->n_nodes)) return ComputeStatus::failed;
   return ComputeStatus::done;
 }
 
