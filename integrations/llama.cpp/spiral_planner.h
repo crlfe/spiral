@@ -33,6 +33,7 @@ struct PlannerOptions {
 };
 
 struct PlannedOutput {
+  int32_t node_index = -1;
   int32_t group = -1;
   int32_t band = 0;
   int32_t compute = 0;
@@ -45,6 +46,8 @@ struct PlannedOutput {
 // config buffer contents, and the IO buffer size.
 struct PlannedTrain {
   int32_t node_index = -1;
+  std::vector<int32_t> node_indices;
+  const uint8_t* input_data = nullptr;
   int64_t column_offset = 0;
   std::vector<int32_t> active_col_tiles;
   std::vector<PlannedOutput> outputs;

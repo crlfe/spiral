@@ -5,6 +5,7 @@
 #include "ggml-impl.h"
 #include "train_template.h"
 
+#include <algorithm>
 #include <stdexcept>
 
 namespace spiral::next {
@@ -20,6 +21,111 @@ constexpr size_t kOutputBytes = cmd::kOutW * 4;
 }  // namespace
 
 Planner::Planner(PlannerOptions options) : options_(options) {}
+namespace {
+
+bool can_merge_trains(const PlannedTrain& a, const PlannedTrain& b,
+                      const std::vector<int>& node_counts) {
+  if (a.node_indices.size() != 1 || b.node_indices.size() != 1) return false;
+  if (a.node_index == b.node_index) return false;
+  if (node_counts[a.node_index] != 1 || node_counts[b.node_index] != 1) {
+    return false;
+  }
+  if (a.train.waves.size() != b.train.waves.size() ||
+      a.train.waves.empty()) {
+    return false;
+  }
+  if (a.input_data == nullptr || a.input_data != b.input_data) return false;
+  if (a.active_col_tiles.size() + b.active_col_tiles.size() >
+      static_cast<size_t>(cmd::kGroups)) {
+    return false;
+  }
+  return true;
+}
+
+void merge_train(PlannedTrain& a, PlannedTrain& b) {
+  const size_t n_a = a.active_col_tiles.size();
+  const size_t n_b = b.active_col_tiles.size();
+  const size_t waves = a.train.waves.size();
+  const size_t io_shift = a.io_bytes;
+  size_t weight_shift = 0;
+  for (const Span& span : a.train.weights) {
+    if (span.bytes) {
+      weight_shift = std::max(weight_shift, span.offset + span.bytes);
+    }
+  }
+  std::vector<Span> weights(cmd::kGroups);
+  for (size_t g = 0; g < n_a; ++g) weights[g] = a.train.weights[g];
+  for (size_t g = 0; g < n_b; ++g) {
+    Span span = b.train.weights[g];
+    span.offset += weight_shift;
+    weights[n_a + g] = span;
+  }
+
+  std::vector<uint32_t> config_words(
+      waves * static_cast<size_t>(cmd::kGroups) * cmd::kBcW, 0);
+  const size_t config_bytes_per_wave =
+      static_cast<size_t>(cmd::kGroups) * cmd::kBcW;
+  for (size_t wave = 0; wave < waves; ++wave) {
+    for (size_t g = 0; g < n_a; ++g) {
+      const size_t src = (wave * cmd::kGroups + g) * cmd::kBcW;
+      const size_t dst = (wave * cmd::kGroups + g) * cmd::kBcW;
+      std::copy_n(a.config_words.data() + src, cmd::kBcW,
+                  config_words.data() + dst);
+    }
+    for (size_t g = 0; g < n_b; ++g) {
+      const size_t src = (wave * cmd::kGroups + g) * cmd::kBcW;
+      const size_t dst = (wave * cmd::kGroups + n_a + g) * cmd::kBcW;
+      std::copy_n(b.config_words.data() + src, cmd::kBcW,
+                  config_words.data() + dst);
+    }
+  }
+  (void)config_bytes_per_wave;
+  a.config_words = std::move(config_words);
+
+  for (size_t wave = 0; wave < waves; ++wave) {
+    Wave combined;
+    combined.groups.resize(cmd::kGroups);
+    for (size_t g = 0; g < n_a; ++g) {
+      Group group = a.train.waves[wave].groups[g];
+      const size_t object = wave * cmd::kGroups + g;
+      group.config = {object * static_cast<size_t>(cmd::kBcW) * 4,
+                      static_cast<size_t>(cmd::kBcW) * 4};
+      combined.groups[g] = group;
+    }
+    for (size_t g = 0; g < n_b; ++g) {
+      Group group = b.train.waves[wave].groups[g];
+      const size_t object = wave * cmd::kGroups + n_a + g;
+      group.config = {object * static_cast<size_t>(cmd::kBcW) * 4,
+                      static_cast<size_t>(cmd::kBcW) * 4};
+      group.input.offset += io_shift;
+      group.output.offset += io_shift;
+      combined.groups[n_a + g] = group;
+    }
+    a.train.waves[wave] = std::move(combined);
+  }
+  a.train.weights = std::move(weights);
+  for (PlannedOutput& out : b.outputs) {
+    out.io_offset += io_shift;
+    out.group += static_cast<int32_t>(n_a);
+    a.outputs.push_back(out);
+  }
+  for (Span span : b.train.output_spans) {
+    span.offset += io_shift;
+    a.train.output_spans.push_back(span);
+  }
+  for (WeightSource& source : b.weights) {
+    if (source.group >= 0) source.group += static_cast<int32_t>(n_a);
+    a.weights.push_back(source);
+  }
+  a.active_col_tiles.insert(a.active_col_tiles.end(),
+                            b.active_col_tiles.begin(),
+                            b.active_col_tiles.end());
+  for (int32_t node : b.node_indices) a.node_indices.push_back(node);
+  a.io_bytes += b.io_bytes;
+}
+
+}  // namespace
+
 
 PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
   PlannedGraph planned;
@@ -95,9 +201,12 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
 
       PlannedTrain train;
       train.node_index = node_index;
+      train.node_indices.push_back(node_index);
+      train.input_data = static_cast<const uint8_t*>(input->data);
       train.column_offset = column_offset;
       train.active_col_tiles = active_col_tiles;
       train.train.weights.resize(cmd::kGroups);
+      size_t weight_offset = 0;
       for (size_t g = 0; g < active_col_tiles.size(); ++g) {
         const int32_t objects_per_band =
             (active_col_tiles[g] + cmd::kObjectTiles - 1) /
@@ -105,7 +214,8 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
         const size_t group_weight_bytes =
             waves * cmd::kRingSlots * static_cast<size_t>(objects_per_band) *
             cmd::kComputes * cmd::kSpW * 4;
-        train.train.weights[g] = {g * group_weight_bytes, group_weight_bytes};
+        train.train.weights[g] = {weight_offset, group_weight_bytes};
+        weight_offset += group_weight_bytes;
       }
 
       train.config_words.assign(
@@ -201,6 +311,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
                                        col_tile) *
                       kTileCols;
               PlannedOutput out;
+              out.node_index = node_index;
               out.group = static_cast<int32_t>(g);
               out.band = band;
               out.compute = compute;
@@ -219,6 +330,27 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
       planned.trains.push_back(std::move(train));
     }
   }
+  // Pack compatible single-chunk nodes that share the same activation into
+  // one train with disjoint group sets. This is a conservative first step
+  // toward planner.py's multi-op waves.
+  std::vector<int> node_counts(static_cast<size_t>(graph.n_nodes), 0);
+  for (const PlannedTrain& train : planned.trains) {
+    if (train.node_index >= 0 &&
+        train.node_index < static_cast<int32_t>(node_counts.size())) {
+      ++node_counts[static_cast<size_t>(train.node_index)];
+    }
+  }
+  std::vector<PlannedTrain> packed;
+  packed.reserve(planned.trains.size());
+  for (PlannedTrain& train : planned.trains) {
+    if (!packed.empty() &&
+        can_merge_trains(packed.back(), train, node_counts)) {
+      merge_train(packed.back(), train);
+    } else {
+      packed.push_back(std::move(train));
+    }
+  }
+  planned.trains = std::move(packed);
   return planned;
 }
 

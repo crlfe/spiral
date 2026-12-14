@@ -31,6 +31,7 @@ struct Chunk {
 
 struct Entry {
   int32_t node_index = -1;
+  std::vector<int32_t> node_indices;
   std::vector<Chunk> chunks;
 };
 
@@ -90,6 +91,13 @@ bool decode_link(const void* extra, uint32_t& plan_id, uint32_t& entry_index) {
   if (entry == 0) return false;
   entry_index = entry - 1;
   return true;
+}
+
+bool entry_contains(const Entry& entry, int32_t node) {
+  for (int32_t candidate : entry.node_indices) {
+    if (candidate == node) return true;
+  }
+  return false;
 }
 
 void clear_links(Cache& cache, ggml_cgraph* cgraph) {
@@ -183,10 +191,11 @@ bool optimize(Cache& cache, ggml_cgraph* cgraph) {
     if (found != cache.plans.end()) {
       Plan& plan = found->second;
       for (size_t e = 0; e < plan.entries.size(); ++e) {
-        const int32_t node = plan.entries[e].node_index;
-        if (node >= 0 && node < cgraph->n_nodes) {
-          cgraph->nodes[node]->extra =
-              pack_link(plan.id, static_cast<uint32_t>(e));
+        for (int32_t node : plan.entries[e].node_indices) {
+          if (node >= 0 && node < cgraph->n_nodes) {
+            cgraph->nodes[node]->extra =
+                pack_link(plan.id, static_cast<uint32_t>(e));
+          }
         }
       }
       if (debug) {
@@ -234,13 +243,26 @@ bool optimize(Cache& cache, ggml_cgraph* cgraph) {
               nullptr) {
         continue;
       }
-      if (plan.entries.empty() ||
-          plan.entries.back().node_index != pt.node_index) {
+      const bool can_append =
+          !plan.entries.empty() &&
+          plan.entries.back().node_indices.size() == 1 &&
+          pt.node_indices.size() == 1 &&
+          plan.entries.back().node_index == pt.node_index;
+      if (!can_append) {
         if (first_only) break;
         Entry entry;
         entry.node_index = pt.node_index;
-        plan.entry_at[pt.node_index] =
+        entry.node_indices = pt.node_indices;
+        if (entry.node_indices.empty()) {
+          entry.node_indices.push_back(pt.node_index);
+        }
+        const int32_t entry_index =
             static_cast<int32_t>(plan.entries.size());
+        for (int32_t node : entry.node_indices) {
+          if (node >= 0 && node < cgraph->n_nodes) {
+            plan.entry_at[node] = entry_index;
+          }
+        }
         plan.entries.push_back(std::move(entry));
       }
       Entry& entry = plan.entries.back();
@@ -256,8 +278,12 @@ bool optimize(Cache& cache, ggml_cgraph* cgraph) {
 
     if (plan.entries.empty()) return false;
     for (size_t e = 0; e < plan.entries.size(); ++e) {
-      const int32_t node = plan.entries[e].node_index;
-      cgraph->nodes[node]->extra = pack_link(plan.id, static_cast<uint32_t>(e));
+      for (int32_t node : plan.entries[e].node_indices) {
+        if (node >= 0 && node < cgraph->n_nodes) {
+          cgraph->nodes[node]->extra =
+              pack_link(plan.id, static_cast<uint32_t>(e));
+        }
+      }
     }
     if (debug) {
       std::fprintf(stderr, "spiral next: cached %zu trains for %d nodes\n",
@@ -287,18 +313,37 @@ bool run_cpu_range(ggml_backend* cpu, ggml_cgraph* cgraph, int32_t node,
   return ggml_backend_graph_compute(cpu, &sub) == GGML_STATUS_SUCCESS;
 }
 
-bool execute_entry(Cache& cache, Entry& entry, const ggml_tensor* node) {
-  const ggml_tensor* weight = node->src[0];
-  const ggml_tensor* src1 = node->src[1];
-  if (weight == nullptr || src1 == nullptr || node->data == nullptr ||
-      cache.runner == nullptr || entry.chunks.empty()) {
+bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph) {
+  if (cache.runner == nullptr || entry.chunks.empty() ||
+      entry.node_indices.empty()) {
     return false;
   }
-  if (node->type != GGML_TYPE_F32) return false;
-  const int64_t rows = weight->ne[0];
-  const int64_t cols = weight->ne[1];
-  const int64_t total_rows = src1->ne[1];
-  if (rows <= 0 || cols <= 0 || total_rows <= 0) return false;
+  const ggml_tensor* primary = cgraph->nodes[entry.node_index];
+  const ggml_tensor* primary_src1 =
+      primary != nullptr ? primary->src[1] : nullptr;
+  if (primary_src1 == nullptr) return false;
+  const int64_t rows = primary->src[0] != nullptr ? primary->src[0]->ne[0] : 0;
+  const int64_t total_rows = primary_src1->ne[1];
+  if (rows <= 0 || total_rows <= 0) return false;
+
+  std::vector<const ggml_tensor*> output_nodes;
+  std::vector<std::vector<uint16_t>> results;
+  output_nodes.reserve(entry.node_indices.size());
+  results.reserve(entry.node_indices.size());
+  for (int32_t node_index : entry.node_indices) {
+    if (node_index < 0 || node_index >= cgraph->n_nodes) return false;
+    const ggml_tensor* node = cgraph->nodes[node_index];
+    if (node == nullptr || node->src[0] == nullptr ||
+        node->src[1] == nullptr || node->data == nullptr ||
+        node->type != GGML_TYPE_F32) {
+      return false;
+    }
+    if (node->src[0]->ne[0] != rows || node->src[1]->data != primary_src1->data) {
+      return false;
+    }
+    output_nodes.push_back(node);
+    results.emplace_back(static_cast<size_t>(4 * node->src[0]->ne[1]), 0);
+  }
 
   constexpr size_t kVecs = 4;
   constexpr size_t kBandCols = 16;
@@ -310,15 +355,14 @@ bool execute_entry(Cache& cache, Entry& entry, const ggml_tensor* node) {
 
   const auto& first_waves = entry.chunks[0].planned.train.waves;
   if (first_waves.empty()) return false;
-  std::vector<Span> wave_inputs(first_waves.size());
+  std::vector<std::vector<Span>> wave_input_spans(first_waves.size());
   size_t wave_input_bytes = 0;
   for (size_t wave = 0; wave < first_waves.size(); ++wave) {
     for (const Group& group : first_waves[wave].groups) {
-      if (group.input.bytes != 0) {
-        wave_inputs[wave] = group.input;
-        if (wave_input_bytes == 0) wave_input_bytes = group.input.bytes;
-        break;
-      }
+      if (group.input.bytes == 0) continue;
+      if (wave_input_bytes == 0) wave_input_bytes = group.input.bytes;
+      if (group.input.bytes != wave_input_bytes) return false;
+      wave_input_spans[wave].push_back(group.input);
     }
   }
   if (wave_input_bytes == 0 || wave_input_bytes % (kVecs * 2) != 0) {
@@ -329,7 +373,6 @@ bool execute_entry(Cache& cache, Entry& entry, const ggml_tensor* node) {
 
   std::vector<uint16_t> activation(static_cast<size_t>(kVecs * rows), 0);
   std::vector<uint8_t> packed_steps(first_waves.size() * wave_input_bytes, 0);
-  std::vector<uint16_t> result(static_cast<size_t>(kVecs * cols), 0);
   std::vector<TrainTicket> tickets;
   tickets.reserve(entry.chunks.size());
 
@@ -337,21 +380,21 @@ bool execute_entry(Cache& cache, Entry& entry, const ggml_tensor* node) {
     const int64_t input_rows =
         std::min<int64_t>(static_cast<int64_t>(kVecs), total_rows - row_base);
     std::fill(activation.begin(), activation.end(), 0);
-    if (src1->type == GGML_TYPE_F32) {
-      const auto* base = static_cast<const uint8_t*>(src1->data);
+    if (primary_src1->type == GGML_TYPE_F32) {
+      const auto* base = static_cast<const uint8_t*>(primary_src1->data);
       for (int64_t r = 0; r < input_rows; ++r) {
         const auto* row = reinterpret_cast<const float*>(
-            base + (row_base + r) * src1->nb[1]);
+            base + (row_base + r) * primary_src1->nb[1]);
         ggml_fp32_to_bf16_row_ref(
             row,
             reinterpret_cast<ggml_bf16_t*>(activation.data() + r * rows),
             rows);
       }
-    } else if (src1->type == GGML_TYPE_BF16) {
-      const auto* base = static_cast<const uint8_t*>(src1->data);
+    } else if (primary_src1->type == GGML_TYPE_BF16) {
+      const auto* base = static_cast<const uint8_t*>(primary_src1->data);
       for (int64_t r = 0; r < input_rows; ++r) {
         std::memcpy(activation.data() + r * rows,
-                    base + (row_base + r) * src1->nb[1],
+                    base + (row_base + r) * primary_src1->nb[1],
                     static_cast<size_t>(rows) * 2);
       }
     } else {
@@ -359,10 +402,6 @@ bool execute_entry(Cache& cache, Entry& entry, const ggml_tensor* node) {
     }
 
     for (size_t wave = 0; wave < first_waves.size(); ++wave) {
-      if (wave_inputs[wave].bytes != 0 &&
-          wave_inputs[wave].bytes != wave_input_bytes) {
-        return false;
-      }
       pack_inputs(activation.data(), kVecs, static_cast<size_t>(rows),
                   wave * step_rows, step_rows,
                   reinterpret_cast<uint16_t*>(
@@ -375,12 +414,12 @@ bool execute_entry(Cache& cache, Entry& entry, const ggml_tensor* node) {
         return false;
       }
       for (size_t wave = 0; wave < first_waves.size(); ++wave) {
-        const Span input = wave_inputs[wave];
-        if (input.bytes == 0) continue;
-        if (input.offset + input.bytes > chunk.io.size()) return false;
-        std::memcpy(chunk.io.data() + input.offset,
-                    packed_steps.data() + wave * wave_input_bytes,
-                    input.bytes);
+        for (const Span& input : wave_input_spans[wave]) {
+          if (input.offset + input.bytes > chunk.io.size()) return false;
+          std::memcpy(chunk.io.data() + input.offset,
+                      packed_steps.data() + wave * wave_input_bytes,
+                      input.bytes);
+        }
       }
       HostBuffers buffers;
       buffers.configs = chunk.planned.config_words.data();
@@ -392,34 +431,48 @@ bool execute_entry(Cache& cache, Entry& entry, const ggml_tensor* node) {
                                              *chunk.weights, buffers));
     }
 
-    std::fill(result.begin(), result.end(), 0);
+    for (auto& result : results) {
+      std::fill(result.begin(), result.end(), 0);
+    }
     for (size_t index = 0; index < entry.chunks.size(); ++index) {
       Chunk& chunk = entry.chunks[index];
       cache.runner->wait(tickets[index]);
       for (const PlannedOutput& out : chunk.planned.outputs) {
+        size_t pos = output_nodes.size();
+        for (size_t p = 0; p < output_nodes.size(); ++p) {
+          if (entry.node_indices[p] == out.node_index) {
+            pos = p;
+            break;
+          }
+        }
+        if (pos == output_nodes.size()) return false;
+        const int64_t cols = output_nodes[pos]->src[0]->ne[1];
         if (out.io_offset + kTileOutBytes > chunk.io.size()) return false;
         if (out.column_offset < 0 || out.band < 0 || out.compute < 0 ||
             out.group < 0 || out.band >= bands || out.compute >= computes ||
             out.col_tile >= max_col_tiles ||
-            out.column_offset + static_cast<int64_t>(kBandCols) >
-                static_cast<int64_t>(cols)) {
+            out.column_offset + static_cast<int64_t>(kBandCols) > cols) {
           return false;
         }
         const auto* tile = reinterpret_cast<const uint16_t*>(
             chunk.io.data() + out.io_offset);
-        unpack_band_tile(tile, kVecs, kBandCols, result.data(),
+        unpack_band_tile(tile, kVecs, kBandCols, results[pos].data(),
                          static_cast<size_t>(cols),
                          static_cast<size_t>(out.column_offset));
       }
     }
 
-    auto* dst_base = static_cast<uint8_t*>(node->data);
-    for (int64_t r = 0; r < input_rows; ++r) {
-      auto* dst =
-          reinterpret_cast<float*>(dst_base + (row_base + r) * node->nb[1]);
-      ggml_bf16_to_fp32_row(
-          reinterpret_cast<const ggml_bf16_t*>(result.data() + r * cols), dst,
-          cols);
+    for (size_t p = 0; p < output_nodes.size(); ++p) {
+      const ggml_tensor* node = output_nodes[p];
+      const int64_t cols = node->src[0]->ne[1];
+      auto* dst_base = static_cast<uint8_t*>(node->data);
+      for (int64_t r = 0; r < input_rows; ++r) {
+        auto* dst =
+            reinterpret_cast<float*>(dst_base + (row_base + r) * node->nb[1]);
+        ggml_bf16_to_fp32_row(
+            reinterpret_cast<const ggml_bf16_t*>(results[p].data() + r * cols),
+            dst, cols);
+      }
     }
   }
   return true;
@@ -464,16 +517,24 @@ ComputeStatus compute(Cache& cache, ggml_cgraph* cgraph, ggml_backend* cpu) {
     bool planned = decode_link(node->extra, plan_id, entry_index) &&
                    plan_id == plan->id &&
                    entry_index < plan->entries.size() &&
-                   plan->entries[entry_index].node_index == i;
+                   entry_contains(plan->entries[entry_index], i);
     int32_t entry_at = -1;
     if (planned) {
       entry_at = static_cast<int32_t>(entry_index);
     } else if (i < static_cast<int32_t>(plan->entry_at.size())) {
-      entry_at = plan->entry_at[i];
+      const int32_t candidate = plan->entry_at[i];
+      if (candidate >= 0 &&
+          entry_contains(plan->entries[candidate], i)) {
+        entry_at = candidate;
+      }
     }
     if (entry_at >= 0) {
+      if (plan->entries[entry_at].node_index != i) {
+        // Packed with an earlier node in the same entry; already executed.
+        continue;
+      }
       if (!flush_cpu(i)) return ComputeStatus::failed;
-      if (!execute_entry(cache, plan->entries[entry_at], node)) {
+      if (!execute_entry(cache, plan->entries[entry_at], cgraph)) {
         return ComputeStatus::failed;
       }
       continue;
