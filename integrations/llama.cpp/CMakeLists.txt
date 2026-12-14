@@ -104,3 +104,27 @@ if (GGML_SPIRAL_SMOKE)
                                "${SPIRAL_XCLBIN}"
                                "$<TARGET_FILE_DIR:spiral-smoke>/aie.xclbin")
 endif()
+
+option(GGML_SPIRAL_NEXT "ggml: build the next-design runner backend path" OFF)
+
+if (GGML_SPIRAL_NEXT)
+    set(SPIRAL_NEXT_HOST_DIR "${_spiral_here}/../../src/next/host" CACHE PATH
+        "Directory containing src/next/host")
+    set(SPIRAL_NEXT_BUILD_DIR "${_spiral_here}/../../tests/next/host/build/smoke/template"
+        CACHE PATH "Directory containing next train_template.h")
+    if (NOT EXISTS "${SPIRAL_NEXT_BUILD_DIR}/train_template.h")
+        message(FATAL_ERROR
+                "Spiral next: build the Q4_0 template first, or set "
+                "SPIRAL_NEXT_BUILD_DIR to a directory containing train_template.h")
+    endif()
+    target_sources(ggml-spiral PRIVATE
+                   spiral_next_backend.cpp
+                   spiral_planner.cpp
+                   "${SPIRAL_NEXT_HOST_DIR}/runner.cc")
+    target_compile_definitions(ggml-spiral PRIVATE SPIRAL_NEXT_ENABLED)
+    target_include_directories(ggml-spiral PRIVATE
+                               "${SPIRAL_NEXT_HOST_DIR}"
+                               "${SPIRAL_NEXT_HOST_DIR}/../.."
+                               "${SPIRAL_NEXT_BUILD_DIR}"
+                               "${_spiral_here}")
+endif()

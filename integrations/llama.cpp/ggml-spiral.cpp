@@ -6,6 +6,10 @@
 #include "design_meta.h"
 #include "program.h"
 
+#ifdef SPIRAL_NEXT_ENABLED
+#include "spiral_next_backend.h"
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -242,6 +246,9 @@ struct ggml_backend_spiral {
     std::vector<spiral_weight_chain> weight_chains;
     std::vector<spiral_ffn_chain> ffn_chains;
     std::unordered_map<uint64_t, spiral_graph_plan> plans;
+#ifdef SPIRAL_NEXT_ENABLED
+    std::shared_ptr<spiral::next::backend::Cache> next_cache;
+#endif
 
     bool profile = false;
     bool profile_graph = false;
@@ -2663,11 +2670,44 @@ void spiral_backend_graph_optimize(
     ggml_backend_t backend, ggml_cgraph * cgraph,
     ggml_backend_graph_optimize_params * params) {
     (void) params;
+#ifdef SPIRAL_NEXT_ENABLED
+    if (std::getenv("SPIRAL_NEXT") != nullptr) {
+        auto * self = static_cast<ggml_backend_spiral *>(backend->context);
+        if (self != nullptr) {
+            if (!self->next_cache) {
+                const char * xclbin = std::getenv("SPIRAL_NEXT_XCLBIN");
+                if (xclbin != nullptr && xclbin[0] != '\0') {
+                    self->next_cache =
+                        spiral::next::backend::create(xclbin);
+                    if (self->next_cache) {
+                        GGML_LOG_INFO("spiral next: loaded %s\n", xclbin);
+                    }
+                }
+            }
+            if (self->next_cache &&
+                spiral::next::backend::optimize(*self->next_cache, cgraph)) {
+                return;
+            }
+        }
+    }
+#endif
     spiral_plan_graph(backend, cgraph);
 }
 
 enum ggml_status spiral_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     auto * self = static_cast<ggml_backend_spiral *>(backend->context);
+#ifdef SPIRAL_NEXT_ENABLED
+    if (self->next_cache != nullptr && std::getenv("SPIRAL_NEXT") != nullptr) {
+        const auto status = spiral::next::backend::compute(
+            *self->next_cache, cgraph, self->cpu);
+        if (status == spiral::next::backend::ComputeStatus::done) {
+            return GGML_STATUS_SUCCESS;
+        }
+        if (status == spiral::next::backend::ComputeStatus::failed) {
+            return GGML_STATUS_FAILED;
+        }
+    }
+#endif
     const spiral_graph_plan * graph_plan = nullptr;
     if (std::getenv("SPIRAL_PLAN") != nullptr) {
         auto it = self->plans.find(spiral_graph_key(cgraph));
