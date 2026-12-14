@@ -377,14 +377,20 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph) {
   if (wave_input_bytes == 0 || wave_input_bytes % (kVecs * 2) != 0) {
     return false;
   }
-  const size_t step_rows = wave_input_bytes / (kVecs * 2);
-  if (rows % static_cast<int64_t>(step_rows) != 0) return false;
+  size_t step_rows = wave_input_bytes / (kVecs * 2);
+  if (spiral::next::cmd::kFormatCode == 0) {
+    step_rows = primary->src[0]->type == GGML_TYPE_Q4_0 ? 64 : 256;
+  }
+  const size_t step_bytes = step_rows * kVecs * 2;
+  if (step_bytes > wave_input_bytes || rows % static_cast<int64_t>(step_rows) != 0) {
+    return false;
+  }
   const size_t k_waves = static_cast<size_t>(rows) / step_rows;
   if (k_waves == 0 || first_waves.size() % k_waves != 0) return false;
 
   std::vector<uint16_t> activation(static_cast<size_t>(kVecs * rows), 0);
   std::vector<uint8_t> packed_steps(
-      static_cast<size_t>(row_band_phases) * k_waves * wave_input_bytes, 0);
+      static_cast<size_t>(row_band_phases) * k_waves * step_bytes, 0);
   std::vector<TrainTicket> tickets;
   tickets.reserve(entry.chunks.size());
 
@@ -423,7 +429,7 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph) {
                     reinterpret_cast<uint16_t*>(
                         packed_steps.data() +
                         (static_cast<size_t>(phase) * k_waves + wave) *
-                            wave_input_bytes));
+                            step_bytes));
       }
     }
 
@@ -440,10 +446,11 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph) {
         const size_t packed_index = row_phase * k_waves + row_wave;
         for (const Span& input : wave_input_spans[wave]) {
           if (input.offset + input.bytes > chunk.io.size()) return false;
+          std::memset(chunk.io.data() + input.offset, 0, input.bytes);
           std::memcpy(chunk.io.data() + input.offset,
                       packed_steps.data() +
-                          packed_index * wave_input_bytes,
-                      input.bytes);
+                          packed_index * step_bytes,
+                      step_bytes);
         }
       }
       HostBuffers buffers;

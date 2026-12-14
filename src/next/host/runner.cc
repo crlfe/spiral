@@ -335,13 +335,10 @@ TrainWeights Runner::prepare(const Train& train, const WeightSource* sources,
     if (!span.bytes) continue;
     if (any_tile) {
       const size_t object_bytes = static_cast<size_t>(kSpW) * 4;
-      if (tile_bytes == 0 || object_bytes % tile_bytes != 0) {
-        throw std::runtime_error("split object is not tile aligned");
+      if (tile_bytes == 0 || object_bytes < tile_bytes) {
+        throw std::runtime_error("split object is too small for a tile");
       }
       const size_t tiles_per_object = object_bytes / tile_bytes;
-      if (tiles_per_object != static_cast<size_t>(kObjectTiles)) {
-        throw std::runtime_error("split object tile count mismatch");
-      }
       size_t group_sources = 0;
       int32_t max_col_tile = -1;
       for (size_t candidate = 0; candidate < count; ++candidate) {

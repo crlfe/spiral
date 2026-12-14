@@ -143,22 +143,31 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     const ggml_tensor* input = node->src[1];
     if (weight == nullptr || input == nullptr) continue;
     const bool format_matches =
+        (kFormatCode == 0 &&
+         (weight->type == GGML_TYPE_Q4_0 || weight->type == GGML_TYPE_Q6_K)) ||
         (kFormatCode == 2 && weight->type == GGML_TYPE_Q4_0) ||
         (kFormatCode == 14 && weight->type == GGML_TYPE_Q6_K);
     if (!format_matches ||
         (input->type != GGML_TYPE_BF16 && input->type != GGML_TYPE_F32)) {
       continue;
     }
+    const int32_t node_format =
+        weight->type == GGML_TYPE_Q4_0 ? 2 : 14;
+    const int32_t node_tile_rows =
+        (kFormatCode == 0) ? (node_format == 2 ? 64 : 256) : cmd::kTileRows;
+    const size_t node_tile_bytes = node_format == 2 ? 576 : 3392;
+    const int32_t object_tiles = static_cast<int32_t>(
+        (static_cast<size_t>(cmd::kSpW) * 4) / node_tile_bytes);
 
     const int64_t rows = weight->ne[0];
     const int64_t cols = weight->ne[1];
-    if (rows <= 0 || cols <= 0 || rows % kTileRows != 0) continue;
+    if (rows <= 0 || cols <= 0 || rows % node_tile_rows != 0) continue;
     if (cols % (static_cast<int64_t>(group_unit_cols) * min_col_tiles) != 0) {
       continue;
     }
     if (weight->nb[1] <= 0 || weight->data == nullptr) continue;
 
-    const size_t waves = static_cast<size_t>(rows / kTileRows);
+    const size_t waves = static_cast<size_t>(rows / node_tile_rows);
     const int64_t unit_cols =
         static_cast<int64_t>(group_unit_cols) * min_col_tiles;
     if (cols % unit_cols != 0) continue;
@@ -263,7 +272,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
       size_t weight_offset = 0;
       for (size_t g = 0; g < active.size(); ++g) {
         const int32_t objects_per_band =
-            (active[g] + cmd::kObjectTiles - 1) / cmd::kObjectTiles;
+            (active[g] + object_tiles - 1) / object_tiles;
         const size_t per_phase_bytes =
             waves * cmd::kRingSlots * static_cast<size_t>(objects_per_band) *
             cmd::kComputes * cmd::kSpW * 4;
@@ -295,7 +304,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
           group.output = {input_bytes + object * group_output_bytes,
                           group_output_bytes};
           train.config_words[object * cmd::kBcW] =
-              static_cast<uint32_t>(kFormatCode);
+              static_cast<uint32_t>(node_format);
           train.config_words[object * cmd::kBcW + 1] =
               (wave_in_chunk == 0) ? 1 : 0;
           train.config_words[object * cmd::kBcW + 12] =
@@ -303,15 +312,15 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
           train.config_words[object * cmd::kBcW + 15] = 1;
           const int32_t col_tiles = active[g];
           const int32_t objects_per_band =
-              (col_tiles + cmd::kObjectTiles - 1) / cmd::kObjectTiles;
+              (col_tiles + object_tiles - 1) / object_tiles;
           train.config_words[object * cmd::kBcW + 2] =
               static_cast<uint32_t>(col_tiles);
           train.config_words[object * cmd::kBcW + 3] =
               static_cast<uint32_t>(objects_per_band);
           for (int32_t obj = 0; obj < objects_per_band; ++obj) {
-            const int32_t remaining = col_tiles - obj * cmd::kObjectTiles;
+            const int32_t remaining = col_tiles - obj * object_tiles;
             const int32_t tiles =
-                std::min(cmd::kObjectTiles, remaining);
+                std::min(object_tiles, remaining);
             train.config_words[object * cmd::kBcW + 4 + obj] =
                 static_cast<uint32_t>(tiles);
           }
@@ -339,7 +348,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
                 source.data = static_cast<const uint8_t*>(weight->data) +
                               column * static_cast<size_t>(weight->nb[1]);
                 source.stride = weight->nb[1];
-                source.format = kFormatCode;
+                source.format = node_format;
                 source.rows = static_cast<int32_t>(rows);
                 source.cols = kTileCols;
                 source.group = static_cast<int32_t>(g);

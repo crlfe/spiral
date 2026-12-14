@@ -27,7 +27,7 @@ from aie.dialects import arith
 from aie.dialects._arith_enum_gen import CmpIPredicate
 from aie.helpers.taplib import TensorAccessPattern
 from aie.ir import IndexType, IntegerType
-from aie.iron.controlflow import if_, range_ as iron_range_
+from aie.iron.controlflow import else_, if_, range_ as iron_range_
 
 HERE = Path(__file__).resolve().parent
 NPU_DIR = HERE / "npu"
@@ -86,6 +86,14 @@ FORMATS = {
         "split_bytes": 3392,
         "bcast_bytes": 2048,
     },
+    "mixed": {
+        "code": 0,
+        "tile_rows": 0,
+        "source": None,
+        "headers": Q4_0_HEADERS + Q6_K_HEADERS,
+        "split_bytes": 3392,
+        "bcast_bytes": 2048,
+    },
 }
 
 
@@ -107,6 +115,8 @@ def build(
         raise ValueError("tiles_per_object must be in 1..max_col_tiles")
     if max_col_tiles % tiles_per_object != 0:
         raise ValueError("max_col_tiles must be a multiple of tiles_per_object")
+    if format == "mixed" and max_col_tiles == 1:
+        raise ValueError("mixed format requires max_col_tiles > 1")
     config = DesignConfig(
         groups=groups,
         computes_per_group=computes,
@@ -125,28 +135,65 @@ def build(
     config_words = groups * MAX_WAVES * bc_w
 
     design = Design(config)
-    kernel = iron.ExternalFunction(
-        f"{format}_tile",
-        arg_types=[
-            np.ndarray[(sp_w,), np.dtype[np.int32]],
-            np.ndarray[(bc_w,), np.dtype[np.int32]],
-            np.ndarray[(bc_w,), np.dtype[np.int32]],
-            np.ndarray[(CONFIG_LEN,), np.dtype[np.int32]],
-            np.ndarray[(bands * max_col_tiles * 64,), np.dtype[np.float32]],
-            np.int32,
-            np.int32,
-            np.int32,
-            np.ndarray[(out_w,), np.dtype[np.int32]],
-        ],
-        include_dirs=[str(SRC_ROOT)],
-        source_file=str(spec["source"]),
-    )
 
-    def compute(ctx: ComputeContext, split_receive, tile_kernel):
+    def make_kernel(name: str, source: Path):
+        return iron.ExternalFunction(
+            name,
+            arg_types=[
+                np.ndarray[(sp_w,), np.dtype[np.int32]],
+                np.ndarray[(bc_w,), np.dtype[np.int32]],
+                np.ndarray[(bc_w,), np.dtype[np.int32]],
+                np.ndarray[(CONFIG_LEN,), np.dtype[np.int32]],
+                np.ndarray[(bands * max_col_tiles * 64,), np.dtype[np.float32]],
+                np.int32,
+                np.int32,
+                np.int32,
+                np.ndarray[(out_w,), np.dtype[np.int32]],
+            ],
+            include_dirs=[str(SRC_ROOT)],
+            source_file=str(source),
+        )
+
+    if format == "mixed":
+        kernels = [
+            make_kernel("q4_0_tile", Q4_0_TILE_SOURCE),
+            make_kernel("q6_k_tile", Q6_K_TILE_SOURCE),
+        ]
+    elif format == "q4_0":
+        kernels = [make_kernel("q4_0_tile", Q4_0_TILE_SOURCE)]
+    else:
+        kernels = [make_kernel("q6_k_tile", Q6_K_TILE_SOURCE)]
+
+    def compute(ctx: ComputeContext, split_receive, kernel0, kernel1=None):
+        tile_kernel = kernel0
         config_obj = ctx.input_bcast[0]
         input_obj = ctx.input_bcast[1]
         config_obj.cons.acquire(1)
         input_obj.cons.acquire(1)
+
+        def invoke(kernel, packed, band, first, tiles, out):
+            kernel(
+                packed,
+                input_obj.buf,
+                config_obj.buf,
+                ctx.config,
+                ctx.accum,
+                band * max_col_tiles + first,
+                first,
+                tiles,
+                out,
+            )
+
+        def invoke_any(packed, band, first, tiles, out):
+            if format == "mixed":
+                fmt_value = config_obj.buf[0]
+                two = arith.constant(IntegerType.get_signless(32), 2)
+                with if_(arith.cmpi(CmpIPredicate.eq, fmt_value, two)) as branch:
+                    invoke(kernel0, packed, band, first, tiles, out)
+                with else_(branch):
+                    invoke(kernel1, packed, band, first, tiles, out)
+            else:
+                invoke(kernel0, packed, band, first, tiles, out)
 
         if max_col_tiles == 1:
             for pair in range(0, bands, 2):
@@ -157,17 +204,7 @@ def build(
                     band = pair + offset
                     out = ctx.output[band]
                     out.prod.acquire(1)
-                    tile_kernel(
-                        splits[offset],
-                        input_obj.buf,
-                        config_obj.buf,
-                        ctx.config,
-                        ctx.accum,
-                        band,
-                        0,
-                        1,
-                        out.buf,
-                    )
+                    invoke_any(splits[offset], band, 0, 1, out.buf)
                     out.cons.release(1)
                 split_receive.release(1)
                 split_receive.release(0)
@@ -187,17 +224,7 @@ def build(
                     arith.addi(objects_base, obj_index)
                 ]
                 first_col_tile = object_index * tiles_per_object
-                tile_kernel(
-                    packed,
-                    input_obj.buf,
-                    config_obj.buf,
-                    ctx.config,
-                    ctx.accum,
-                    band * max_col_tiles + first_col_tile,
-                    first_col_tile,
-                    tile_count,
-                    out.buf,
-                )
+                invoke_any(packed, band, first_col_tile, tile_count, out.buf)
 
             for band in range(bands):
                 out = ctx.output[band]
@@ -327,7 +354,7 @@ def build(
             np.ndarray[(config_words,), np.dtype[np.int32]],
         ],
         compute,
-        [kernel],
+        kernels,
     )
 
 
