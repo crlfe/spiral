@@ -1,8 +1,8 @@
 // Initial next-design train runner implementation.
 //
-// The command template comes from src/next/build.py for the fixed one-group
-// design. The runner owns the XRT device/kernel and the three train buffers:
-// configs, weights, and one combined broadcast/output buffer.
+// The command template comes from src/next/build.py for the fixed 8x4 design.
+// The runner owns the XRT device/kernel and the three train buffers: configs,
+// weights, and one combined broadcast/output buffer.
 
 #include "runner.h"
 
@@ -87,8 +87,8 @@ struct Runner::Impl {
   std::vector<uint32_t> build_command(const Train& train) const {
     using namespace spiral::next::cmd;
     if (train.waves.empty()) throw std::runtime_error("train has no waves");
-    if (train.weights.size() < kGroups) {
-      throw std::runtime_error("train has too few group weight spans");
+    if (train.weights.size() != kGroups) {
+      throw std::runtime_error("train does not have one weight span per group");
     }
 
     std::vector<uint32_t> words(kHeader, kHeader + sizeof(kHeader) / 4);
@@ -206,9 +206,16 @@ TrainTicket Runner::submit(const Train& train, const TrainWeights& weights,
     }
   }
   for (const Wave& wave : train.waves) {
+    if (wave.groups.size() != kGroups) {
+      throw std::runtime_error(
+          "wave does not have one group per physical group");
+    }
     for (const Group& group : wave.groups) {
       if (group.config.bytes) {
         throw std::runtime_error("config buffer is not in this template");
+      }
+      if (!group.input.bytes || !group.output.bytes) {
+        throw std::runtime_error("inactive groups are not in this template");
       }
       const size_t input_end = group.input.offset + group.input.bytes;
       const size_t output_end = group.output.offset + group.output.bytes;

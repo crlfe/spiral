@@ -26,7 +26,7 @@ a problem in the previous design.
 - [`../../integrations/llama.cpp/spiral_planner.h`](../../integrations/llama.cpp/spiral_planner.h):
   GGML-facing planner declaration.
 
-Build the initial one-group template and run the runner test:
+Build the 8x4 template and run the multi-wave runner test:
 
 ```sh
 source tools/env.sh

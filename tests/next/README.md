@@ -65,8 +65,8 @@ NPU attached.
   [`txn_concat`](../poc/txn_concat/README.md), with a split-fill prologue and
   patched per-wave bcast/drain blocks. `build_chunks.py` emits the chunks and
   patch table; `run.py` builds and runs the C++ driver.
-- `host/`: C++ `Runner` test against a hand-written one-train, one-wave,
-  one-group plan. `src/next/build.py` emits the one-group command template and
+- `host/`: C++ `Runner` test against a hand-written one-train, three-wave,
+  eight-group plan. `src/next/build.py` emits the 8x4 command template and
   xclbin; `run.py` builds and runs `runner_test`.
 
 ## Examples

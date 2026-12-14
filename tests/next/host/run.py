@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the one-group template, compile the runner test, and run it."""
+"""Build the 8x4 template, compile the runner test, and run it."""
 
 from __future__ import annotations
 

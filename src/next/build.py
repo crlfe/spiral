@@ -1,10 +1,10 @@
 """Build the fixed next design and emit its command template.
 
-The current template is the first production-shaped target: one group, one
-wave, one compute tile, with runtime-patched split, broadcast and output
-addresses. It is what ``src/next/host/runner.cc`` consumes. The eventual
-production design will use the same generator boundary with the full group
-and wave layout.
+The current template is the full fixed topology: eight groups, four computes
+per group, with runtime-patched split, broadcast and output addresses. It is
+what ``src/next/host/runner.cc`` consumes. The compute program is still the
+``train_add`` probe and the buffers are probe-sized until the Q4_0/Q6_K kernels
+are brought over.
 
 Outputs, under ``--out`` (default ``src/next/build``):
 
@@ -46,19 +46,20 @@ from design import (  # noqa: E402
 )
 
 CONFIG = DesignConfig(
-    groups=1,
-    computes_per_group=1,
+    groups=8,
+    computes_per_group=4,
     input_bcast_bytes=64,
     input_split_bytes=64,
     output_bytes=64,
 )
 GROUPS = CONFIG.groups
+COMPUTES = CONFIG.computes_per_group
 MAX_WAVES = 1
 BC_W = CONFIG.input_bcast_words
 SP_W = CONFIG.input_split_words
 OUT_W = CONFIG.output_words
-BUF_WORDS = GROUPS * (MAX_WAVES + 1) * BC_W
-SPLIT_WORDS = GROUPS * MAX_WAVES * SP_W
+BUF_WORDS = GROUPS * COMPUTES * OUT_W
+SPLIT_WORDS = GROUPS * MAX_WAVES * COMPUTES * SP_W
 
 
 def build():
@@ -97,26 +98,43 @@ extern "C" void train_add(
 
     def control(ctx: ControlContext, buf, split):
         split_task = iron.TaskGroup()
-        ctx.groups[0].input_split.fill(
-            split,
-            tap=TensorAccessPattern([SPLIT_WORDS], 0, [SP_W], [1]),
-            group=split_task,
-            wait=True,
-        )
+        for g in range(GROUPS):
+            ctx.groups[g].input_split.fill(
+                split,
+                tap=TensorAccessPattern(
+                    [SPLIT_WORDS],
+                    g * COMPUTES * SP_W,
+                    [COMPUTES * SP_W],
+                    [1],
+                ),
+                group=split_task,
+                wait=True,
+            )
 
         task = iron.TaskGroup()
-        ctx.groups[0].input_bcast.fill(
-            buf,
-            tap=TensorAccessPattern([BUF_WORDS], 0, [BC_W], [1]),
-            group=task,
-            wait=True,
-        )
-        ctx.groups[0].output.drain(
-            buf,
-            tap=TensorAccessPattern([BUF_WORDS], BC_W, [OUT_W], [1]),
-            group=task,
-            wait=True,
-        )
+        for g in range(GROUPS):
+            ctx.groups[g].input_bcast.fill(
+                buf,
+                tap=TensorAccessPattern(
+                    [BUF_WORDS],
+                    g * BC_W,
+                    [BC_W],
+                    [1],
+                ),
+                group=task,
+                wait=True,
+            )
+            ctx.groups[g].output.drain(
+                buf,
+                tap=TensorAccessPattern(
+                    [BUF_WORDS],
+                    g * COMPUTES * OUT_W,
+                    [COMPUTES * OUT_W],
+                    [1],
+                ),
+                group=task,
+                wait=True,
+            )
         task.finish()
         split_task.finish()
 

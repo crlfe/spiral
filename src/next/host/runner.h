@@ -6,9 +6,9 @@
 //
 // XRT stays in runner.cc, behind the pimpl.
 //
-// The initial implementation is driven by the generated one-group command
-// template; the other groups, config buffer and per-wave weight splits are
-// filled in as the production template grows.
+// The implementation consumes the generated 8x4 command template. All eight
+// groups must be active in every wave; the config buffer and production
+// compute kernels are filled in as the template grows.
 
 #include <cstddef>
 #include <cstdint>

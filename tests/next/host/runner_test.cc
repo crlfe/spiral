@@ -1,8 +1,10 @@
-// End-to-end test for the next-design Runner against the one-group template.
+// End-to-end test for the next-design Runner against the full 8x4 template.
 //
-// Builds a hand-written one-train, one-wave, one-group Plan, prepares the
-// split weights, submits and waits twice, and checks the output region.
+// Builds a hand-written multi-wave Plan with every group active, prepares the
+// split weights, submits and waits twice, and checks each group's four compute
+// outputs.
 
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -13,24 +15,67 @@
 
 namespace {
 
+constexpr size_t kGroups = 8;
+constexpr size_t kComputes = 4;
+constexpr size_t kWaves = 3;
 constexpr size_t kWords = 16;
 constexpr size_t kInBytes = kWords * sizeof(uint32_t);
-constexpr size_t kOutBytes = kWords * sizeof(uint32_t);
+constexpr size_t kOutGroupWords = kComputes * kWords;
+constexpr size_t kOutGroupBytes = kOutGroupWords * sizeof(uint32_t);
+constexpr size_t kInputWords = kWaves * kGroups * kWords;
+constexpr size_t kOutputWords = kWaves * kGroups * kOutGroupWords;
+constexpr size_t kIoWords = kInputWords + kOutputWords;
+constexpr size_t kGroupSplitWords = kWaves * kComputes * kWords;
+constexpr size_t kGroupSplitBytes = kGroupSplitWords * sizeof(uint32_t);
 
-int check_output(const uint32_t* io, uint32_t want) {
-  for (size_t i = 0; i < kWords; ++i) {
-    const uint32_t got = io[kWords + i];
-    if (got != want) {
-      std::cerr << "FAIL output[" << i << "]=" << got << " want " << want
-                << "\n";
-      return 1;
+size_t input_offset(size_t wave, size_t group) {
+  return ((wave * kGroups + group) * kWords) * sizeof(uint32_t);
+}
+
+size_t output_offset(size_t wave, size_t group) {
+  return (kInputWords + (wave * kGroups + group) * kOutGroupWords) *
+         sizeof(uint32_t);
+}
+
+uint32_t input_value(size_t wave, size_t group, size_t word) {
+  return static_cast<uint32_t>(100 + wave * 10 + group + word);
+}
+
+uint32_t split_value(size_t group, size_t wave, size_t compute, size_t word) {
+  return static_cast<uint32_t>(
+      10000 + group * 1000 + wave * 100 + compute * 10 + word);
+}
+
+int check_outputs(const uint32_t* io) {
+  for (size_t wave = 0; wave < kWaves; ++wave) {
+    for (size_t group = 0; group < kGroups; ++group) {
+      const uint32_t* out =
+          io + output_offset(wave, group) / sizeof(uint32_t);
+      for (size_t compute = 0; compute < kComputes; ++compute) {
+        for (size_t word = 0; word < kWords; ++word) {
+          const uint32_t want = input_value(wave, group, word) +
+                                split_value(group, wave, compute, word);
+          const uint32_t got = out[compute * kWords + word];
+          if (got != want) {
+            std::cerr << "FAIL w" << wave << " g" << group << " c" << compute
+                      << " word" << word << ": " << got << " want " << want
+                      << "\n";
+            return 1;
+          }
+        }
+      }
     }
   }
-  for (size_t i = 0; i < kWords; ++i) {
-    if (io[i] != 100) {
-      std::cerr << "FAIL input[" << i << "] was overwritten: " << io[i]
-                << "\n";
-      return 1;
+  for (size_t wave = 0; wave < kWaves; ++wave) {
+    for (size_t group = 0; group < kGroups; ++group) {
+      const uint32_t* in = io + input_offset(wave, group) / sizeof(uint32_t);
+      for (size_t word = 0; word < kWords; ++word) {
+        if (in[word] != input_value(wave, group, word)) {
+          std::cerr << "FAIL w" << wave << " g" << group << " input" << word
+                    << " was overwritten\n";
+          return 1;
+        }
+      }
     }
   }
   return 0;
@@ -44,45 +89,75 @@ int main(int argc, char** argv) {
     return 2;
   }
 
-  uint32_t split[kWords];
-  for (uint32_t& value : split) value = 1000;
+  std::array<uint32_t, kGroups * kGroupSplitWords> split{};
+  for (size_t group = 0; group < kGroups; ++group) {
+    for (size_t wave = 0; wave < kWaves; ++wave) {
+      for (size_t compute = 0; compute < kComputes; ++compute) {
+        for (size_t word = 0; word < kWords; ++word) {
+          const size_t at = (group * kWaves * kComputes +
+                             wave * kComputes + compute) *
+                            kWords + word;
+          split[at] = split_value(group, wave, compute, word);
+        }
+      }
+    }
+  }
 
-  spiral::next::WeightSource source;
-  source.data = reinterpret_cast<const uint8_t*>(split);
-  source.stride = static_cast<int64_t>(sizeof(split));
-  source.format = 0;
+  std::array<spiral::next::WeightSource, kGroups> sources{};
+  for (size_t group = 0; group < kGroups; ++group) {
+    sources[group].data = reinterpret_cast<const uint8_t*>(
+        split.data() + group * kGroupSplitWords);
+    sources[group].stride = static_cast<int64_t>(kGroupSplitBytes);
+    sources[group].format = 0;
+  }
 
   spiral::next::Train train;
-  train.weights.push_back({0, kInBytes});
-  spiral::next::Wave wave;
-  wave.groups.resize(1);
-  wave.groups[0].input = {0, kInBytes};
-  wave.groups[0].output = {kInBytes, kOutBytes};
-  train.waves.push_back(wave);
+  train.weights.resize(kGroups);
+  for (size_t group = 0; group < kGroups; ++group) {
+    train.weights[group] = {
+        group * kGroupSplitBytes,
+        kGroupSplitBytes,
+    };
+  }
+  train.waves.resize(kWaves);
+  for (size_t wave = 0; wave < kWaves; ++wave) {
+    train.waves[wave].groups.resize(kGroups);
+    for (size_t group = 0; group < kGroups; ++group) {
+      train.waves[wave].groups[group].input = {
+          input_offset(wave, group),
+          kInBytes,
+      };
+      train.waves[wave].groups[group].output = {
+          output_offset(wave, group),
+          kOutGroupBytes,
+      };
+    }
+  }
 
-  spiral::next::Plan plan;
-  plan.trains.push_back(train);
-
-  uint32_t io[2 * kWords];
-  for (size_t i = 0; i < kWords; ++i) {
-    io[i] = 100;
-    io[kWords + i] = 0;
+  std::array<uint32_t, kIoWords> io{};
+  for (size_t wave = 0; wave < kWaves; ++wave) {
+    for (size_t group = 0; group < kGroups; ++group) {
+      uint32_t* in = io.data() + input_offset(wave, group) / sizeof(uint32_t);
+      for (size_t word = 0; word < kWords; ++word) {
+        in[word] = input_value(wave, group, word);
+      }
+    }
   }
 
   spiral::next::HostBuffers buffers;
-  buffers.io = io;
+  buffers.io = io.data();
   buffers.io_bytes = sizeof(io);
 
   spiral::next::Runner runner(argv[1]);
   spiral::next::TrainWeights weights =
-      runner.prepare(plan.trains[0], &source, 1);
+      runner.prepare(train, sources.data(), sources.size());
 
   for (int iter = 0; iter < 2; ++iter) {
-    for (size_t i = 0; i < kWords; ++i) io[kWords + i] = 0;
-    spiral::next::TrainTicket ticket =
-        runner.submit(plan.trains[0], weights, buffers);
+    std::memset(io.data() + kInputWords, 0,
+                kOutputWords * sizeof(uint32_t));
+    spiral::next::TrainTicket ticket = runner.submit(train, weights, buffers);
     runner.wait(ticket);
-    if (const int status = check_output(io, 1100)) return status;
+    if (const int status = check_outputs(io.data())) return status;
     const spiral::next::TrainTimings& timings = ticket.timings();
     if (timings.total_us <= 0 || timings.wait_us <= 0) {
       std::cerr << "FAIL missing timings\n";
@@ -94,6 +169,6 @@ int main(int argc, char** argv) {
               << " us, total " << timings.total_us << " us\n";
   }
 
-  std::cout << "PASS: runner one-group train\n";
+  std::cout << "PASS: runner full 8x4 train\n";
   return 0;
 }
