@@ -49,6 +49,7 @@ struct Cache {
   std::unique_ptr<Runner> runner;
   std::unordered_map<uint64_t, uint32_t> key_to_id;
   std::unordered_map<uint32_t, Plan> plans;
+  std::unordered_map<uint64_t, std::shared_ptr<TrainWeights>> weights;
   uint32_t next_id = 1;
 };
 
@@ -71,15 +72,31 @@ uint64_t graph_key(const ggml_cgraph* cgraph) {
   for (int32_t i = 0; i < cgraph->n_nodes; ++i) {
     const ggml_tensor* node = cgraph->nodes[i];
     mix(static_cast<uint64_t>(node->op));
-    for (int j = 0; j < 4; ++j) mix(static_cast<uint64_t>(node->ne[j]));
     for (const char* p = node->name; p != nullptr && *p != '\0'; ++p) {
       mix(static_cast<unsigned char>(*p));
     }
-    if (node->op == GGML_OP_MUL_MAT && node->src[0] != nullptr) {
-      mix(reinterpret_cast<uintptr_t>(node->src[0]));
-      mix(reinterpret_cast<uintptr_t>(node->src[0]->data));
-      mix(weight_epoch(node->src[0]));
+    if (node->op != GGML_OP_MUL_MAT) continue;
+    const ggml_tensor* weight = node->src[0];
+    const ggml_tensor* input = node->src[1];
+    if (weight != nullptr) {
+      mix(reinterpret_cast<uintptr_t>(weight));
+      mix(reinterpret_cast<uintptr_t>(weight->data));
+      mix(weight_epoch(weight));
+      mix(static_cast<uint64_t>(weight->type));
+      mix(static_cast<uint64_t>(weight->ne[0]));
+      mix(static_cast<uint64_t>(weight->ne[1]));
+      mix(static_cast<uint64_t>(weight->nb[1]));
     }
+    if (input != nullptr) {
+      mix(static_cast<uint64_t>(input->type));
+      mix(static_cast<uint64_t>(input->ne[0]));
+      int64_t row_bands = (input->ne[1] + 3) / 4;
+      if (row_bands < 0) row_bands = 0;
+      if (row_bands > 8) row_bands = 8;
+      mix(static_cast<uint64_t>(row_bands));
+    }
+    mix(static_cast<uint64_t>(node->type));
+    mix(static_cast<uint64_t>(node->ne[0]));
   }
   return key;
 }
@@ -222,6 +239,42 @@ bool optimize(Cache& cache, ggml_cgraph* cgraph) {
   try {
     const bool opt_profile = std::getenv("SPIRAL_NEXT_PROFILE") != nullptr;
     const double opt_start = opt_profile ? opt_us() : 0.0;
+    if (cache.weights.size() > 2048) cache.weights.clear();
+    auto weight_key = [&](const PlannedTrain& pt) {
+      uint64_t h = 0xcbf29ce484222325ull;
+      auto mix = [&h](uint64_t value) {
+        h ^= value;
+        h *= 0x100000001b3ull;
+      };
+      for (const Span& span : pt.train.weights) {
+        mix(span.offset);
+        mix(span.bytes);
+      }
+      mix(pt.train.waves.size());
+      mix(pt.train.wave_k_tiles.size());
+      for (int32_t value : pt.train.wave_k_tiles) mix(value);
+      mix(pt.weights.size());
+      for (const WeightSource& source : pt.weights) {
+        mix(reinterpret_cast<uintptr_t>(source.data));
+        mix(static_cast<uint64_t>(source.stride));
+        mix(static_cast<uint64_t>(source.format));
+        mix(static_cast<uint64_t>(source.rows));
+        mix(static_cast<uint64_t>(source.cols));
+        mix(static_cast<uint64_t>(source.group));
+        mix(static_cast<uint64_t>(source.slot));
+        mix(static_cast<uint64_t>(source.compute));
+        mix(static_cast<uint64_t>(source.col_tile));
+        mix(static_cast<uint64_t>(source.chunk));
+      }
+      for (int32_t node_index : pt.node_indices) {
+        if (node_index < 0 || node_index >= cgraph->n_nodes) continue;
+        const ggml_tensor* node = cgraph->nodes[node_index];
+        if (node != nullptr && node->src[0] != nullptr) {
+          mix(weight_epoch(node->src[0]));
+        }
+      }
+      return h;
+    };
     Planner planner;
     PlannedGraph planned = planner.plan(*cgraph);
     const double plan_done = opt_profile ? opt_us() : 0.0;
@@ -287,10 +340,17 @@ bool optimize(Cache& cache, ggml_cgraph* cgraph) {
       chunk.planned = std::move(pt);
       chunk.io.assign(chunk.planned.io_bytes, 0);
       const double prep_start = opt_profile ? opt_us() : 0.0;
-      chunk.weights = std::make_shared<TrainWeights>(
-          cache.runner->prepare(chunk.planned.train,
-                                chunk.planned.weights.data(),
-                                chunk.planned.weights.size()));
+      const uint64_t wkey = weight_key(chunk.planned);
+      auto found_weights = cache.weights.find(wkey);
+      if (found_weights != cache.weights.end()) {
+        chunk.weights = found_weights->second;
+      } else {
+        chunk.weights = std::make_shared<TrainWeights>(
+            cache.runner->prepare(chunk.planned.train,
+                                  chunk.planned.weights.data(),
+                                  chunk.planned.weights.size()));
+        cache.weights.emplace(wkey, chunk.weights);
+      }
       if (opt_profile) prepare_us += opt_us() - prep_start;
       entry.chunks.push_back(std::move(chunk));
     }
