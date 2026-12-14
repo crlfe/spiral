@@ -168,8 +168,12 @@ struct Runner::Impl {
         const Span* span = nullptr;
         if (patch.kind == kConfig) {
           span = &group.config;
+        } else if (patch.kind == kAllConfig) {
+          span = &group_at(wave, 0).config;
         } else if (patch.kind == kBcast || patch.kind == kInput) {
           span = &group.input;
+        } else if (patch.kind == kAllInput) {
+          span = &group_at(wave, 0).input;
         } else if (patch.kind == kOut) {
           span = &group.output;
         } else {

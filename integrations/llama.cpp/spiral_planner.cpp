@@ -73,8 +73,14 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
       if (chunk_cols % unit_cols != 0) continue;
       const int64_t max_units_per_group = max_col_tiles / min_col_tiles;
       const int64_t total_units = chunk_cols / unit_cols;
-      const int64_t active_groups =
+      int64_t active_groups =
           (total_units + max_units_per_group - 1) / max_units_per_group;
+      if (cmd::kBroadcastAll) {
+        // The global broadcast path delivers one identical config and input
+        // to every group, so all groups must be active with equal widths.
+        active_groups = cmd::kGroups;
+        if (total_units % active_groups != 0) continue;
+      }
       if (active_groups < 1 || active_groups > cmd::kGroups) continue;
       if (total_units < active_groups || total_units > active_groups * max_units_per_group) {
         continue;

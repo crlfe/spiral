@@ -13,7 +13,7 @@ import numpy as np
 from aie.utils import txn_trace
 
 KINDS = {"split": 0, "bcast": 1, "out": 2, "all": 3, "config": 4,
-         "input": 5}
+         "input": 5, "all_config": 6, "all_input": 7}
 
 
 def op_words(ops) -> list[int]:
@@ -81,6 +81,17 @@ def patches(ops, chunk: str, kinds=None):
             else:
                 kind = "out"
                 group = ordinal - 1
+            ordinal += 1
+        elif chunk == "broadcast_all":
+            if ordinal == 0:
+                kind = "all_config"
+                group = 0
+            elif ordinal == 1:
+                kind = "all_input"
+                group = 0
+            else:
+                kind = "out"
+                group = ordinal - 2
             ordinal += 1
         else:
             raise ValueError(f"unknown chunk {chunk!r}")
@@ -153,7 +164,7 @@ def write_header(path: Path, namespace: str, table, chunks, prelude_entries,
         "",
         "enum PatchKind {",
         "  kSplit = 0, kBcast = 1, kOut = 2, kGlobal = 3,",
-        "  kConfig = 4, kInput = 5,",
+        "  kConfig = 4, kInput = 5, kAllConfig = 6, kAllInput = 7,",
         "};",
         "struct Patch {",
         "  int kind;",
@@ -177,6 +188,8 @@ def write_header(path: Path, namespace: str, table, chunks, prelude_entries,
         % table["layout"].get("format_code", 2),
         "inline constexpr int kTileRows = %d;"
         % table["layout"].get("tile_rows", 64),
+        "inline constexpr int kBroadcastAll = %d;"
+        % table["layout"].get("broadcast_all", 0),
         "inline constexpr int kMaxWaves = %d;" % table["layout"]["max_waves"],
         "inline constexpr int kBcW = %d;" % table["layout"]["bc_w"],
         "inline constexpr int kSpW = %d;" % table["layout"]["sp_w"],

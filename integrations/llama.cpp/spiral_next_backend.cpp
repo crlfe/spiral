@@ -143,6 +143,10 @@ bool supports_mul_mat(const ggml_tensor* op) {
   if (spiral::next::cmd::kObjectTiles > min_col_tiles) {
     min_col_tiles = spiral::next::cmd::kObjectTiles;
   }
+  if (spiral::next::cmd::kBroadcastAll) {
+    return cols % (group_unit * min_col_tiles *
+                   spiral::next::cmd::kGroups) == 0;
+  }
   return cols % (group_unit * min_col_tiles) == 0;
 }
 

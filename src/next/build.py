@@ -93,6 +93,7 @@ def build(
     max_col_tiles: int,
     tiles_per_object: int,
     format: str,
+    broadcast_all: bool = False,
 ):
     spec = FORMATS[format]
     if bands < 2 or bands % 2 != 0:
@@ -208,29 +209,54 @@ def build(
             )
 
         task = iron.TaskGroup()
-        for g in range(groups):
-            ctx.groups[g].input_bcast.fill(
+        if broadcast_all:
+            ctx.broadcast_all.fill(
                 config,
                 tap=TensorAccessPattern(
                     [config_words],
-                    g * bc_w,
+                    0,
                     [bc_w],
                     [1],
                 ),
                 group=task,
                 wait=True,
             )
-            ctx.groups[g].input_bcast.fill(
+            ctx.broadcast_all.fill(
                 buf,
                 tap=TensorAccessPattern(
                     [buf_words],
-                    g * bc_w,
+                    0,
                     [bc_w],
                     [1],
                 ),
                 group=task,
                 wait=True,
             )
+        else:
+            for g in range(groups):
+                ctx.groups[g].input_bcast.fill(
+                    config,
+                    tap=TensorAccessPattern(
+                        [config_words],
+                        g * bc_w,
+                        [bc_w],
+                        [1],
+                    ),
+                    group=task,
+                    wait=True,
+                )
+                ctx.groups[g].input_bcast.fill(
+                    buf,
+                    tap=TensorAccessPattern(
+                        [buf_words],
+                        g * bc_w,
+                        [bc_w],
+                        [1],
+                    ),
+                    group=task,
+                    wait=True,
+                )
+        for g in range(groups):
             ctx.groups[g].output.drain(
                 buf,
                 tap=TensorAccessPattern(
@@ -276,9 +302,11 @@ def train_tile(
     max_col_tiles: iron.CompileTime[int] = 1,
     tiles_per_object: iron.CompileTime[int] = 1,
     format: iron.CompileTime[str] = "q4_0",
+    broadcast_all: iron.CompileTime[int] = 0,
 ):
     return build(
-        groups, computes, bands, max_col_tiles, tiles_per_object, format
+        groups, computes, bands, max_col_tiles, tiles_per_object, format,
+        bool(broadcast_all)
     )
 
 
@@ -290,22 +318,26 @@ def emit(
     max_col_tiles: int,
     tiles_per_object: int,
     format: str,
+    broadcast_all: bool = False,
 ) -> None:
     spec = train_tile.specialize(
         groups=groups, computes=computes, bands=bands,
         max_col_tiles=max_col_tiles, tiles_per_object=tiles_per_object,
-        format=format
+        format=format, broadcast_all=int(broadcast_all)
     )
     xclbin, _ = spec.compile()
     words = train_tile.instructions(
         groups=groups, computes=computes, bands=bands,
         max_col_tiles=max_col_tiles, tiles_per_object=tiles_per_object,
-        format=format
+        format=format, broadcast_all=int(broadcast_all)
     )
 
     gh, gp, gw, ge = split_stream(words)
     prelude_entries = patches(gp, "prelude")
-    group_entries = patches(gw, "group", ("config", "input", "out"))
+    if broadcast_all:
+        group_entries = patches(gw, "broadcast_all")
+    else:
+        group_entries = patches(gw, "group", ("config", "input", "out"))
 
     one = assemble(gh, [gp, gw, ge], [len(gp), len(gw), len(ge)])
     if not np.array_equal(one, words):
@@ -332,6 +364,7 @@ def emit(
             "tiles_per_object": tiles_per_object,
             "format_code": FORMATS[format]["code"],
             "tile_rows": FORMATS[format]["tile_rows"],
+            "broadcast_all": int(broadcast_all),
             "max_waves": MAX_WAVES,
             "bc_w": config.input_bcast_words,
             "sp_w": config.input_split_words,
@@ -384,10 +417,12 @@ def main(argv=None) -> int:
     parser.add_argument("--bands", type=int, default=2)
     parser.add_argument("--max-col-tiles", type=int, default=1)
     parser.add_argument("--tiles-per-object", type=int, default=1)
+    parser.add_argument("--broadcast-all", action="store_true")
     parser.add_argument("--format", choices=sorted(FORMATS), default="q4_0")
     args = parser.parse_args(argv)
     emit(args.out, args.groups, args.computes, args.bands,
-         args.max_col_tiles, args.tiles_per_object, args.format)
+         args.max_col_tiles, args.tiles_per_object, args.format,
+         args.broadcast_all)
     return 0
 
 
