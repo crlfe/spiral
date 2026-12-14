@@ -32,6 +32,8 @@ def main() -> int:
             "8",
             "--tiles-per-object",
             "4",
+            "--wave-rows",
+            "1024",
             "--format",
             "q4_0",
         ],

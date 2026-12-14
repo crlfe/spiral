@@ -32,21 +32,26 @@ extern "C" void q6_k_tile(const uint8_t* packed,
                           int32_t accum_tile_base,
                           int32_t out_tile_base,
                           int32_t tile_count,
+                          int32_t k_tile_index,
+                          int32_t clear_accum,
+                          int32_t write_output,
                           bfloat16* out) {
   for (int32_t i = 0; i < kConfigWords; ++i) config_out[i] = config[i];
   if (config[0] != kFormatQ6K) return;
 
   aie::scoped_mode rounding{aie::rounding_mode::conv_even};
-  const bool write_output = (config[15] == 0) || (config[12] != 0);
+  const bfloat16* tile_inputs =
+      reinterpret_cast<const bfloat16*>(inputs) +
+      k_tile_index * kTileRows * 4;
   for (int32_t t = 0; t < tile_count; ++t) {
     float* band_accum =
         accum + (accum_tile_base + t) * kOutputsElems;
-    if (config[1] != 0) {
+    if (clear_accum != 0) {
       for (int i = 0; i < kOutputsElems; ++i) band_accum[i] = 0.0f;
     }
     spiral::quants::q6_k::unpack_mmul<kTileRows, kTileCols>(
         packed + t * kPackedTileBytes,
-        reinterpret_cast<const bfloat16*>(inputs), band_accum);
+        tile_inputs, band_accum);
     if (write_output) {
       bfloat16* tile_out = out + (out_tile_base + t) * kOutputsElems;
       for (int i = 0; i < kOutputsElems; ++i) {

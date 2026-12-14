@@ -105,6 +105,7 @@ def build(
     tiles_per_object: int,
     format: str,
     broadcast_all: bool = False,
+    wave_rows: int = 0,
 ):
     spec = FORMATS[format]
     if bands < 2 or bands % 2 != 0:
@@ -117,11 +118,21 @@ def build(
         raise ValueError("max_col_tiles must be a multiple of tiles_per_object")
     if format == "mixed" and max_col_tiles == 1:
         raise ValueError("mixed format requires max_col_tiles > 1")
+    if wave_rows <= 0:
+        wave_rows = spec["tile_rows"] if format != "mixed" else 256
+    if wave_rows % 8 != 0:
+        raise ValueError("wave_rows must be a multiple of 8")
+    if format == "q4_0" and wave_rows % 64 != 0:
+        raise ValueError("q4_0 wave_rows must be a multiple of 64")
+    if format == "q6_k" and wave_rows % 256 != 0:
+        raise ValueError("q6_k wave_rows must be a multiple of 256")
+    if format == "mixed" and wave_rows % 256 != 0:
+        raise ValueError("mixed wave_rows must be a multiple of 256")
     config = DesignConfig(
         groups=groups,
         computes_per_group=computes,
         ring_slots=bands,
-        input_bcast_bytes=spec["bcast_bytes"],
+        input_bcast_bytes=wave_rows * 8,
         input_split_bytes=spec["split_bytes"] * tiles_per_object,
         output_bytes=max_col_tiles * 128,
         accum_bytes=bands * max_col_tiles * 256,
@@ -148,6 +159,9 @@ def build(
                 np.int32,
                 np.int32,
                 np.int32,
+                np.int32,
+                np.int32,
+                np.int32,
                 np.ndarray[(out_w,), np.dtype[np.int32]],
             ],
             include_dirs=[str(SRC_ROOT)],
@@ -165,13 +179,19 @@ def build(
         kernels = [make_kernel("q6_k_tile", Q6_K_TILE_SOURCE)]
 
     def compute(ctx: ComputeContext, split_receive, kernel0, kernel1=None):
-        tile_kernel = kernel0
         config_obj = ctx.input_bcast[0]
         input_obj = ctx.input_bcast[1]
         config_obj.cons.acquire(1)
         input_obj.cons.acquire(1)
 
-        def invoke(kernel, packed, band, first, tiles, out):
+        index_ty = IndexType.get()
+        i32 = IntegerType.get_signless(32)
+        zero_i32 = arith.constant(i32, 0)
+        one_i32 = arith.constant(i32, 1)
+        two_i32 = arith.constant(i32, 2)
+
+        def invoke(kernel, packed, band, first, tiles, out,
+                   k_index, clear, write):
             kernel(
                 packed,
                 input_obj.buf,
@@ -181,21 +201,35 @@ def build(
                 band * max_col_tiles + first,
                 first,
                 tiles,
+                k_index,
+                clear,
+                write,
                 out,
             )
 
-        def invoke_any(packed, band, first, tiles, out):
+        def invoke_any(packed, band, first, tiles, out,
+                       k_index, clear, write):
             if format == "mixed":
                 fmt_value = config_obj.buf[0]
-                two = arith.constant(IntegerType.get_signless(32), 2)
+                two = arith.constant(i32, 2)
                 with if_(arith.cmpi(CmpIPredicate.eq, fmt_value, two)) as branch:
-                    invoke(kernel0, packed, band, first, tiles, out)
+                    invoke(kernel0, packed, band, first, tiles, out,
+                           k_index, clear, write)
                 with else_(branch):
-                    invoke(kernel1, packed, band, first, tiles, out)
+                    invoke(kernel1, packed, band, first, tiles, out,
+                           k_index, clear, write)
             else:
-                invoke(kernel0, packed, band, first, tiles, out)
+                invoke(kernel0, packed, band, first, tiles, out,
+                       k_index, clear, write)
 
         if max_col_tiles == 1:
+            k_zero = zero_i32
+            clear = config_obj.buf[1]
+            legacy_write = arith.select(
+                arith.cmpi(CmpIPredicate.eq, config_obj.buf[15], zero_i32),
+                one_i32,
+                config_obj.buf[12],
+            )
             for pair in range(0, bands, 2):
                 split_receive.start(0, sp_w)
                 split_receive.start(1, sp_w)
@@ -204,54 +238,87 @@ def build(
                     band = pair + offset
                     out = ctx.output[band]
                     out.prod.acquire(1)
-                    invoke_any(splits[offset], band, 0, 1, out.buf)
+                    invoke_any(splits[offset], band, 0, 1, out.buf,
+                               k_zero, clear, legacy_write)
                     out.cons.release(1)
                 split_receive.release(1)
                 split_receive.release(0)
         else:
             active_col_tiles = config_obj.buf[2]
             object_count = config_obj.buf[3]
-            index_ty = IndexType.get()
-            i32 = IntegerType.get_signless(32)
-            zero_i32 = arith.constant(i32, 0)
-            one_i32 = arith.constant(i32, 1)
-            two_i32 = arith.constant(i32, 2)
+            raw_k_tiles = config_obj.buf[13]
+            k_tiles = arith.select(
+                arith.cmpi(CmpIPredicate.sgt, raw_k_tiles, zero_i32),
+                raw_k_tiles,
+                one_i32,
+            )
+            clear_base = config_obj.buf[1]
+            write_base = config_obj.buf[12]
+            gate = config_obj.buf[15]
             objects_base = arith.constant(index_ty, 4)
 
-            def process_object(packed, band, object_index):
+            def process_object(packed, band, object_index, out,
+                               k_index, clear, write):
                 obj_index = arith.index_cast(index_ty, object_index)
                 tile_count = config_obj.buf[
                     arith.addi(objects_base, obj_index)
                 ]
                 first_col_tile = object_index * tiles_per_object
-                invoke_any(packed, band, first_col_tile, tile_count, out.buf)
+                invoke_any(packed, band, first_col_tile, tile_count, out.buf,
+                           k_index, clear, write)
 
+            last_k = arith.subi(k_tiles, one_i32)
             for band in range(bands):
                 out = ctx.output[band]
                 out.prod.acquire(1)
                 with if_(arith.cmpi(CmpIPredicate.sgt, object_count, zero_i32)):
-                    for pair in iron_range_(object_count // 2):
-                        p2 = arith.muli(arith.index_cast(i32, pair), two_i32)
-                        split_receive.start(0, sp_w)
-                        split_receive.start(1, sp_w)
-                        packed0 = split_receive.take(0)
-                        process_object(packed0, band, p2)
-                        split_receive.release(0)
-                        packed1 = split_receive.take(1)
-                        process_object(packed1, band, arith.addi(p2, one_i32))
-                        split_receive.release(1)
-                    with if_(
-                        arith.cmpi(
-                            CmpIPredicate.eq,
-                            arith.remui(object_count, two_i32),
-                            one_i32,
+                    for k_tile in iron_range_(k_tiles):
+                        k_i = arith.index_cast(i32, k_tile)
+                        clear = arith.select(
+                            arith.cmpi(CmpIPredicate.eq, k_i, zero_i32),
+                            clear_base,
+                            zero_i32,
                         )
-                    ):
-                        last = arith.subi(object_count, one_i32)
-                        split_receive.start(0, sp_w)
-                        packed = split_receive.take(0)
-                        process_object(packed, band, last)
-                        split_receive.release(0)
+                        write_gated = arith.select(
+                            arith.cmpi(CmpIPredicate.eq, k_i, last_k),
+                            write_base,
+                            zero_i32,
+                        )
+                        write = arith.select(
+                            arith.cmpi(CmpIPredicate.eq, gate, zero_i32),
+                            one_i32,
+                            write_gated,
+                        )
+                        for pair in iron_range_(object_count // 2):
+                            p2 = arith.muli(
+                                arith.index_cast(i32, pair), two_i32
+                            )
+                            split_receive.start(0, sp_w)
+                            split_receive.start(1, sp_w)
+                            packed0 = split_receive.take(0)
+                            process_object(packed0, band, p2, out,
+                                           k_i, clear, write)
+                            split_receive.release(0)
+                            packed1 = split_receive.take(1)
+                            process_object(
+                                packed1, band,
+                                arith.addi(p2, one_i32), out,
+                                k_i, clear, write,
+                            )
+                            split_receive.release(1)
+                        with if_(
+                            arith.cmpi(
+                                CmpIPredicate.eq,
+                                arith.remui(object_count, two_i32),
+                                one_i32,
+                            )
+                        ):
+                            last_obj = arith.subi(object_count, one_i32)
+                            split_receive.start(0, sp_w)
+                            packed = split_receive.take(0)
+                            process_object(packed, band, last_obj, out,
+                                           k_i, clear, write)
+                            split_receive.release(0)
                 out.cons.release(1)
         input_obj.prod.release(1)
         config_obj.prod.release(1)
@@ -378,10 +445,11 @@ def train_tile(
     tiles_per_object: iron.CompileTime[int] = 1,
     format: iron.CompileTime[str] = "q4_0",
     broadcast_all: iron.CompileTime[int] = 0,
+    wave_rows: iron.CompileTime[int] = 0,
 ):
     return build(
         groups, computes, bands, max_col_tiles, tiles_per_object, format,
-        bool(broadcast_all)
+        bool(broadcast_all), wave_rows
     )
 
 
@@ -394,17 +462,19 @@ def emit(
     tiles_per_object: int,
     format: str,
     broadcast_all: bool = False,
+    wave_rows: int = 0,
 ) -> None:
     spec = train_tile.specialize(
         groups=groups, computes=computes, bands=bands,
         max_col_tiles=max_col_tiles, tiles_per_object=tiles_per_object,
-        format=format, broadcast_all=int(broadcast_all)
+        format=format, broadcast_all=int(broadcast_all),
+        wave_rows=wave_rows
     )
     xclbin, _ = spec.compile()
     words = train_tile.instructions(
         groups=groups, computes=computes, bands=bands,
         max_col_tiles=max_col_tiles, tiles_per_object=tiles_per_object,
-        format=format, broadcast_all=int(broadcast_all)
+        format=format, broadcast_all=int(broadcast_all), wave_rows=wave_rows
     )
 
     gh, gp, gw, ge = split_stream(words)
@@ -418,11 +488,16 @@ def emit(
     if not np.array_equal(one, words):
         raise RuntimeError("train rebuild is not exact")
 
+    effective_wave_rows = wave_rows
+    if effective_wave_rows <= 0:
+        effective_wave_rows = (
+            FORMATS[format]["tile_rows"] if format != "mixed" else 256
+        )
     config = DesignConfig(
         groups=groups,
         computes_per_group=computes,
         ring_slots=bands,
-        input_bcast_bytes=FORMATS[format]["bcast_bytes"],
+        input_bcast_bytes=effective_wave_rows * 8,
         input_split_bytes=FORMATS[format]["split_bytes"] * tiles_per_object,
         output_bytes=max_col_tiles * 128,
         accum_bytes=bands * max_col_tiles * 256,
@@ -439,6 +514,7 @@ def emit(
             "tiles_per_object": tiles_per_object,
             "format_code": FORMATS[format]["code"],
             "tile_rows": FORMATS[format]["tile_rows"],
+            "wave_rows": effective_wave_rows,
             "broadcast_all": int(broadcast_all),
             "max_waves": MAX_WAVES,
             "bc_w": config.input_bcast_words,
@@ -493,11 +569,12 @@ def main(argv=None) -> int:
     parser.add_argument("--max-col-tiles", type=int, default=1)
     parser.add_argument("--tiles-per-object", type=int, default=1)
     parser.add_argument("--broadcast-all", action="store_true")
+    parser.add_argument("--wave-rows", type=int, default=0)
     parser.add_argument("--format", choices=sorted(FORMATS), default="q4_0")
     args = parser.parse_args(argv)
     emit(args.out, args.groups, args.computes, args.bands,
          args.max_col_tiles, args.tiles_per_object, args.format,
-         args.broadcast_all)
+         args.broadcast_all, args.wave_rows)
     return 0
 
 

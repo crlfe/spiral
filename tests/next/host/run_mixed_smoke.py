@@ -17,7 +17,7 @@ def main() -> int:
         sys.executable, str(ROOT / "src" / "next" / "build.py"),
         "--out", str(template), "--groups", "8", "--computes", "4",
         "--bands", "2", "--max-col-tiles", "8", "--tiles-per-object", "1",
-        "--format", "mixed",
+        "--wave-rows", "1024", "--format", "mixed",
     ], check=True)
     xclbin = (template / "xclbin.txt").read_text().strip()
     exe = BUILD / "spiral_next_mixed_smoke"

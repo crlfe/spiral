@@ -188,6 +188,8 @@ def write_header(path: Path, namespace: str, table, chunks, prelude_entries,
         % table["layout"].get("format_code", 2),
         "inline constexpr int kTileRows = %d;"
         % table["layout"].get("tile_rows", 64),
+        "inline constexpr int kWaveRows = %d;"
+        % table["layout"].get("wave_rows", table["layout"].get("tile_rows", 64)),
         "inline constexpr int kBroadcastAll = %d;"
         % table["layout"].get("broadcast_all", 0),
         "inline constexpr int kMaxWaves = %d;" % table["layout"]["max_waves"],
