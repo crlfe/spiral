@@ -1,0 +1,118 @@
+#pragma once
+
+// Train runner: the C++ counterpart of the current `spiral::Program` API, at
+// train granularity. It owns the loaded design, the BOs, command construction
+// and dispatch; callers hand it a passive Train and prepared weights.
+//
+// XRT stays in runner.cc, behind the pimpl.
+//
+// The initial implementation is driven by the generated one-group command
+// template; the other groups, config buffer and per-wave weight splits are
+// filled in as the production template grows.
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "plan.h"
+
+namespace spiral::next {
+
+// Host-side inputs for one train. The runner owns the device-side config,
+// weight and combined broadcast/output buffers; configs and io point at the
+// caller's regions that are copied into them. Prepared weights come from
+// TrainWeights.
+struct HostBuffers {
+  const void* configs = nullptr;
+  size_t configs_bytes = 0;
+  void* io = nullptr;
+  size_t io_bytes = 0;
+};
+
+// Prepared train weights: per-group weight spans, already repacked from the
+// canonical WeightSource bytes into the row-tail object layout.
+class TrainWeights {
+ public:
+  TrainWeights();
+  ~TrainWeights();
+
+  TrainWeights(TrainWeights&&) noexcept;
+  TrainWeights& operator=(TrainWeights&&) noexcept;
+  TrainWeights(const TrainWeights&) = delete;
+  TrainWeights& operator=(const TrainWeights&) = delete;
+
+ private:
+  friend class Runner;
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+struct TrainTimings {
+  double build_us = 0;    // plan scan + command patch
+  double upload_us = 0;   // host buffers/weights to the device
+  double start_us = 0;
+  double wait_us = 0;
+  double sync_us = 0;
+  double total_us = 0;
+  std::vector<double> wave_us;
+};
+
+// One train in flight. submit() returns a ticket and wait() releases it.
+class TrainTicket {
+ public:
+  TrainTicket();
+  ~TrainTicket();
+
+  TrainTicket(TrainTicket&&) noexcept;
+  TrainTicket& operator=(TrainTicket&&) noexcept;
+  TrainTicket(const TrainTicket&) = delete;
+  TrainTicket& operator=(const TrainTicket&) = delete;
+
+  const TrainTimings& timings() const;
+
+ private:
+  friend class Runner;
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+// Canonical weight bytes for one source tensor. The runner repacks these into
+// the train's weight buffer; the plan only describes the destination.
+struct WeightSource {
+  const uint8_t* data = nullptr;
+  int64_t stride = 0;           // bytes per weights column
+  int32_t format = 0;           // ggml_type, mapped by the runner
+};
+
+class Runner {
+ public:
+  // artifact is the xclbin/PDI bundle for the fixed design.
+  explicit Runner(std::string artifact);
+  ~Runner();
+
+  Runner(Runner&&) noexcept;
+  Runner& operator=(Runner&&) noexcept;
+  Runner(const Runner&) = delete;
+  Runner& operator=(const Runner&) = delete;
+
+  // Repack the canonical weight sources into this train's weight buffer. The
+  // group weight spans address the resulting stream.
+  TrainWeights prepare(const Train& train, const WeightSource* sources,
+                       size_t count);
+
+  // Start a train and return without waiting. The host config/io buffers and
+  // the prepared weights must stay valid until wait().
+  TrainTicket submit(const Train& train, const TrainWeights& weights,
+                     const HostBuffers& buffers);
+
+  // Wait for a submitted train, sync outputs, and fill the ticket's timings.
+  void wait(TrainTicket& ticket);
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace spiral::next
