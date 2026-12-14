@@ -300,28 +300,8 @@ bool execute_entry(Cache& cache, Entry& entry, const ggml_tensor* node) {
   if (node->type != GGML_TYPE_F32) return false;
   const int64_t rows = weight->ne[0];
   const int64_t cols = weight->ne[1];
-  const int64_t input_rows =
-      std::min<int64_t>(std::min<int64_t>(src1->ne[1], 4), 4);
-  if (rows <= 0 || cols <= 0 || input_rows <= 0) return false;
-
-  std::vector<uint16_t> activation(static_cast<size_t>(4 * rows), 0);
-  if (src1->type == GGML_TYPE_F32) {
-    const auto* base = static_cast<const uint8_t*>(src1->data);
-    for (int64_t r = 0; r < input_rows; ++r) {
-      const auto* row = reinterpret_cast<const float*>(base + r * src1->nb[1]);
-      ggml_fp32_to_bf16_row_ref(
-          row, reinterpret_cast<ggml_bf16_t*>(activation.data() + r * rows),
-          rows);
-    }
-  } else if (src1->type == GGML_TYPE_BF16) {
-    const auto* base = static_cast<const uint8_t*>(src1->data);
-    for (int64_t r = 0; r < input_rows; ++r) {
-      std::memcpy(activation.data() + r * rows, base + r * src1->nb[1],
-                  static_cast<size_t>(rows) * 2);
-    }
-  } else {
-    return false;
-  }
+  const int64_t total_rows = src1->ne[1];
+  if (rows <= 0 || cols <= 0 || total_rows <= 0) return false;
 
   constexpr size_t kVecs = 4;
   constexpr size_t kBandCols = 16;
@@ -330,10 +310,7 @@ bool execute_entry(Cache& cache, Entry& entry, const ggml_tensor* node) {
   const int32_t bands = spiral::next::cmd::kRingSlots;
   const int32_t computes = spiral::next::cmd::kComputes;
   const int32_t max_col_tiles = spiral::next::cmd::kColTiles;
-  std::vector<uint16_t> result(static_cast<size_t>(kVecs * cols), 0);
 
-  // Pack the activation rows once per graph node and reuse the packed K
-  // steps across every column chunk.
   const auto& first_waves = entry.chunks[0].planned.train.waves;
   if (first_waves.empty()) return false;
   std::vector<Span> wave_inputs(first_waves.size());
@@ -352,89 +329,125 @@ bool execute_entry(Cache& cache, Entry& entry, const ggml_tensor* node) {
   }
   const size_t step_rows = wave_input_bytes / (kVecs * 2);
   if (first_waves.size() * step_rows > static_cast<size_t>(rows)) return false;
-  std::vector<uint8_t> packed_steps(first_waves.size() * wave_input_bytes, 0);
-  for (size_t wave = 0; wave < first_waves.size(); ++wave) {
-    if (wave_inputs[wave].bytes != 0 &&
-        wave_inputs[wave].bytes != wave_input_bytes) {
-      return false;
-    }
-    pack_inputs(activation.data(), kVecs, static_cast<size_t>(rows),
-                wave * step_rows, step_rows,
-                reinterpret_cast<uint16_t*>(
-                    packed_steps.data() + wave * wave_input_bytes));
-  }
 
+  std::vector<uint16_t> activation(static_cast<size_t>(kVecs * rows), 0);
+  std::vector<uint8_t> packed_steps(first_waves.size() * wave_input_bytes, 0);
+  std::vector<uint16_t> result(static_cast<size_t>(kVecs * cols), 0);
   std::vector<TrainTicket> tickets;
   tickets.reserve(entry.chunks.size());
-  for (Chunk& chunk : entry.chunks) {
-    if (chunk.planned.train.waves.size() != first_waves.size()) return false;
-    for (size_t wave = 0; wave < first_waves.size(); ++wave) {
-      const Span input = wave_inputs[wave];
-      if (input.bytes == 0) continue;
-      if (input.offset + input.bytes > chunk.io.size()) return false;
-      std::memcpy(chunk.io.data() + input.offset,
-                  packed_steps.data() + wave * wave_input_bytes,
-                  input.bytes);
-    }
-    HostBuffers buffers;
-    buffers.configs = chunk.planned.config_words.data();
-    buffers.configs_bytes =
-        chunk.planned.config_words.size() * sizeof(uint32_t);
-    buffers.io = chunk.io.data();
-    buffers.io_bytes = chunk.io.size();
-    tickets.push_back(cache.runner->submit(chunk.planned.train, *chunk.weights,
-                                           buffers));
-  }
-  for (size_t index = 0; index < entry.chunks.size(); ++index) {
-    Chunk& chunk = entry.chunks[index];
-    cache.runner->wait(tickets[index]);
 
-    const auto& waves = chunk.planned.train.waves;
-    const Wave& final_wave = waves.back();
-    int64_t group_column = chunk.planned.column_offset;
-    for (size_t g = 0; g < final_wave.groups.size(); ++g) {
-      const Span output = final_wave.groups[g].output;
-      if (output.bytes == 0) continue;
-      if (g >= chunk.planned.active_col_tiles.size()) return false;
-      const int32_t col_tiles = chunk.planned.active_col_tiles[g];
-      if (col_tiles < 1 || col_tiles > max_col_tiles) return false;
-      for (int32_t band = 0; band < bands; ++band) {
-        for (int32_t compute = 0; compute < computes; ++compute) {
-          const size_t wide_offset =
-              output.offset +
-              static_cast<size_t>(band * computes + compute) * kWideOutBytes;
-          for (int32_t col_tile = 0; col_tile < col_tiles; ++col_tile) {
-            const int64_t column =
-                group_column +
-                static_cast<int64_t>((band * computes + compute) * col_tiles +
-                                     col_tile) *
-                    kBandCols;
-            if (column + static_cast<int64_t>(kBandCols) >
-                static_cast<int64_t>(cols)) {
-              return false;
+  for (int64_t row_base = 0; row_base < total_rows; row_base += kVecs) {
+    const int64_t input_rows =
+        std::min<int64_t>(static_cast<int64_t>(kVecs), total_rows - row_base);
+    std::fill(activation.begin(), activation.end(), 0);
+    if (src1->type == GGML_TYPE_F32) {
+      const auto* base = static_cast<const uint8_t*>(src1->data);
+      for (int64_t r = 0; r < input_rows; ++r) {
+        const auto* row = reinterpret_cast<const float*>(
+            base + (row_base + r) * src1->nb[1]);
+        ggml_fp32_to_bf16_row_ref(
+            row,
+            reinterpret_cast<ggml_bf16_t*>(activation.data() + r * rows),
+            rows);
+      }
+    } else if (src1->type == GGML_TYPE_BF16) {
+      const auto* base = static_cast<const uint8_t*>(src1->data);
+      for (int64_t r = 0; r < input_rows; ++r) {
+        std::memcpy(activation.data() + r * rows,
+                    base + (row_base + r) * src1->nb[1],
+                    static_cast<size_t>(rows) * 2);
+      }
+    } else {
+      return false;
+    }
+
+    for (size_t wave = 0; wave < first_waves.size(); ++wave) {
+      if (wave_inputs[wave].bytes != 0 &&
+          wave_inputs[wave].bytes != wave_input_bytes) {
+        return false;
+      }
+      pack_inputs(activation.data(), kVecs, static_cast<size_t>(rows),
+                  wave * step_rows, step_rows,
+                  reinterpret_cast<uint16_t*>(
+                      packed_steps.data() + wave * wave_input_bytes));
+    }
+
+    tickets.clear();
+    for (Chunk& chunk : entry.chunks) {
+      if (chunk.planned.train.waves.size() != first_waves.size()) {
+        return false;
+      }
+      for (size_t wave = 0; wave < first_waves.size(); ++wave) {
+        const Span input = wave_inputs[wave];
+        if (input.bytes == 0) continue;
+        if (input.offset + input.bytes > chunk.io.size()) return false;
+        std::memcpy(chunk.io.data() + input.offset,
+                    packed_steps.data() + wave * wave_input_bytes,
+                    input.bytes);
+      }
+      HostBuffers buffers;
+      buffers.configs = chunk.planned.config_words.data();
+      buffers.configs_bytes =
+          chunk.planned.config_words.size() * sizeof(uint32_t);
+      buffers.io = chunk.io.data();
+      buffers.io_bytes = chunk.io.size();
+      tickets.push_back(cache.runner->submit(chunk.planned.train,
+                                             *chunk.weights, buffers));
+    }
+
+    std::fill(result.begin(), result.end(), 0);
+    for (size_t index = 0; index < entry.chunks.size(); ++index) {
+      Chunk& chunk = entry.chunks[index];
+      cache.runner->wait(tickets[index]);
+
+      const auto& waves = chunk.planned.train.waves;
+      const Wave& final_wave = waves.back();
+      int64_t group_column = chunk.planned.column_offset;
+      for (size_t g = 0; g < final_wave.groups.size(); ++g) {
+        const Span output = final_wave.groups[g].output;
+        if (output.bytes == 0) continue;
+        if (g >= chunk.planned.active_col_tiles.size()) return false;
+        const int32_t col_tiles = chunk.planned.active_col_tiles[g];
+        if (col_tiles < 1 || col_tiles > max_col_tiles) return false;
+        for (int32_t band = 0; band < bands; ++band) {
+          for (int32_t compute = 0; compute < computes; ++compute) {
+            const size_t wide_offset =
+                output.offset +
+                static_cast<size_t>(band * computes + compute) * kWideOutBytes;
+            for (int32_t col_tile = 0; col_tile < col_tiles; ++col_tile) {
+              const int64_t column =
+                  group_column +
+                  static_cast<int64_t>(
+                      (band * computes + compute) * col_tiles + col_tile) *
+                      kBandCols;
+              if (column + static_cast<int64_t>(kBandCols) >
+                  static_cast<int64_t>(cols)) {
+                return false;
+              }
+              const size_t tile_offset =
+                  wide_offset + static_cast<size_t>(col_tile) * kTileOutBytes;
+              if (tile_offset + kTileOutBytes > chunk.io.size()) return false;
+              const auto* tile = reinterpret_cast<const uint16_t*>(
+                  chunk.io.data() + tile_offset);
+              unpack_band_tile(tile, kVecs, kBandCols, result.data(),
+                               static_cast<size_t>(cols),
+                               static_cast<size_t>(column));
             }
-            const size_t tile_offset =
-                wide_offset + static_cast<size_t>(col_tile) * kTileOutBytes;
-            if (tile_offset + kTileOutBytes > chunk.io.size()) return false;
-            const auto* tile = reinterpret_cast<const uint16_t*>(
-                chunk.io.data() + tile_offset);
-            unpack_band_tile(tile, kVecs, kBandCols, result.data(),
-                             static_cast<size_t>(cols),
-                             static_cast<size_t>(column));
           }
         }
+        group_column +=
+            static_cast<int64_t>(bands * computes * col_tiles) * kBandCols;
       }
-      group_column +=
-          static_cast<int64_t>(bands * computes * col_tiles) * kBandCols;
     }
-  }
 
-  auto* dst_base = static_cast<uint8_t*>(node->data);
-  for (int64_t r = 0; r < input_rows; ++r) {
-    auto* dst = reinterpret_cast<float*>(dst_base + r * node->nb[1]);
-    ggml_bf16_to_fp32_row(
-        reinterpret_cast<const ggml_bf16_t*>(result.data() + r * cols), dst,
-        cols);
+    auto* dst_base = static_cast<uint8_t*>(node->data);
+    for (int64_t r = 0; r < input_rows; ++r) {
+      auto* dst =
+          reinterpret_cast<float*>(dst_base + (row_base + r) * node->nb[1]);
+      ggml_bf16_to_fp32_row(
+          reinterpret_cast<const ggml_bf16_t*>(result.data() + r * cols), dst,
+          cols);
+    }
   }
   return true;
 }

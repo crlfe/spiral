@@ -24,6 +24,7 @@ def main(argv=None) -> int:
     parser.add_argument("--cols", type=int, default=512)
     parser.add_argument("--rows", type=int, default=1536)
     parser.add_argument("--format", choices=("q4_0", "q6_k"), default="q4_0")
+    parser.add_argument("--vecs", type=int, default=4)
     args = parser.parse_args(argv)
     args.out.mkdir(parents=True, exist_ok=True)
 
@@ -36,13 +37,13 @@ def main(argv=None) -> int:
     else:
         col_stride = (rows // 256) * 210
     stride = np.dtype("bfloat16")
-    _, inputs_rows = mmul.make_inputs(rows, 1, 4, 8)
+    _, inputs_rows = mmul.make_inputs(rows, 1, args.vecs, 8)
     inputs_bits = np.asarray(inputs_rows, dtype=np.float32).astype(stride).view(
         np.uint16
     )
     weights = np.zeros((cols, col_stride), dtype=np.uint8)
-    expected = np.zeros((4, cols), dtype=np.float16)
-    expected_f32 = np.zeros((4, cols), dtype=np.float32)
+    expected = np.zeros((args.vecs, cols), dtype=np.float16)
+    expected_f32 = np.zeros((args.vecs, cols), dtype=np.float32)
     for tile_index in range(cols // tile_cols):
         column = tile_index * tile_cols
         seed = 1 + tile_index
@@ -72,6 +73,9 @@ def main(argv=None) -> int:
     (args.out / "weights.bin").write_bytes(weights.tobytes())
     (args.out / "inputs.bin").write_bytes(inputs_bits.tobytes())
     (args.out / "expected.bin").write_bytes(expected_bits.tobytes())
+    (args.out / "meta.txt").write_text(
+        f"{rows} {cols} {args.vecs} {args.format}\n"
+    )
     print(f"wrote {args.out} ({rows}x{cols} {args.format} smoke fixture)")
     return 0
 

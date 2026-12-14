@@ -68,9 +68,9 @@ def main() -> int:
         ],
         check=True,
     )
-    cases = ((1536, 512), (256, 1536), (704, 512))
-    for rows, cols in cases:
-        case = BUILD / f"case_{rows}x{cols}"
+    cases = ((1536, 512, 4), (256, 1536, 4), (704, 512, 4), (256, 512, 10))
+    for rows, cols, vecs in cases:
+        case = BUILD / f"case_{rows}x{cols}v{vecs}"
         subprocess.run(
             [
                 sys.executable,
@@ -80,6 +80,8 @@ def main() -> int:
                 str(rows),
                 "--cols",
                 str(cols),
+                "--vecs",
+                str(vecs),
             ],
             check=True,
         )

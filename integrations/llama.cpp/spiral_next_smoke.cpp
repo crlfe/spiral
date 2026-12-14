@@ -21,7 +21,6 @@
 namespace {
 
 
-constexpr size_t kVecs = 4;
 
 std::vector<uint8_t> read_file(const std::string& path) {
   std::ifstream file(path, std::ios::binary | std::ios::ate);
@@ -43,30 +42,31 @@ int main(int argc, char** argv) {
   }
   const std::string case_dir = argv[1];
   const std::string xclbin = argv[2];
-  const int format = argc > 3 ? std::stoi(argv[3]) : 2;
 
   const auto weight_bytes = read_file(case_dir + "/weights.bin");
   const auto input_bytes = read_file(case_dir + "/inputs.bin");
   const auto expected_bytes = read_file(case_dir + "/expected.bin");
-  if (input_bytes.size() % (kVecs * 2) != 0) {
-    throw std::runtime_error("unexpected smoke input fixture size");
+  std::ifstream meta_in(case_dir + "/meta.txt");
+  if (!meta_in) throw std::runtime_error("cannot open meta.txt");
+  int rows = 0, cols = 0, vecs = 0;
+  std::string format_name;
+  meta_in >> rows >> cols >> vecs >> format_name;
+  if (rows <= 0 || cols <= 0 || vecs <= 0) {
+    throw std::runtime_error("invalid smoke meta");
   }
-  const int32_t kRows = static_cast<int32_t>(input_bytes.size() / (kVecs * 2));
-  if (kRows % 32 != 0) {
-    throw std::runtime_error("unexpected smoke row count");
-  }
+  const int format = format_name == "q4_0" ? 2 : 14;
+  const int32_t kRows = rows;
+  const int32_t kCols = cols;
+  const size_t kVecs = static_cast<size_t>(vecs);
   const int64_t kColumnStride =
       format == 2 ? (static_cast<int64_t>(kRows) / 32) * 18
                   : (static_cast<int64_t>(kRows) / 256) * 210;
-  if (weight_bytes.size() % static_cast<size_t>(kColumnStride) != 0) {
-    throw std::runtime_error("unexpected smoke weight fixture size");
-  }
-  const int32_t kCols = static_cast<int32_t>(
-      weight_bytes.size() / static_cast<size_t>(kColumnStride));
-  if (expected_bytes.size() != static_cast<size_t>(kVecs) * kCols * 2) {
+  if (weight_bytes.size() !=
+          static_cast<size_t>(kCols) * static_cast<size_t>(kColumnStride) ||
+      input_bytes.size() != kVecs * static_cast<size_t>(kRows) * 2 ||
+      expected_bytes.size() != kVecs * static_cast<size_t>(kCols) * 2) {
     throw std::runtime_error("unexpected smoke fixture size");
   }
-
   ggml_tensor weight{};
   weight.type =
       format == 2 ? GGML_TYPE_Q4_0 : GGML_TYPE_Q6_K;
