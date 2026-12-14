@@ -13,6 +13,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <functional>
+#include <mutex>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -67,6 +69,8 @@ struct TrainTicket::Impl {
   std::unique_ptr<xrt::run> run;
   std::shared_ptr<xrt::bo> io_bo;
   std::shared_ptr<xrt::bo> config_bo;
+  std::shared_ptr<xrt::bo> insts_bo;
+  std::function<void()> release;
   void* io_data = nullptr;
   std::vector<Span> outputs;
   TrainTimings timings;
@@ -75,10 +79,22 @@ struct TrainTicket::Impl {
 };
 
 struct Runner::Impl {
+  struct BufferSlot {
+    std::shared_ptr<xrt::bo> io;
+    std::shared_ptr<xrt::bo> config;
+    std::shared_ptr<xrt::bo> insts;
+    size_t io_bytes = 0;
+    size_t config_bytes = 0;
+    size_t insts_bytes = 0;
+    bool in_use = false;
+  };
+
   xrt::device device;
   xrt::xclbin xclbin;
   std::unique_ptr<xrt::hw_context> context;
   std::unique_ptr<xrt::kernel> kernel;
+  std::mutex pool_mutex;
+  std::vector<std::unique_ptr<BufferSlot>> slots;
 
   explicit Impl(const std::string& artifact)
       : device(0), xclbin(artifact) {
@@ -86,6 +102,46 @@ struct Runner::Impl {
     context = std::make_unique<xrt::hw_context>(device, xclbin.get_uuid());
     kernel = std::make_unique<xrt::kernel>(*context, "MLIR_AIE");
   }
+
+  static void ensure_bo(std::shared_ptr<xrt::bo>& bo, size_t& capacity,
+                        size_t bytes, xrt::bo::flags flags, int group_id,
+                        xrt::device& device) {
+    if (!bo || capacity < bytes) {
+      bo = std::make_shared<xrt::bo>(device, bytes, flags, group_id);
+      capacity = bytes;
+    }
+  }
+
+  size_t acquire_slot(size_t io_bytes, size_t config_bytes,
+                      size_t insts_bytes) {
+    std::lock_guard<std::mutex> lock(pool_mutex);
+    size_t index = slots.size();
+    for (size_t i = 0; i < slots.size(); ++i) {
+      if (!slots[i]->in_use) {
+        index = i;
+        break;
+      }
+    }
+    if (index == slots.size()) {
+      slots.push_back(std::make_unique<BufferSlot>());
+    }
+    BufferSlot& slot = *slots[index];
+    ensure_bo(slot.io, slot.io_bytes, io_bytes, xrt::bo::flags::host_only,
+              kernel->group_id(3), device);
+    ensure_bo(slot.config, slot.config_bytes, config_bytes,
+              xrt::bo::flags::host_only, kernel->group_id(5), device);
+    ensure_bo(slot.insts, slot.insts_bytes, insts_bytes,
+              xrt::bo::flags::cacheable, kernel->group_id(1), device);
+    slot.in_use = true;
+    return index;
+  }
+
+  void release_slot(size_t index) {
+    std::lock_guard<std::mutex> lock(pool_mutex);
+    if (index < slots.size()) slots[index]->in_use = false;
+  }
+
+  BufferSlot& slot(size_t index) { return *slots[index]; }
 
   std::vector<uint32_t> build_command(const Train& train) const {
     using namespace spiral::next::cmd;
@@ -149,7 +205,7 @@ const TrainTimings& TrainTicket::timings() const {
 }
 
 Runner::Runner(std::string artifact)
-    : impl_(std::make_unique<Impl>(artifact)) {}
+    : impl_(std::make_shared<Impl>(artifact)) {}
 Runner::~Runner() = default;
 Runner::Runner(Runner&&) noexcept = default;
 Runner& Runner::operator=(Runner&&) noexcept = default;
@@ -356,44 +412,42 @@ TrainTicket Runner::submit(const Train& train, const TrainWeights& weights,
   if (io_end % 4 != 0) throw std::runtime_error("io buffer not aligned");
   if (!buffers.io) throw std::runtime_error("missing io buffer");
 
+  const size_t slot_index = impl_->acquire_slot(
+      io_end, config_end, command.size() * 4);
+  Runner::Impl::BufferSlot& slot = impl_->slot(slot_index);
   const auto upload_start = Clock::now();
-  auto io_bo = std::make_shared<xrt::bo>(
-      impl_->device, io_end, xrt::bo::flags::host_only,
-      impl_->kernel->group_id(3));
-  std::memset(io_bo->map<void*>(), 0, io_end);
-  std::memcpy(io_bo->map<void*>(), buffers.io,
+  std::memset(slot.io->map<void*>(), 0, io_end);
+  std::memcpy(slot.io->map<void*>(), buffers.io,
               std::min(buffers.io_bytes, io_end));
-  io_bo->sync(XCL_BO_SYNC_BO_TO_DEVICE);
+  slot.io->sync(XCL_BO_SYNC_BO_TO_DEVICE);
 
-  auto config_bo = std::make_shared<xrt::bo>(
-      impl_->device, config_end, xrt::bo::flags::host_only,
-      impl_->kernel->group_id(5));
-  std::memset(config_bo->map<void*>(), 0, config_end);
-  std::memcpy(config_bo->map<void*>(), buffers.configs,
+  std::memset(slot.config->map<void*>(), 0, config_end);
+  std::memcpy(slot.config->map<void*>(), buffers.configs,
               std::min(buffers.configs_bytes, config_end));
-  config_bo->sync(XCL_BO_SYNC_BO_TO_DEVICE);
+  slot.config->sync(XCL_BO_SYNC_BO_TO_DEVICE);
 
-  auto insts = std::make_shared<xrt::bo>(
-      impl_->device, command.size() * 4, xrt::bo::flags::cacheable,
-      impl_->kernel->group_id(1));
-  std::memcpy(insts->map<void*>(), command.data(), command.size() * 4);
-  insts->sync(XCL_BO_SYNC_BO_TO_DEVICE);
+  std::memcpy(slot.insts->map<void*>(), command.data(), command.size() * 4);
+  slot.insts->sync(XCL_BO_SYNC_BO_TO_DEVICE);
   ticket_impl->timings.upload_us = elapsed_us(upload_start);
 
   const auto start = Clock::now();
   auto run = std::make_unique<xrt::run>(*impl_->kernel);
   run->set_arg(0, kRunOpcode);
-  run->set_arg(1, *insts);
+  run->set_arg(1, *slot.insts);
   run->set_arg(2, static_cast<uint32_t>(command.size() * 4));
-  run->set_arg(3, *io_bo);
+  run->set_arg(3, *slot.io);
   run->set_arg(4, *weights.impl_->bo);
-  run->set_arg(5, *config_bo);
+  run->set_arg(5, *slot.config);
   run->start();
   ticket_impl->timings.start_us = elapsed_us(start);
   ticket_impl->run = std::move(run);
-  ticket_impl->io_bo = io_bo;
-  ticket_impl->config_bo = config_bo;
+  ticket_impl->io_bo = slot.io;
+  ticket_impl->config_bo = slot.config;
+  ticket_impl->insts_bo = slot.insts;
   ticket_impl->io_data = buffers.io;
+  ticket_impl->release = [impl = impl_, slot_index]() {
+    impl->release_slot(slot_index);
+  };
   for (const Wave& wave : train.waves) {
     for (const Group& group : wave.groups) {
       if (group.output.bytes) ticket_impl->outputs.push_back(group.output);
@@ -424,6 +478,10 @@ void Runner::wait(TrainTicket& ticket) {
   }
   ticket.impl_->timings.sync_us = elapsed_us(sync_start);
   ticket.impl_->timings.total_us = elapsed_us(ticket.impl_->start);
+  if (ticket.impl_->release) {
+    ticket.impl_->release();
+    ticket.impl_->release = {};
+  }
   ticket.impl_->done = true;
 }
 

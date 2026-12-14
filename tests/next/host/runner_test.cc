@@ -210,7 +210,24 @@ int main(int argc, char** argv) {
               << " us, total " << timings.total_us << " us\n";
   }
 
+  // Two calls in flight use separate slots from the runner's buffer pool.
+  std::vector<uint32_t> io2 = io;
+  std::fill(io.begin() + input_words, io.end(), 0);
+  std::fill(io2.begin() + input_words, io2.end(), 0);
+  HostBuffers buffers2 = buffers;
+  buffers2.io = io2.data();
+  TrainTicket ticket1 = runner.submit(train, prepared, buffers);
+  TrainTicket ticket2 = runner.submit(train, prepared, buffers2);
+  runner.wait(ticket1);
+  if (const int status = check_outputs(io, waves, expected, idle_groups)) {
+    return status;
+  }
+  runner.wait(ticket2);
+  if (const int status = check_outputs(io2, waves, expected, idle_groups)) {
+    return status;
+  }
+
   std::cout << "PASS: format " << format << " " << kGroups << "x"
-            << kComputes << ", " << waves << " waves\n";
+            << kComputes << ", " << waves << " waves, two in flight\n";
   return 0;
 }
