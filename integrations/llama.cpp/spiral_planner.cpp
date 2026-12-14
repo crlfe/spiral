@@ -119,13 +119,14 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
           Group& group = out_wave.groups[g];
           group.config = {object * kConfigBytes, kConfigBytes};
           group.input = {wave * kInputBytes, kInputBytes};
-          group.output = {
-              input_bytes + object * group_output_bytes,
-              group_output_bytes,
-          };
+          group.output = {input_bytes + object * group_output_bytes,
+                          group_output_bytes};
           train.config_words[object * cmd::kBcW] =
               static_cast<uint32_t>(kFormatCode);
           train.config_words[object * cmd::kBcW + 1] = (wave == 0) ? 1 : 0;
+          train.config_words[object * cmd::kBcW + 12] =
+              (wave + 1 == waves) ? 1 : 0;
+          train.config_words[object * cmd::kBcW + 15] = 1;
           const int32_t col_tiles = active_col_tiles[g];
           const int32_t objects_per_band =
               (col_tiles + cmd::kObjectTiles - 1) / cmd::kObjectTiles;
@@ -173,6 +174,45 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
           }
         }
         group_column +=
+            static_cast<int64_t>(group_unit_cols) * col_tiles;
+      }
+      const size_t wide_out_bytes =
+          static_cast<size_t>(cmd::kOutW) * 4;
+      constexpr size_t kTileOutBytes = 128;
+      const size_t final_wave = waves - 1;
+      int64_t out_column = column_offset;
+      for (size_t g = 0; g < active_col_tiles.size(); ++g) {
+        const int32_t col_tiles = active_col_tiles[g];
+        const size_t object = final_wave * cmd::kGroups + g;
+        const size_t group_io_base =
+            input_bytes + object * group_output_bytes;
+        train.train.output_spans.push_back(
+            Span{group_io_base, group_output_bytes});
+        for (int32_t band = 0; band < cmd::kRingSlots; ++band) {
+          for (int32_t compute = 0; compute < cmd::kComputes; ++compute) {
+            const size_t wide_base =
+                (static_cast<size_t>(band * cmd::kComputes + compute)) *
+                wide_out_bytes;
+            for (int32_t col_tile = 0; col_tile < col_tiles; ++col_tile) {
+              const int64_t column =
+                  out_column +
+                  static_cast<int64_t>((band * cmd::kComputes + compute) *
+                                           col_tiles +
+                                       col_tile) *
+                      kTileCols;
+              PlannedOutput out;
+              out.group = static_cast<int32_t>(g);
+              out.band = band;
+              out.compute = compute;
+              out.col_tile = col_tile;
+              out.io_offset = group_io_base + wide_base +
+                              static_cast<size_t>(col_tile) * kTileOutBytes;
+              out.column_offset = column;
+              train.outputs.push_back(out);
+            }
+          }
+        }
+        out_column +=
             static_cast<int64_t>(group_unit_cols) * col_tiles;
       }
       train.io_bytes = input_bytes + output_bytes;

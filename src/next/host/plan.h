@@ -70,6 +70,9 @@ struct Train {
   // entries are groups with no active wave in this train.
   std::vector<Span> weights;
   std::vector<Wave> waves;
+  // Optional useful output spans. When empty, callers fall back to every
+  // wave's group output spans.
+  std::vector<Span> output_spans;
 };
 
 // The complete scheduled plan: execution-ordered NPU trains.

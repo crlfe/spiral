@@ -533,9 +533,15 @@ TrainTicket Runner::submit(const Train& train, const TrainWeights& weights,
   ticket_impl->release = [impl = impl_, slot_index]() {
     impl->release_slot(slot_index);
   };
-  for (const Wave& wave : train.waves) {
-    for (const Group& group : wave.groups) {
-      if (group.output.bytes) ticket_impl->outputs.push_back(group.output);
+  if (!train.output_spans.empty()) {
+    for (const Span& span : train.output_spans) {
+      if (span.bytes) ticket_impl->outputs.push_back(span);
+    }
+  } else {
+    for (const Wave& wave : train.waves) {
+      for (const Group& group : wave.groups) {
+        if (group.output.bytes) ticket_impl->outputs.push_back(group.output);
+      }
     }
   }
   TrainTicket ticket;

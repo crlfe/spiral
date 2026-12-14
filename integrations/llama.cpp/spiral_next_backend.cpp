@@ -396,44 +396,20 @@ bool execute_entry(Cache& cache, Entry& entry, const ggml_tensor* node) {
     for (size_t index = 0; index < entry.chunks.size(); ++index) {
       Chunk& chunk = entry.chunks[index];
       cache.runner->wait(tickets[index]);
-
-      const auto& waves = chunk.planned.train.waves;
-      const Wave& final_wave = waves.back();
-      int64_t group_column = chunk.planned.column_offset;
-      for (size_t g = 0; g < final_wave.groups.size(); ++g) {
-        const Span output = final_wave.groups[g].output;
-        if (output.bytes == 0) continue;
-        if (g >= chunk.planned.active_col_tiles.size()) return false;
-        const int32_t col_tiles = chunk.planned.active_col_tiles[g];
-        if (col_tiles < 1 || col_tiles > max_col_tiles) return false;
-        for (int32_t band = 0; band < bands; ++band) {
-          for (int32_t compute = 0; compute < computes; ++compute) {
-            const size_t wide_offset =
-                output.offset +
-                static_cast<size_t>(band * computes + compute) * kWideOutBytes;
-            for (int32_t col_tile = 0; col_tile < col_tiles; ++col_tile) {
-              const int64_t column =
-                  group_column +
-                  static_cast<int64_t>(
-                      (band * computes + compute) * col_tiles + col_tile) *
-                      kBandCols;
-              if (column + static_cast<int64_t>(kBandCols) >
-                  static_cast<int64_t>(cols)) {
-                return false;
-              }
-              const size_t tile_offset =
-                  wide_offset + static_cast<size_t>(col_tile) * kTileOutBytes;
-              if (tile_offset + kTileOutBytes > chunk.io.size()) return false;
-              const auto* tile = reinterpret_cast<const uint16_t*>(
-                  chunk.io.data() + tile_offset);
-              unpack_band_tile(tile, kVecs, kBandCols, result.data(),
-                               static_cast<size_t>(cols),
-                               static_cast<size_t>(column));
-            }
-          }
+      for (const PlannedOutput& out : chunk.planned.outputs) {
+        if (out.io_offset + kTileOutBytes > chunk.io.size()) return false;
+        if (out.column_offset < 0 || out.band < 0 || out.compute < 0 ||
+            out.group < 0 || out.band >= bands || out.compute >= computes ||
+            out.col_tile >= max_col_tiles ||
+            out.column_offset + static_cast<int64_t>(kBandCols) >
+                static_cast<int64_t>(cols)) {
+          return false;
         }
-        group_column +=
-            static_cast<int64_t>(bands * computes * col_tiles) * kBandCols;
+        const auto* tile = reinterpret_cast<const uint16_t*>(
+            chunk.io.data() + out.io_offset);
+        unpack_band_tile(tile, kVecs, kBandCols, result.data(),
+                         static_cast<size_t>(cols),
+                         static_cast<size_t>(out.column_offset));
       }
     }
 

@@ -37,6 +37,7 @@ extern "C" void q4_0_tile(const uint8_t* packed,
   if (config[0] != kFormatQ4_0) return;
 
   aie::scoped_mode rounding{aie::rounding_mode::conv_even};
+  const bool write_output = (config[15] == 0) || (config[12] != 0);
   for (int32_t t = 0; t < tile_count; ++t) {
     float* band_accum =
         accum + (accum_tile_base + t) * kOutputsElems;
@@ -46,9 +47,11 @@ extern "C" void q4_0_tile(const uint8_t* packed,
     spiral::quants::q4_0::unpack_mmul_64<kTileCols>(
         packed + t * kPackedTileBytes,
         reinterpret_cast<const bfloat16*>(inputs), band_accum);
-    bfloat16* tile_out = out + (out_tile_base + t) * kOutputsElems;
-    for (int i = 0; i < kOutputsElems; ++i) {
-      tile_out[i] = bfloat16(band_accum[i]);
+    if (write_output) {
+      bfloat16* tile_out = out + (out_tile_base + t) * kOutputsElems;
+      for (int i = 0; i < kOutputsElems; ++i) {
+        tile_out[i] = bfloat16(band_accum[i]);
+      }
     }
   }
 }
