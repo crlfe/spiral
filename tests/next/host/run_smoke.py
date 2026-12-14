@@ -57,6 +57,7 @@ def main() -> int:
             str(ROOT / "integrations" / "llama.cpp" / "spiral_planner.cpp"),
             str(ROOT / "src" / "next" / "host" / "runner.cc"),
             f"-L{LLAMA / 'build-spiral' / 'bin'}",
+            "-lggml-spiral",
             f"-Wl,-rpath,{LLAMA / 'build-spiral' / 'bin'}",
             "-lggml",
             "-lggml-base",

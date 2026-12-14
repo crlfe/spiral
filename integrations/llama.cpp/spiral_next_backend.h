@@ -6,6 +6,7 @@
 
 struct ggml_cgraph;
 struct ggml_backend;
+struct ggml_tensor;
 
 namespace spiral::next::backend {
 
@@ -18,6 +19,13 @@ std::shared_ptr<Cache> create(const char* xclbin);
 bool optimize(Cache& cache, ggml_cgraph* cgraph);
 
 enum class ComputeStatus { none, done, failed };
+
+// Shape predicate used by supports_op so unsupported matmuls stay on the CPU
+// backend with CPU weight buffers.
+bool supports_mul_mat(const ggml_tensor* op);
+
+// Monotonic weight-buffer epoch, or zero for non-Spiral buffers.
+uint64_t weight_epoch(const ggml_tensor* tensor);
 
 // Execute a cached plan. `cpu` handles nodes not covered by the plan.
 ComputeStatus compute(Cache& cache, ggml_cgraph* cgraph, ggml_backend* cpu);

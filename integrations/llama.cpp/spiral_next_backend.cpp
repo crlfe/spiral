@@ -63,6 +63,7 @@ uint64_t graph_key(const ggml_cgraph* cgraph) {
     if (node->op == GGML_OP_MUL_MAT && node->src[0] != nullptr) {
       mix(reinterpret_cast<uintptr_t>(node->src[0]));
       mix(reinterpret_cast<uintptr_t>(node->src[0]->data));
+      mix(weight_epoch(node->src[0]));
     }
   }
   return key;
@@ -99,6 +100,34 @@ void clear_links(Cache& cache, ggml_cgraph* cgraph) {
 }
 
 }  // namespace
+
+bool supports_mul_mat(const ggml_tensor* op) {
+  if (op == nullptr || op->op != GGML_OP_MUL_MAT) return false;
+  const ggml_tensor* weight = op->src[0];
+  const ggml_tensor* input = op->src[1];
+  if (weight == nullptr || input == nullptr || op->src[2] != nullptr ||
+      op->src[3] != nullptr || op->type != GGML_TYPE_F32) {
+    return false;
+  }
+  if (weight->type != GGML_TYPE_Q4_0 || weight->view_src != nullptr ||
+      !ggml_is_contiguous(weight) || weight->ne[2] != 1 ||
+      weight->ne[3] != 1) {
+    return false;
+  }
+  if ((input->type != GGML_TYPE_F32 && input->type != GGML_TYPE_BF16) ||
+      !ggml_is_contiguous(input) || input->view_src != nullptr ||
+      input->ne[0] != weight->ne[0]) {
+    return false;
+  }
+  if (!ggml_is_contiguous(op) || op->ne[0] != weight->ne[1]) return false;
+  const int64_t rows = weight->ne[0];
+  const int64_t cols = weight->ne[1];
+  if (rows <= 0 || cols <= 0 || rows % 64 != 0) return false;
+  const int64_t columns_per_group =
+      spiral::next::cmd::kComputes * spiral::next::cmd::kRingSlots * 16;
+  if (cols % columns_per_group != 0) return false;
+  return cols / columns_per_group <= spiral::next::cmd::kGroups;
+}
 
 std::shared_ptr<Cache> create(const char* xclbin) {
   if (xclbin == nullptr || xclbin[0] == '\0') return nullptr;

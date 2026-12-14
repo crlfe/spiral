@@ -497,6 +497,13 @@ void ggml_backend_spiral_buffer::set_tensor(ggml_backend_buffer_t buffer,
     self->prepared.clear();
     self->shapes.clear();
     self->prepared_epoch = 0;
+#ifdef SPIRAL_NEXT_ENABLED
+    if (std::getenv("SPIRAL_NEXT") != nullptr) {
+        // The next runner repacks canonical weights during graph optimize.
+        self->prepared_epoch = self->epoch;
+        return;
+    }
+#endif
     if (!self->ensure_prepared()) {
         GGML_ABORT("%s: failed to prepare Spiral weights", __func__);
     }
@@ -634,6 +641,16 @@ ggml_backend_spiral_device::ggml_backend_spiral_device(
 }
 
 bool ggml_backend_spiral_device::open() {
+#ifdef SPIRAL_NEXT_ENABLED
+    if (std::getenv("SPIRAL_NEXT") != nullptr) {
+        const char * xclbin = std::getenv("SPIRAL_NEXT_XCLBIN");
+        if (xclbin == nullptr || xclbin[0] == '\0') {
+            GGML_LOG_ERROR("%s: SPIRAL_NEXT_XCLBIN is not set\n", __func__);
+            return false;
+        }
+        return true;
+    }
+#endif
     if (program) {
         return true;
     }
@@ -2689,6 +2706,7 @@ void spiral_backend_graph_optimize(
                 return;
             }
         }
+        return;
     }
 #endif
     spiral_plan_graph(backend, cgraph);
@@ -2697,7 +2715,11 @@ void spiral_backend_graph_optimize(
 enum ggml_status spiral_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     auto * self = static_cast<ggml_backend_spiral *>(backend->context);
 #ifdef SPIRAL_NEXT_ENABLED
-    if (self->next_cache != nullptr && std::getenv("SPIRAL_NEXT") != nullptr) {
+    if (std::getenv("SPIRAL_NEXT") != nullptr) {
+        if (self->next_cache == nullptr) {
+            GGML_LOG_ERROR("spiral next: plan cache is not initialized\n");
+            return GGML_STATUS_FAILED;
+        }
         const auto status = spiral::next::backend::compute(
             *self->next_cache, cgraph, self->cpu);
         if (status == spiral::next::backend::ComputeStatus::done) {
@@ -2706,6 +2728,14 @@ enum ggml_status spiral_graph_compute(ggml_backend_t backend, ggml_cgraph * cgra
         if (status == spiral::next::backend::ComputeStatus::failed) {
             return GGML_STATUS_FAILED;
         }
+        // No next train touches this graph split: the nodes it contains are
+        // host-compatible fallback work.
+        if (self->cpu != nullptr &&
+            ggml_backend_graph_compute(self->cpu, cgraph) ==
+                GGML_STATUS_SUCCESS) {
+            return GGML_STATUS_SUCCESS;
+        }
+        return GGML_STATUS_FAILED;
     }
 #endif
     const spiral_graph_plan * graph_plan = nullptr;
@@ -3410,6 +3440,23 @@ const ggml_backend_reg_i spiral_reg_i = {
 };
 
 }  // namespace
+
+#ifdef SPIRAL_NEXT_ENABLED
+namespace spiral::next::backend {
+uint64_t weight_epoch(const ggml_tensor * tensor) {
+    if (tensor == nullptr || tensor->buffer == nullptr) {
+        return 0;
+    }
+    auto & dev = spiral_device(ggml_backend_spiral_reg());
+    if (tensor->buffer->buft != &dev.weights_buffer_type.base ||
+        tensor->buffer->buft->context != &dev ||
+        tensor->buffer->context == nullptr) {
+        return 0;
+    }
+    return static_cast<ggml_backend_spiral_buffer *>(tensor->buffer->context)->epoch;
+}
+}  // namespace spiral::next::backend
+#endif
 
 ggml_backend_t ggml_backend_spiral_init(int index) {
     auto & dev = spiral_device(ggml_backend_spiral_reg());
