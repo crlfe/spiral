@@ -761,12 +761,17 @@ RING_SLOTS = 2
 # minimum and 20.2 + 16.8*MB for the average, so ~60 GB/s at eight groups.
 # 3/5/7 are linear interpolations.
 GROUP_GBPS = (0.0, 14.0, 27.0, 34.0, 41.0, 45.0, 49.0, 54.5, 60.0)
+# Host-runner fixed costs calibrated from the 2026-12-14 steady tickets in
+# tests/next/host/MEASUREMENTS.md: Q4_0 8x4 grows ~31.6 us per wave from 3 to
+# 24 waves, and a whole ticket has a ~80 us host dispatch floor. The former
+# wave floor / per-stream split is refit to match the 8x4 template
+# (12 + 8 * 2.45 ~= 31.6 us).
 # A narrow item cannot use the whole wave's aggregate bandwidth. Its share is
 # blended between the bandwidth it would get alone and its group-proportional
 # share. 0.3 fits the mixed-wave probes: f16 1x5 + q4 1x3 is 0.65 ms and a 1x1
 # 10.6 MB band in a mixed wave is about 1.0 ms.
 ITEM_FAIR_BLEND = 0.3
-CALL_US = 10.0
+CALL_US = 80.0
 COMPUTE_NS_PER_ROW = 0.08
 
 # Interleaved one-boot probe (2026-12-12) over 64x16384-equivalent q4_0 waves,
@@ -775,8 +780,8 @@ COMPUTE_NS_PER_ROW = 0.08
 # per broadcast stream, and ~0.2 us per item.
 # The wave floor is the single-wave intercept; back-to-back waves hide most of
 # it, so the full-plan fits use the low end of the measured range.
-WAVE_US = 9.0
-STREAM_US = 1.7
+WAVE_US = 12.0
+STREAM_US = 2.45
 ITEM_US = 0.2
 
 

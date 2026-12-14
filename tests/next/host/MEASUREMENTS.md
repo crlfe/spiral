@@ -20,10 +20,10 @@ The Q4_0 build uses 576-byte split objects and 512-byte input objects. Q6_K
 uses 3392-byte split objects and 2048-byte input objects. The 8x4 cases idle the
 last group.
 
-The measured xclbin hashes were `31a1ac592018` (Q4 1x1), `9f0e5322baca` (Q4
-8x4 and E2B shape), `2971c052720d` (Q6 1x1), and `0a53e5c2e2ad` (Q6 8x4). The
+The measured xclbin hashes were `ee251e05f3bc` (Q4 1x1), `ff48ce139040` (Q4
+8x4 and E2B shape), `88aef8936e2b` (Q6 1x1), and `1f73409a25c0` (Q6 8x4). The
 E2B shape is a 1536x512 Q4_0 matmul: 24 reduction waves, four active groups, two
-bands, and four idle groups. The first ticket of that run took 3897.9 us; the
+bands, and four idle groups. The first ticket of that run took 4153.8 us; the
 steady value above is the second ticket.
 
 ## Wall time
@@ -33,11 +33,11 @@ command build, start, wait, and output sync; they are not kernel-only.
 
 | case              | total (us) | wait (us) | upload (us) | start (us) |
 | :---------------- | ---------: | --------: | ----------: | ---------: |
-| Q4_0 1x1          |       62.7 |      56.7 |         0.9 |        4.2 |
-| Q4_0 8x4, 3 waves |      192.6 |     180.8 |         4.8 |        3.4 |
-| Q4_0 E2B 24 waves |      799.6 |     720.7 |        45.9 |        8.7 |
-| Q6_K 1x1          |       80.4 |      72.7 |         1.3 |        5.4 |
-| Q6_K 8x4, 3 waves |      204.8 |     175.9 |        15.1 |        7.0 |
+| Q4_0 1x1          |      122.1 |     109.8 |         1.5 |        9.3 |
+| Q4_0 8x4, 3 waves |      305.6 |     276.8 |         6.7 |       13.1 |
+| Q4_0 E2B 24 waves |      968.3 |     788.5 |        72.2 |       59.8 |
+| Q6_K 1x1          |      144.8 |     126.2 |         1.7 |       15.1 |
+| Q6_K 8x4, 3 waves |      362.8 |     265.2 |        23.5 |       56.7 |
 
 The first ticket in each process is slower because it pays device wake and
 first dispatch; those values are in the test log and are not repeated here.
