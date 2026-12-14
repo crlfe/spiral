@@ -35,7 +35,10 @@ def main(argv=None) -> int:
     for col in range(16):
         raw[col // 8, :, col % 8] = expected[:, col]
     expected_bits = raw.astype(np.dtype("bfloat16")).view(np.uint16).reshape(-1)
-    (out / "weights.bin").write_bytes(packed.tobytes())
+    canonical = np.asarray(case.raw, dtype=np.uint8)
+    if canonical.size != 16 * 144:
+        raise RuntimeError(f"unexpected canonical size {canonical.size}")
+    (out / "weights.bin").write_bytes(canonical.tobytes())
     (out / "inputs.bin").write_bytes(np.asarray(inputs).tobytes())
     (out / "expected.bin").write_bytes(expected_bits.tobytes())
     print(f"wrote {out / 'weights.bin'}")

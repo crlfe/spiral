@@ -11,6 +11,7 @@
 #include <xrt/xrt_kernel.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstring>
 #include <memory>
@@ -18,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "quants/q4_0/repack.h"
 #include "train_template.h"
 
 namespace spiral::next {
@@ -179,7 +181,37 @@ TrainWeights Runner::prepare(const Train& train, const WeightSource* sources,
     }
     const WeightSource& source = sources[source_index];
     if (!source.data) throw std::runtime_error("missing weight source data");
-    std::memcpy(mapped + span.offset, source.data, span.bytes);
+    if (source.format == 2 && source.rows > 0 && source.cols > 0) {
+      // Initial single-tile path: repack one canonical 256x16 Q4_0 tensor and
+      // repeat the resulting 64-row pair across the group's split slots.
+      if (source.rows != 256 || source.cols != 16) {
+        throw std::runtime_error(
+            "Q4_0 prepare currently expects a 256x16 source");
+      }
+      if (span.bytes % (2 * spiral::quants::q4_0::kPackedRecordBytes) != 0) {
+        throw std::runtime_error("Q4_0 split span is not tile aligned");
+      }
+      const int64_t stride =
+          source.stride > 0 ? source.stride : (256 / 32) * 18;
+      std::vector<uint8_t> transport(
+          spiral::quants::q4_0::kPackedTransportTileBytes);
+      const int64_t bytes = spiral::quants::q4_0::repack_weights(
+          source.data, stride, transport.data(), transport.size(), 256, 16);
+      if (bytes != static_cast<int64_t>(transport.size())) {
+        throw std::runtime_error("Q4_0 source repack failed");
+      }
+      constexpr size_t kRecord = spiral::quants::q4_0::kPackedRecordBytes;
+      constexpr size_t kPair = 2 * kRecord;
+      std::array<uint8_t, kPair> pair{};
+      std::memcpy(pair.data(), transport.data(), kRecord);
+      std::memcpy(pair.data() + kRecord, transport.data() + 4 * kRecord,
+                  kRecord);
+      for (size_t at = 0; at < span.bytes; at += kPair) {
+        std::memcpy(mapped + span.offset + at, pair.data(), kPair);
+      }
+    } else {
+      std::memcpy(mapped + span.offset, source.data, span.bytes);
+    }
   }
   bo->sync(XCL_BO_SYNC_BO_TO_DEVICE);
   TrainWeights weights;

@@ -80,10 +80,16 @@ class TrainTicket {
 
 // Canonical weight bytes for one source tensor. The runner repacks these into
 // the train's weight buffer; the plan only describes the destination.
+//
+// The initial Q4_0 path accepts one canonical 256x16 source and repeats its
+// 64-row record pair across the group's split slots. A zero rows/cols falls
+// back to copying already-prepared bytes.
 struct WeightSource {
   const uint8_t* data = nullptr;
   int64_t stride = 0;           // bytes per weights column
   int32_t format = 0;           // ggml_type, mapped by the runner
+  int32_t rows = 0;             // canonical reduction rows
+  int32_t cols = 0;             // canonical output columns
 };
 
 class Runner {

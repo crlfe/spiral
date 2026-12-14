@@ -27,7 +27,7 @@ using spiral::next::TrainTicket;
 using spiral::next::TrainWeights;
 using spiral::next::WeightSource;
 
-constexpr size_t kQ4TileBytes = 576;
+constexpr size_t kQ4CanonicalBytes = 16 * 144;
 constexpr size_t kQ4InputBytes = 512;
 constexpr size_t kQ4ExpectedBytes = 128;
 constexpr size_t kQ4SplitBytes = 2304;
@@ -97,7 +97,7 @@ int main(int argc, char** argv) {
     return 2;
   }
 
-  const auto weights = read_bytes(case_dir + "/weights.bin", kQ4TileBytes);
+  const auto canonical = read_bytes(case_dir + "/weights.bin", kQ4CanonicalBytes);
   const auto inputs = read_bytes(case_dir + "/inputs.bin", kQ4InputBytes);
   const auto expected_bytes =
       read_bytes(case_dir + "/expected.bin", kQ4ExpectedBytes);
@@ -106,28 +106,13 @@ int main(int argc, char** argv) {
 
   const size_t group_weight_words = waves * kRingSlots * kComputes * kSpW;
   const size_t group_weight_bytes = group_weight_words * 4;
-  std::vector<uint32_t> weight_words(kGroups * group_weight_words, 0);
-  auto* weight_bytes = reinterpret_cast<uint8_t*>(weight_words.data());
-  for (size_t group = 0; group < kGroups; ++group) {
-    for (size_t wave = 0; wave < waves; ++wave) {
-      for (size_t slot = 0; slot < kRingSlots; ++slot) {
-        for (size_t compute = 0; compute < kComputes; ++compute) {
-          const size_t at =
-              (((group * waves + wave) * kRingSlots + slot) * kComputes +
-               compute) *
-              kQ4SplitBytes;
-          std::memcpy(weight_bytes + at, weights.data(), weights.size());
-        }
-      }
-    }
-  }
 
-  std::vector<WeightSource> sources(kGroups);
-  for (size_t group = 0; group < kGroups; ++group) {
-    sources[group].data = weight_bytes + group * group_weight_bytes;
-    sources[group].stride = static_cast<int64_t>(group_weight_bytes);
-    sources[group].format = 2;
-  }
+  WeightSource source;
+  source.data = canonical.data();
+  source.stride = 144;
+  source.format = 2;
+  source.rows = 256;
+  source.cols = 16;
 
   Train train;
   train.weights.resize(kGroups);
@@ -167,7 +152,7 @@ int main(int argc, char** argv) {
   buffers.io_bytes = io.size() * sizeof(uint32_t);
 
   Runner runner(argv[1]);
-  TrainWeights prepared = runner.prepare(train, sources.data(), sources.size());
+  TrainWeights prepared = runner.prepare(train, &source, 1);
 
   for (int iter = 0; iter < 2; ++iter) {
     std::fill(io.begin() + input_words, io.end(), 0);
