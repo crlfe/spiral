@@ -24,6 +24,7 @@ def main(argv=None) -> int:
     parser.add_argument("--format", choices=("q4_0", "q6_k"), default="q4_0")
     parser.add_argument("--waves", type=int, default=1)
     parser.add_argument("--groups", type=int, default=1)
+    parser.add_argument("--bands", type=int, default=2)
     args = parser.parse_args(argv)
 
     args.out.mkdir(parents=True, exist_ok=True)
@@ -34,7 +35,7 @@ def main(argv=None) -> int:
     inputs, inputs_rows = mmul.make_inputs(k_rows, 1, 4, 8)
     cols_tiles = 16 // 8
     for group in range(args.groups):
-        for band in (0, 1):
+        for band in range(args.bands):
             seed = 1 + group * 2 + band
             case = common.prepare_case(fmt, args.format, seed, source_rows, 16)
             weights = (

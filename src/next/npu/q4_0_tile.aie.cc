@@ -1,10 +1,9 @@
-// Two Q4_0 output bands for one reduction step.
+// One Q4_0 output band for one reduction step.
 //
-// Each split slot carries one 64-row x 16-column Q4_0 tile for a different
-// output band. Both bands share the broadcasted 64-row input step. The kernel
-// keeps a persistent f32 accumulator and either clears it (the first K step)
-// or accumulates into it; both bands are written as bf16 on every step so the
-// output ring stays balanced. Only the final step's output is meaningful.
+// A split slot carries one 64-row x 16-column Q4_0 tile for one output band.
+// The band's f32 accumulator persists across waves; config word 1 clears it on
+// the first K step. The band is written as bf16 on every step so the output
+// ring stays balanced; only the final step's output is meaningful.
 
 #include <stdint.h>
 
@@ -24,29 +23,25 @@ static_assert(kTileRows == spiral::quants::q4_0::kRecordRows);
 
 }  // namespace
 
-extern "C" void q4_0_tile(const uint8_t* packed0,
-                          const uint8_t* packed1,
+extern "C" void q4_0_tile(const uint8_t* packed,
                           const uint16_t* inputs,
                           const int32_t* config,
                           int32_t* config_out,
                           float* accum,
-                          bfloat16* out0,
-                          bfloat16* out1) {
+                          int32_t band,
+                          bfloat16* out) {
   for (int32_t i = 0; i < kConfigWords; ++i) config_out[i] = config[i];
   if (config[0] != kFormatQ4_0) return;
+  float* band_accum = accum + band * kOutputsElems;
   if (config[1] != 0) {
-    for (int i = 0; i < 2 * kOutputsElems; ++i) accum[i] = 0.0f;
+    for (int i = 0; i < kOutputsElems; ++i) band_accum[i] = 0.0f;
   }
 
   aie::scoped_mode rounding{aie::rounding_mode::conv_even};
   spiral::quants::q4_0::unpack_mmul_64<kTileCols>(
-      packed0, reinterpret_cast<const bfloat16*>(inputs), accum);
-  spiral::quants::q4_0::unpack_mmul_64<kTileCols>(
-      packed1, reinterpret_cast<const bfloat16*>(inputs),
-      accum + kOutputsElems);
+      packed, reinterpret_cast<const bfloat16*>(inputs), band_accum);
 
   for (int i = 0; i < kOutputsElems; ++i) {
-    out0[i] = bfloat16(accum[i]);
-    out1[i] = bfloat16(accum[kOutputsElems + i]);
+    out[i] = bfloat16(band_accum[i]);
   }
 }

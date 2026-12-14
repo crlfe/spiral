@@ -60,7 +60,7 @@ int check_outputs(const std::vector<uint32_t>& io, size_t waves,
       for (size_t compute = 0; compute < kComputes; ++compute) {
         const uint16_t* out =
             bits + out_base + (slot * kComputes + compute) * kOutW * 2;
-        const auto& want = expected[group * 2 + slot];
+        const auto& want = expected[group * kRingSlots + slot];
         for (size_t i = 0; i < want.size(); ++i) {
           if (out[i] != want[i]) {
             std::cerr << "FAIL final w" << wave << " g" << group << " s"
@@ -98,11 +98,11 @@ int main(int argc, char** argv) {
   }
 
   const auto inputs = read_file(case_dir + "/inputs.bin");
-  std::vector<std::vector<uint8_t>> canonical(kGroups * 2);
-  std::vector<std::vector<uint16_t>> expected(kGroups * 2);
+  std::vector<std::vector<uint8_t>> canonical(kGroups * kRingSlots);
+  std::vector<std::vector<uint16_t>> expected(kGroups * kRingSlots);
   for (size_t group = 0; group < kGroups; ++group) {
-    for (size_t slot = 0; slot < 2; ++slot) {
-      const size_t index = group * 2 + slot;
+    for (size_t slot = 0; slot < kRingSlots; ++slot) {
+      const size_t index = group * kRingSlots + slot;
       const std::string stem =
           std::to_string(group) + "_" + std::to_string(slot);
       canonical[index] = read_file(case_dir + "/weights_" + stem + ".bin");
@@ -115,10 +115,10 @@ int main(int argc, char** argv) {
   const size_t group_weight_words = waves * kRingSlots * kComputes * kSpW;
   const size_t group_weight_bytes = group_weight_words * 4;
 
-  std::vector<WeightSource> sources(kGroups * 2);
+  std::vector<WeightSource> sources(kGroups * kRingSlots);
   for (size_t group = 0; group < kGroups; ++group) {
-    for (size_t slot = 0; slot < 2; ++slot) {
-      const size_t index = group * 2 + slot;
+    for (size_t slot = 0; slot < kRingSlots; ++slot) {
+      const size_t index = group * kRingSlots + slot;
       sources[index].data = canonical[index].data();
       sources[index].stride = canonical[index].size() / 16;
       sources[index].format = format;

@@ -38,7 +38,6 @@ from command import (  # noqa: E402
     write_header,
 )
 from design import (  # noqa: E402
-    RING_SLOTS,
     ComputeContext,
     ControlContext,
     Design,
@@ -82,22 +81,25 @@ FORMATS = {
 }
 
 
-def build(groups: int, computes: int, format: str):
+def build(groups: int, computes: int, bands: int, format: str):
     spec = FORMATS[format]
+    if bands < 2 or bands % 2 != 0:
+        raise ValueError("bands must be an even number >= 2")
     config = DesignConfig(
         groups=groups,
         computes_per_group=computes,
+        ring_slots=bands,
         input_bcast_bytes=spec["bcast_bytes"],
         input_split_bytes=spec["split_bytes"],
         output_bytes=128,
-        accum_bytes=512,
+        accum_bytes=bands * 256,
         config_bytes=64,
     )
     bc_w = config.input_bcast_words
     sp_w = config.input_split_words
     out_w = config.output_words
     buf_words = groups * MAX_WAVES * bc_w
-    split_words = groups * MAX_WAVES * RING_SLOTS * computes * sp_w
+    split_words = groups * MAX_WAVES * bands * computes * sp_w
     config_words = groups * MAX_WAVES * bc_w
 
     design = Design(config)
@@ -105,12 +107,11 @@ def build(groups: int, computes: int, format: str):
         f"{format}_tile",
         arg_types=[
             np.ndarray[(sp_w,), np.dtype[np.int32]],
-            np.ndarray[(sp_w,), np.dtype[np.int32]],
             np.ndarray[(bc_w,), np.dtype[np.int32]],
             np.ndarray[(bc_w,), np.dtype[np.int32]],
             np.ndarray[(CONFIG_LEN,), np.dtype[np.int32]],
-            np.ndarray[(128,), np.dtype[np.float32]],
-            np.ndarray[(out_w,), np.dtype[np.int32]],
+            np.ndarray[(bands * 64,), np.dtype[np.float32]],
+            np.int32,
             np.ndarray[(out_w,), np.dtype[np.int32]],
         ],
         include_dirs=[str(SRC_ROOT)],
@@ -123,27 +124,27 @@ def build(groups: int, computes: int, format: str):
         config_obj.cons.acquire(1)
         input_obj.cons.acquire(1)
 
-        split_receive.start(0, sp_w)
-        split_receive.start(1, sp_w)
-        splits = (split_receive.take(0), split_receive.take(1))
-        out0 = ctx.output[0]
-        out1 = ctx.output[1]
-        out0.prod.acquire(1)
-        out1.prod.acquire(1)
-        tile_kernel(
-            splits[0],
-            splits[1],
-            input_obj.buf,
-            config_obj.buf,
-            ctx.config,
-            ctx.accum,
-            out0.buf,
-            out1.buf,
-        )
-        out1.cons.release(1)
-        out0.cons.release(1)
-        split_receive.release(1)
-        split_receive.release(0)
+        for pair in range(0, bands, 2):
+            split_receive.start(0, sp_w)
+            split_receive.start(1, sp_w)
+            splits = (split_receive.take(0), split_receive.take(1))
+            for offset in range(2):
+                band = pair + offset
+                out = ctx.output[band]
+                out.prod.acquire(1)
+                tile_kernel(
+                    splits[offset],
+                    input_obj.buf,
+                    config_obj.buf,
+                    ctx.config,
+                    ctx.accum,
+                    band,
+                    out.buf,
+                )
+                out.cons.release(1)
+            split_receive.release(1)
+            split_receive.release(0)
+
         input_obj.prod.release(1)
         config_obj.prod.release(1)
 
@@ -154,8 +155,8 @@ def build(groups: int, computes: int, format: str):
                 split,
                 tap=TensorAccessPattern(
                     [split_words],
-                    g * RING_SLOTS * computes * sp_w,
-                    [RING_SLOTS * computes * sp_w],
+                    g * bands * computes * sp_w,
+                    [bands * computes * sp_w],
                     [1],
                 ),
                 group=split_task,
@@ -190,8 +191,8 @@ def build(groups: int, computes: int, format: str):
                 buf,
                 tap=TensorAccessPattern(
                     [buf_words],
-                    g * RING_SLOTS * computes * out_w,
-                    [RING_SLOTS * computes * out_w],
+                    g * bands * computes * out_w,
+                    [bands * computes * out_w],
                     [1],
                 ),
                 group=task,
@@ -227,18 +228,19 @@ def train_tile(
     *,
     groups: iron.CompileTime[int] = 8,
     computes: iron.CompileTime[int] = 4,
+    bands: iron.CompileTime[int] = 2,
     format: iron.CompileTime[str] = "q4_0",
 ):
-    return build(groups, computes, format)
+    return build(groups, computes, bands, format)
 
 
-def emit(out: Path, groups: int, computes: int, format: str) -> None:
+def emit(out: Path, groups: int, computes: int, bands: int, format: str) -> None:
     spec = train_tile.specialize(
-        groups=groups, computes=computes, format=format
+        groups=groups, computes=computes, bands=bands, format=format
     )
     xclbin, _ = spec.compile()
     words = train_tile.instructions(
-        groups=groups, computes=computes, format=format
+        groups=groups, computes=computes, bands=bands, format=format
     )
 
     gh, gp, gw, ge = split_stream(words)
@@ -252,10 +254,11 @@ def emit(out: Path, groups: int, computes: int, format: str) -> None:
     config = DesignConfig(
         groups=groups,
         computes_per_group=computes,
+        ring_slots=bands,
         input_bcast_bytes=FORMATS[format]["bcast_bytes"],
         input_split_bytes=FORMATS[format]["split_bytes"],
         output_bytes=128,
-        accum_bytes=512,
+        accum_bytes=bands * 256,
         config_bytes=64,
     )
     out.mkdir(parents=True, exist_ok=True)
@@ -264,7 +267,7 @@ def emit(out: Path, groups: int, computes: int, format: str) -> None:
         "layout": {
             "groups": groups,
             "computes": computes,
-            "ring_slots": RING_SLOTS,
+            "ring_slots": bands,
             "max_waves": MAX_WAVES,
             "bc_w": config.input_bcast_words,
             "sp_w": config.input_split_words,
@@ -273,7 +276,7 @@ def emit(out: Path, groups: int, computes: int, format: str) -> None:
             "split_words": (
                 groups
                 * MAX_WAVES
-                * RING_SLOTS
+                * bands
                 * computes
                 * config.input_split_words
             ),
@@ -307,9 +310,10 @@ def main(argv=None) -> int:
     )
     parser.add_argument("--groups", type=int, default=8)
     parser.add_argument("--computes", type=int, default=4)
+    parser.add_argument("--bands", type=int, default=2)
     parser.add_argument("--format", choices=sorted(FORMATS), default="q4_0")
     args = parser.parse_args(argv)
-    emit(args.out, args.groups, args.computes, args.format)
+    emit(args.out, args.groups, args.computes, args.bands, args.format)
     return 0
 
 

@@ -13,15 +13,15 @@ BUILD = HERE / "build"
 
 
 CASES = (
-    ("q4_0", 2, 1, 1, 1, 0),
-    ("q4_0", 2, 8, 4, 3, 1),
-    ("q6_k", 14, 1, 1, 1, 0),
-    ("q6_k", 14, 8, 4, 3, 1),
+    ("q4_0", 2, 1, 1, 1, 0, 4),
+    ("q4_0", 2, 8, 4, 3, 1, 2),
+    ("q6_k", 14, 1, 1, 1, 0, 4),
+    ("q6_k", 14, 8, 4, 3, 1, 2),
 )
 
 
 def main() -> int:
-    for name, format_code, groups, computes, waves, idle in CASES:
+    for name, format_code, groups, computes, waves, idle, bands in CASES:
         case = BUILD / f"case_{name}"
         subprocess.run(
             [
@@ -34,6 +34,8 @@ def main() -> int:
                 str(waves),
                 "--groups",
                 str(groups),
+                "--bands",
+                str(bands),
             ],
             check=True,
         )
@@ -46,6 +48,8 @@ def main() -> int:
                 str(build),
                 "--groups",
                 str(groups),
+                "--bands",
+                str(bands),
                 "--computes",
                 str(computes),
                 "--format",
