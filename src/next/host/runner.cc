@@ -312,12 +312,6 @@ TrainTicket Runner::submit(const Train& train, const TrainWeights& weights,
           "wave does not have one group per physical group");
     }
     for (const Group& group : wave.groups) {
-      if (!group.config.bytes) {
-        throw std::runtime_error("missing group config span");
-      }
-      if (!group.input.bytes || !group.output.bytes) {
-        throw std::runtime_error("inactive groups are not in this template");
-      }
       const size_t config_end_g = group.config.offset + group.config.bytes;
       const size_t input_end = group.input.offset + group.input.bytes;
       const size_t output_end = group.output.offset + group.output.bytes;

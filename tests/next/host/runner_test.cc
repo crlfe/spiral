@@ -42,7 +42,8 @@ std::vector<uint8_t> read_file(const std::string& path) {
 }
 
 int check_outputs(const std::vector<uint32_t>& io, size_t waves,
-                  const std::vector<std::vector<uint16_t>>& expected) {
+                  const std::vector<std::vector<uint16_t>>& expected,
+                  size_t idle_groups) {
   constexpr size_t kGroups = spiral::next::cmd::kGroups;
   constexpr size_t kComputes = spiral::next::cmd::kComputes;
   constexpr size_t kRingSlots = spiral::next::cmd::kRingSlots;
@@ -51,7 +52,7 @@ int check_outputs(const std::vector<uint32_t>& io, size_t waves,
   const size_t input_words = waves * kGroups * kBcW;
   const auto* bits = reinterpret_cast<const uint16_t*>(io.data());
   const size_t wave = waves - 1;
-  for (size_t group = 0; group < kGroups; ++group) {
+  for (size_t group = 0; group < kGroups - idle_groups; ++group) {
     const size_t seed = wave * kGroups + group;
     const size_t out_base =
         (input_words + seed * kRingSlots * kComputes * kOutW) * 2;
@@ -77,12 +78,13 @@ int check_outputs(const std::vector<uint32_t>& io, size_t waves,
 
 int main(int argc, char** argv) {
   if (argc < 5) {
-    std::cerr << "usage: runner_test XCLBIN WAVES CASE_DIR FORMAT\n";
+    std::cerr << "usage: runner_test XCLBIN WAVES CASE_DIR FORMAT [IDLE]\n";
     return 2;
   }
   const size_t waves = std::stoul(argv[2]);
   const std::string case_dir = argv[3];
   const int format = std::stoi(argv[4]);
+  const size_t idle_groups = argc > 5 ? std::stoul(argv[5]) : 0;
   constexpr size_t kGroups = spiral::next::cmd::kGroups;
   constexpr size_t kComputes = spiral::next::cmd::kComputes;
   constexpr size_t kRingSlots = spiral::next::cmd::kRingSlots;
@@ -123,7 +125,10 @@ int main(int argc, char** argv) {
   Train train;
   train.weights.resize(kGroups);
   for (size_t group = 0; group < kGroups; ++group) {
-    train.weights[group] = {group * group_weight_bytes, group_weight_bytes};
+    train.weights[group] =
+        group < kGroups - idle_groups
+            ? spiral::next::Span{group * group_weight_bytes, group_weight_bytes}
+            : spiral::next::Span{};
   }
   train.waves.resize(waves);
   const size_t input_words = waves * kGroups * kBcW;
@@ -134,6 +139,7 @@ int main(int argc, char** argv) {
     for (size_t group = 0; group < kGroups; ++group) {
       const size_t seed = wave * kGroups + group;
       Group& dst = train.waves[wave].groups[group];
+      if (group >= kGroups - idle_groups) continue;
       dst.config = {seed * kBcW * 4, kBcW * 4};
       dst.input = {seed * kBcW * 4, kBcW * 4};
       dst.output = {
@@ -145,7 +151,7 @@ int main(int argc, char** argv) {
 
   std::vector<uint32_t> configs(waves * kGroups * kBcW, 0);
   for (size_t wave = 0; wave < waves; ++wave) {
-    for (size_t group = 0; group < kGroups; ++group) {
+    for (size_t group = 0; group < kGroups - idle_groups; ++group) {
       const size_t seed = wave * kGroups + group;
       configs[seed * kBcW] = format;
       configs[seed * kBcW + 1] = (wave == 0) ? 1 : 0;
@@ -159,7 +165,7 @@ int main(int argc, char** argv) {
     throw std::runtime_error("input fixture is too short");
   }
   for (size_t wave = 0; wave < waves; ++wave) {
-    for (size_t group = 0; group < kGroups; ++group) {
+    for (size_t group = 0; group < kGroups - idle_groups; ++group) {
       const size_t seed = wave * kGroups + group;
       std::memcpy(io_bytes + seed * input_object_bytes,
                   inputs.data() + wave * input_object_bytes,
@@ -180,7 +186,9 @@ int main(int argc, char** argv) {
     std::fill(io.begin() + input_words, io.end(), 0);
     TrainTicket ticket = runner.submit(train, prepared, buffers);
     runner.wait(ticket);
-    if (const int status = check_outputs(io, waves, expected)) return status;
+    if (const int status = check_outputs(io, waves, expected, idle_groups)) {
+      return status;
+    }
     const TrainTimings& timings = ticket.timings();
     if (timings.total_us <= 0 || timings.wait_us <= 0) {
       std::cerr << "FAIL missing timings\n";

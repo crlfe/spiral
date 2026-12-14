@@ -68,7 +68,7 @@ NPU attached.
 - `host/`: C++ `Runner` test against Q4_0 and Q6_K trains. `gen_case.py`
   emits deterministic fixtures; `src/next/build.py` emits the format-specific
   1x1 and 8x4 command templates; `run.py` runs one-wave and three-wave K-step
-  trains.
+  trains, with the 8x4 cases leaving the last group idle.
 
 ## Examples
 
