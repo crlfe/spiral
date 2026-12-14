@@ -25,7 +25,10 @@ NPU attached.
   broadcast slot per operation and rely on the automatic `while(true)` for the
   next one. Each `--op` is one wave and its comma-separated members must fit
   together. Members use
-  `[NAME:]ROWSxCOLS:QUANT[:LxC[@START]]`; repeat `--op` for later waves. Also
+  `[NAME:]ROWSxCOLS:QUANT[:LxC[@START]]`; repeat `--op` for later waves.
+  `L > 1` is a placement/cost model: its numeric check covers the chain-end
+  group's row subset, because the tile kernel has no cascade partial-sum path.
+  Also
   supports `--bcast auto|group|all`, `--reps N`, `--early-return tile|zero|store`
   timing probes, `run_iters` timing, and total and logical-weight bandwidth.
   `--schedule auto|serial|split-ahead` selects the wave schedule. Auto, the
