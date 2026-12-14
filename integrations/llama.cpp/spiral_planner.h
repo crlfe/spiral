@@ -11,11 +11,12 @@
 // SPIRAL_NEXT_HOST_DIR). XRT and AIE stay out of this header; the runner owns
 // them.
 //
-// This is an initial API sketch; no planner implementation is included.
+// The initial planner only handles Q4_0 MUL_MAT nodes without fusion.
 
 #include <cstdint>
+#include <vector>
 
-#include "plan.h"
+#include "runner.h"
 
 struct ggml_cgraph;
 
@@ -31,16 +32,31 @@ struct PlannerOptions {
   uint32_t max_waves = 0;        // 0: planner default
 };
 
-// Plan one backend graph into an execution-ordered Plan.
+// One host-ready train: passive plan data, canonical weight sources, the
+// config buffer contents, and the IO buffer size.
+struct PlannedTrain {
+  Train train;
+  std::vector<WeightSource> weights;
+  std::vector<uint32_t> config_words;
+  size_t io_bytes = 0;
+};
+
+// One backend graph, split into independently runnable trains.
+struct PlannedGraph {
+  std::vector<PlannedTrain> trains;
+};
+
+// Plan one backend graph into execution-ordered trains.
 //
-// Nodes that must run on the host, cannot be fused/placed, or select the next
-// wave's weights end a train. The caller runs those host steps between the
-// returned trains; they are not part of a Train's waves.
+// This initial minimal planner handles only supported Q4_0 MUL_MAT nodes. It
+// does not fuse prologues/epilogues or form chains. Each supported node becomes
+// one train; the caller runs the remaining graph nodes through its CPU
+// fallback.
 class Planner {
  public:
   explicit Planner(PlannerOptions options = {});
 
-  Plan plan(const ggml_cgraph& graph) const;
+  PlannedGraph plan(const ggml_cgraph& graph) const;
 
  private:
   PlannerOptions options_;
