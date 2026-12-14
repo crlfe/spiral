@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
@@ -57,6 +59,10 @@ uint64_t graph_key(const ggml_cgraph* cgraph) {
     for (int j = 0; j < 4; ++j) mix(static_cast<uint64_t>(node->ne[j]));
     for (const char* p = node->name; p != nullptr && *p != '\0'; ++p) {
       mix(static_cast<unsigned char>(*p));
+    }
+    if (node->op == GGML_OP_MUL_MAT && node->src[0] != nullptr) {
+      mix(reinterpret_cast<uintptr_t>(node->src[0]));
+      mix(reinterpret_cast<uintptr_t>(node->src[0]->data));
     }
   }
   return key;
@@ -108,7 +114,20 @@ std::shared_ptr<Cache> create(const char* xclbin) {
 
 bool optimize(Cache& cache, ggml_cgraph* cgraph) {
   if (cgraph == nullptr || cache.runner == nullptr) return false;
-  const uint64_t key = graph_key(cgraph);
+  const bool debug = std::getenv("SPIRAL_NEXT_DEBUG") != nullptr;
+  if (debug) {
+    std::fprintf(stderr, "spiral next: optimize nodes=%d\n",
+                 cgraph->n_nodes);
+  }
+  uint64_t key = graph_key(cgraph);
+  const char* name_filter = std::getenv("SPIRAL_NEXT_TENSOR");
+  const bool first_only = std::getenv("SPIRAL_NEXT_MATMUL_ONLY") != nullptr;
+  if (name_filter != nullptr) {
+    for (const char* p = name_filter; *p != '\0'; ++p) {
+      key = (key ^ static_cast<unsigned char>(*p)) * 0x100000001b3ull;
+    }
+  }
+  if (first_only) key = (key ^ 0x9e3779b97f4a7c15ull) * 0x100000001b3ull;
   clear_links(cache, cgraph);
 
   auto cached = cache.key_to_id.find(key);
@@ -123,6 +142,10 @@ bool optimize(Cache& cache, ggml_cgraph* cgraph) {
               pack_link(plan.id, static_cast<uint32_t>(e));
         }
       }
+      if (debug) {
+        std::fprintf(stderr, "spiral next: cache hit %zu trains\n",
+                     plan.entries.size());
+      }
       return true;
     }
   }
@@ -130,6 +153,23 @@ bool optimize(Cache& cache, ggml_cgraph* cgraph) {
   try {
     Planner planner;
     PlannedGraph planned = planner.plan(*cgraph);
+    if (debug) {
+      for (int32_t d = 0; d < cgraph->n_nodes; ++d) {
+        const ggml_tensor* n = cgraph->nodes[d];
+        if (n->op != GGML_OP_MUL_MAT || n->src[0] == nullptr ||
+            n->src[1] == nullptr) {
+          continue;
+        }
+        std::fprintf(stderr,
+                     "spiral next debug: node=%d name=%s wtype=%d K=%lld N=%lld itype=%d\n",
+                     d, n->name, static_cast<int>(n->src[0]->type),
+                     static_cast<long long>(n->src[0]->ne[0]),
+                     static_cast<long long>(n->src[0]->ne[1]),
+                     static_cast<int>(n->src[1]->type));
+      }
+      std::fprintf(stderr, "spiral next debug: planned trains=%zu\n",
+                   planned.trains.size());
+    }
     if (planned.trains.empty()) return false;
 
     if (cache.plans.size() >= 8) {
@@ -142,6 +182,12 @@ bool optimize(Cache& cache, ggml_cgraph* cgraph) {
     plan.entry_at.assign(static_cast<size_t>(cgraph->n_nodes), -1);
     for (auto& pt : planned.trains) {
       if (pt.node_index < 0 || pt.node_index >= cgraph->n_nodes) continue;
+      if (name_filter != nullptr &&
+          std::strstr(cgraph->nodes[pt.node_index]->name, name_filter) ==
+              nullptr) {
+        continue;
+      }
+      if (first_only && !plan.entries.empty()) continue;
       Entry entry;
       entry.planned = std::move(pt);
       entry.io.assign(entry.planned.io_bytes, 0);
@@ -157,6 +203,10 @@ bool optimize(Cache& cache, ggml_cgraph* cgraph) {
     for (size_t e = 0; e < plan.entries.size(); ++e) {
       const int32_t node = plan.entries[e].planned.node_index;
       cgraph->nodes[node]->extra = pack_link(plan.id, static_cast<uint32_t>(e));
+    }
+    if (debug) {
+      std::fprintf(stderr, "spiral next: cached %zu trains for %d nodes\n",
+                   plan.entries.size(), cgraph->n_nodes);
     }
     const uint32_t id = plan.id;
     cache.key_to_id.emplace(key, id);
