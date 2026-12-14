@@ -257,7 +257,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     const size_t group_output_bytes =
         cmd::kRingSlots * cmd::kComputes * kOutputBytes;
     const size_t output_bytes =
-        total_waves * static_cast<size_t>(cmd::kGroups) * group_output_bytes;
+        total_phases * static_cast<size_t>(cmd::kGroups) * group_output_bytes;
 
     auto build_phases = [&](const std::vector<size_t>& phase_indices,
                             bool merged) -> PlannedTrain {
@@ -312,10 +312,11 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
         out_wave.groups.resize(cmd::kGroups);
         for (size_t g = 0; g < active.size(); ++g) {
           const size_t object = wave * cmd::kGroups + g;
+          const size_t output_object = phase_index * cmd::kGroups + g;
           Group& group = out_wave.groups[g];
           group.config = {object * kConfigBytes, kConfigBytes};
           group.input = {wave * kInputBytes, kInputBytes};
-          group.output = {input_bytes + object * group_output_bytes,
+          group.output = {input_bytes + output_object * group_output_bytes,
                           group_output_bytes};
           train.config_words[object * cmd::kBcW] =
               static_cast<uint32_t>(node_format);
@@ -391,12 +392,11 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
           const size_t phase_index =
               (merged ? pi : 0) * static_cast<size_t>(row_band_phases) +
               static_cast<size_t>(row_phase);
-          const size_t final_wave =
-              phase_index * waves_per_phase + (waves_per_phase - 1);
+          const size_t output_object = phase_index * cmd::kGroups;
           int64_t out_column = spec.column_offset;
           for (size_t g = 0; g < active.size(); ++g) {
             const int32_t col_tiles = active[g];
-            const size_t object = final_wave * cmd::kGroups + g;
+            const size_t object = output_object + g;
             const size_t group_io_base =
                 input_bytes + object * group_output_bytes;
             train.train.output_spans.push_back(
