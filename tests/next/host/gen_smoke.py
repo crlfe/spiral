@@ -23,14 +23,18 @@ def main(argv=None) -> int:
     parser.add_argument("out", type=Path)
     parser.add_argument("--cols", type=int, default=512)
     parser.add_argument("--rows", type=int, default=1536)
+    parser.add_argument("--format", choices=("q4_0", "q6_k"), default="q4_0")
     args = parser.parse_args(argv)
     args.out.mkdir(parents=True, exist_ok=True)
 
-    fmt = common.load_format("q4_0")
+    fmt = common.load_format(args.format)
     rows = args.rows
     cols = args.cols
     tile_cols = 16
-    col_stride = (rows // 32) * 18
+    if args.format == "q4_0":
+        col_stride = (rows // 32) * 18
+    else:
+        col_stride = (rows // 256) * 210
     stride = np.dtype("bfloat16")
     _, inputs_rows = mmul.make_inputs(rows, 1, 4, 8)
     inputs_bits = np.asarray(inputs_rows, dtype=np.float32).astype(stride).view(
@@ -44,7 +48,7 @@ def main(argv=None) -> int:
         seed = 1 + tile_index
         if rows % 256 == 0:
             case = common.prepare_case(
-                fmt, "q4_0", seed, rows, tile_cols
+                fmt, args.format, seed, rows, tile_cols
             )
             raw = case.raw
             expected_weights = case.expected_weights
@@ -68,7 +72,7 @@ def main(argv=None) -> int:
     (args.out / "weights.bin").write_bytes(weights.tobytes())
     (args.out / "inputs.bin").write_bytes(inputs_bits.tobytes())
     (args.out / "expected.bin").write_bytes(expected_bits.tobytes())
-    print(f"wrote {args.out} ({rows}x{cols} Q4_0 smoke fixture)")
+    print(f"wrote {args.out} ({rows}x{cols} {args.format} smoke fixture)")
     return 0
 
 

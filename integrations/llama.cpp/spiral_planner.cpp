@@ -10,9 +10,9 @@
 namespace spiral::next {
 namespace {
 
-constexpr int32_t kTileRows = 64;
+constexpr int32_t kTileRows = spiral::next::cmd::kTileRows;
 constexpr int32_t kTileCols = 16;
-constexpr int32_t kFormatQ4_0 = 2;
+constexpr int32_t kFormatCode = spiral::next::cmd::kFormatCode;
 constexpr size_t kInputBytes = cmd::kBcW * 4;
 constexpr size_t kConfigBytes = cmd::kBcW * 4;
 constexpr size_t kOutputBytes = cmd::kOutW * 4;
@@ -39,7 +39,10 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     const ggml_tensor* weight = node->src[0];
     const ggml_tensor* input = node->src[1];
     if (weight == nullptr || input == nullptr) continue;
-    if (weight->type != GGML_TYPE_Q4_0 ||
+    const bool format_matches =
+        (kFormatCode == 2 && weight->type == GGML_TYPE_Q4_0) ||
+        (kFormatCode == 14 && weight->type == GGML_TYPE_Q6_K);
+    if (!format_matches ||
         (input->type != GGML_TYPE_BF16 && input->type != GGML_TYPE_F32)) {
       continue;
     }
@@ -117,7 +120,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
               group_output_bytes,
           };
           train.config_words[object * cmd::kBcW] =
-              static_cast<uint32_t>(kFormatQ4_0);
+              static_cast<uint32_t>(kFormatCode);
           train.config_words[object * cmd::kBcW + 1] = (wave == 0) ? 1 : 0;
           train.config_words[object * cmd::kBcW + 2] =
               static_cast<uint32_t>(active_col_tiles[g]);
@@ -142,7 +145,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
               source.data = static_cast<const uint8_t*>(weight->data) +
                             column * static_cast<size_t>(weight->nb[1]);
               source.stride = weight->nb[1];
-              source.format = kFormatQ4_0;
+              source.format = kFormatCode;
               source.rows = static_cast<int32_t>(rows);
               source.cols = kTileCols;
               source.group = static_cast<int32_t>(g);

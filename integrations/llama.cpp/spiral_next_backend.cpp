@@ -114,7 +114,12 @@ bool supports_mul_mat(const ggml_tensor* op) {
       op->src[3] != nullptr || op->type != GGML_TYPE_F32) {
     return false;
   }
-  if (weight->type != GGML_TYPE_Q4_0 || weight->view_src != nullptr ||
+  const bool format_matches =
+      (spiral::next::cmd::kFormatCode == 2 &&
+       weight->type == GGML_TYPE_Q4_0) ||
+      (spiral::next::cmd::kFormatCode == 14 &&
+       weight->type == GGML_TYPE_Q6_K);
+  if (!format_matches || weight->view_src != nullptr ||
       !ggml_is_contiguous(weight) || weight->ne[2] != 1 ||
       weight->ne[3] != 1) {
     return false;
@@ -127,7 +132,10 @@ bool supports_mul_mat(const ggml_tensor* op) {
   if (!ggml_is_contiguous(op) || op->ne[0] != weight->ne[1]) return false;
   const int64_t rows = weight->ne[0];
   const int64_t cols = weight->ne[1];
-  if (rows <= 0 || cols <= 0 || rows % 64 != 0) return false;
+  if (rows <= 0 || cols <= 0 ||
+      rows % spiral::next::cmd::kTileRows != 0) {
+    return false;
+  }
   const int64_t group_unit =
       spiral::next::cmd::kComputes * spiral::next::cmd::kRingSlots * 16;
   int64_t min_col_tiles =

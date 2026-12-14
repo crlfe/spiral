@@ -68,12 +68,16 @@ Q6_K_HEADERS = [
 ]
 FORMATS = {
     "q4_0": {
+        "code": 2,
+        "tile_rows": 64,
         "source": Q4_0_TILE_SOURCE,
         "headers": Q4_0_HEADERS,
         "split_bytes": 576,
         "bcast_bytes": 512,
     },
     "q6_k": {
+        "code": 14,
+        "tile_rows": 256,
         "source": Q6_K_TILE_SOURCE,
         "headers": Q6_K_HEADERS,
         "split_bytes": 3392,
@@ -326,6 +330,8 @@ def emit(
             "ring_slots": bands,
             "col_tiles": max_col_tiles,
             "tiles_per_object": tiles_per_object,
+            "format_code": FORMATS[format]["code"],
+            "tile_rows": FORMATS[format]["tile_rows"],
             "max_waves": MAX_WAVES,
             "bc_w": config.input_bcast_words,
             "sp_w": config.input_split_words,

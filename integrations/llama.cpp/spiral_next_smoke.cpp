@@ -38,11 +38,12 @@ std::vector<uint8_t> read_file(const std::string& path) {
 
 int main(int argc, char** argv) {
   if (argc < 3) {
-    std::cerr << "usage: spiral-next-smoke CASE_DIR XCLBIN\n";
+    std::cerr << "usage: spiral-next-smoke CASE_DIR XCLBIN [FORMAT]\n";
     return 2;
   }
   const std::string case_dir = argv[1];
   const std::string xclbin = argv[2];
+  const int format = argc > 3 ? std::stoi(argv[3]) : 2;
 
   const auto weight_bytes = read_file(case_dir + "/weights.bin");
   const auto input_bytes = read_file(case_dir + "/inputs.bin");
@@ -54,7 +55,9 @@ int main(int argc, char** argv) {
   if (kRows % 32 != 0) {
     throw std::runtime_error("unexpected smoke row count");
   }
-  const int64_t kColumnStride = (static_cast<int64_t>(kRows) / 32) * 18;
+  const int64_t kColumnStride =
+      format == 2 ? (static_cast<int64_t>(kRows) / 32) * 18
+                  : (static_cast<int64_t>(kRows) / 256) * 210;
   if (weight_bytes.size() % static_cast<size_t>(kColumnStride) != 0) {
     throw std::runtime_error("unexpected smoke weight fixture size");
   }
@@ -65,7 +68,8 @@ int main(int argc, char** argv) {
   }
 
   ggml_tensor weight{};
-  weight.type = GGML_TYPE_Q4_0;
+  weight.type =
+      format == 2 ? GGML_TYPE_Q4_0 : GGML_TYPE_Q6_K;
   weight.ne[0] = kRows;
   weight.ne[1] = kCols;
   weight.nb[1] = static_cast<size_t>(kColumnStride);
@@ -135,7 +139,7 @@ int main(int argc, char** argv) {
     return 1;
   }
   std::cout << "PASS: cached planner+runner " << kRows << "x" << kCols
-            << " Q4_0, " << elapsed_us << " us, worst bf16 ULP "
-            << worst_ulp << "\n";
+            << (format == 2 ? " Q4_0, " : " Q6_K, ") << elapsed_us
+            << " us, worst bf16 ULP " << worst_ulp << "\n";
   return 0;
 }
