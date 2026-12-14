@@ -8,6 +8,7 @@
 #include "train_template.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
@@ -52,6 +53,14 @@ struct Cache {
 };
 
 namespace {
+
+double opt_us() {
+  using Clock = std::chrono::steady_clock;
+  static const Clock::time_point epoch = Clock::now();
+  return std::chrono::duration<double, std::micro>(
+             Clock::now() - epoch)
+      .count();
+}
 
 uint64_t graph_key(const ggml_cgraph* cgraph) {
   uint64_t key = 0xcbf29ce484222325ull;
@@ -202,13 +211,20 @@ bool optimize(Cache& cache, ggml_cgraph* cgraph) {
         std::fprintf(stderr, "spiral next: cache hit %zu trains\n",
                      plan.entries.size());
       }
+      if (std::getenv("SPIRAL_NEXT_PROFILE") != nullptr) {
+        std::fprintf(stderr, "SPIRAL_PROFILE OPT_HIT nodes=%d entries=%zu t=%.1f\n",
+                     cgraph->n_nodes, plan.entries.size(), opt_us());
+      }
       return true;
     }
   }
 
   try {
+    const bool opt_profile = std::getenv("SPIRAL_NEXT_PROFILE") != nullptr;
+    const double opt_start = opt_profile ? opt_us() : 0.0;
     Planner planner;
     PlannedGraph planned = planner.plan(*cgraph);
+    const double plan_done = opt_profile ? opt_us() : 0.0;
     if (debug) {
       for (int32_t d = 0; d < cgraph->n_nodes; ++d) {
         const ggml_tensor* n = cgraph->nodes[d];
@@ -236,6 +252,7 @@ bool optimize(Cache& cache, ggml_cgraph* cgraph) {
     plan.id = cache.next_id++;
     plan.key = key;
     plan.entry_at.assign(static_cast<size_t>(cgraph->n_nodes), -1);
+    double prepare_us = 0.0;
     for (auto& pt : planned.trains) {
       if (pt.node_index < 0 || pt.node_index >= cgraph->n_nodes) continue;
       if (name_filter != nullptr &&
@@ -269,10 +286,12 @@ bool optimize(Cache& cache, ggml_cgraph* cgraph) {
       Chunk chunk;
       chunk.planned = std::move(pt);
       chunk.io.assign(chunk.planned.io_bytes, 0);
+      const double prep_start = opt_profile ? opt_us() : 0.0;
       chunk.weights = std::make_shared<TrainWeights>(
           cache.runner->prepare(chunk.planned.train,
                                 chunk.planned.weights.data(),
                                 chunk.planned.weights.size()));
+      if (opt_profile) prepare_us += opt_us() - prep_start;
       entry.chunks.push_back(std::move(chunk));
     }
 
@@ -289,6 +308,13 @@ bool optimize(Cache& cache, ggml_cgraph* cgraph) {
       std::fprintf(stderr, "spiral next: cached %zu trains for %d nodes\n",
                    plan.entries.size(), cgraph->n_nodes);
     }
+    if (opt_profile) {
+      std::fprintf(
+          stderr,
+          "SPIRAL_PROFILE OPT_MISS nodes=%d entries=%zu plan_us=%.1f prepare_us=%.1f total_us=%.1f t=%.1f\n",
+          cgraph->n_nodes, plan.entries.size(), plan_done - opt_start,
+          prepare_us, opt_us() - opt_start, opt_us());
+    }
     const uint32_t id = plan.id;
     cache.key_to_id.emplace(key, id);
     cache.plans.emplace(id, std::move(plan));
@@ -300,6 +326,14 @@ bool optimize(Cache& cache, ggml_cgraph* cgraph) {
 }
 
 namespace {
+
+double profile_us() {
+  using Clock = std::chrono::steady_clock;
+  static const Clock::time_point epoch = Clock::now();
+  return std::chrono::duration<double, std::micro>(
+             Clock::now() - epoch)
+      .count();
+}
 
 bool run_cpu_range(ggml_backend* cpu, ggml_cgraph* cgraph, int32_t node,
                    int32_t count) {
@@ -577,12 +611,30 @@ ComputeStatus compute(Cache& cache, ggml_cgraph* cgraph, ggml_backend* cpu) {
   }
   if (plan == nullptr) return ComputeStatus::none;
 
+  const bool profile = std::getenv("SPIRAL_NEXT_PROFILE") != nullptr;
+  static int profile_call = 0;
+  const int call_id = ++profile_call;
+  const double call_start = profile ? profile_us() : 0.0;
+  double planned_us = 0.0;
+  double cpu_us = 0.0;
+  int32_t planned_entries = 0;
+  int32_t cpu_nodes = 0;
   int32_t cpu_run_start = -1;
   auto flush_cpu = [&](int32_t end) -> bool {
     if (cpu_run_start < 0) return true;
     const int32_t start = cpu_run_start;
     cpu_run_start = -1;
-    return run_cpu_range(cpu, cgraph, start, end - start);
+    const double t0 = profile ? profile_us() : 0.0;
+    const bool ok = run_cpu_range(cpu, cgraph, start, end - start);
+    const double us = profile ? profile_us() - t0 : 0.0;
+    if (profile) {
+      cpu_us += us;
+      cpu_nodes += end - start;
+      std::fprintf(stderr,
+                   "SPIRAL_PROFILE CPU call=%d start=%d count=%d us=%.1f\n",
+                   call_id, start, end - start, us);
+    }
+    return ok;
   };
   int32_t i = 0;
   for (; i < cgraph->n_nodes; ++i) {
@@ -609,14 +661,40 @@ ComputeStatus compute(Cache& cache, ggml_cgraph* cgraph, ggml_backend* cpu) {
         continue;
       }
       if (!flush_cpu(i)) return ComputeStatus::failed;
-      if (!execute_entry(cache, plan->entries[entry_at], cgraph)) {
-        return ComputeStatus::failed;
+      const double entry_start = profile ? profile_us() : 0.0;
+      const bool entry_ok =
+          execute_entry(cache, plan->entries[entry_at], cgraph);
+      const double entry_us = profile ? profile_us() - entry_start : 0.0;
+      if (profile) {
+        planned_us += entry_us;
+        ++planned_entries;
+        const Entry& entry = plan->entries[entry_at];
+        const Chunk* first_chunk = entry.chunks.empty() ? nullptr : &entry.chunks[0];
+        const size_t waves = first_chunk == nullptr
+                                 ? 0
+                                 : first_chunk->planned.train.waves.size();
+        size_t io_bytes = 0;
+        for (const Chunk& chunk : entry.chunks) io_bytes += chunk.io.size();
+        std::fprintf(
+            stderr,
+            "SPIRAL_PROFILE ENTRY call=%d node=%d name=%s nodes=%zu chunks=%zu waves=%zu io=%zu us=%.1f\n",
+            call_id, i, node->name ? node->name : "",
+            entry.node_indices.size(), entry.chunks.size(), waves, io_bytes,
+            entry_us);
       }
+      if (!entry_ok) return ComputeStatus::failed;
       continue;
     }
     if (cpu_run_start < 0) cpu_run_start = i;
   }
   if (!flush_cpu(cgraph->n_nodes)) return ComputeStatus::failed;
+  if (profile) {
+    std::fprintf(
+        stderr,
+        "SPIRAL_PROFILE CALL call=%d nodes=%d entries=%d planned_us=%.1f cpu_nodes=%d cpu_us=%.1f total_us=%.1f\n",
+        call_id, cgraph->n_nodes, planned_entries, planned_us, cpu_nodes,
+        cpu_us, profile_us() - call_start);
+  }
   return ComputeStatus::done;
 }
 
