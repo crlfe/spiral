@@ -23,8 +23,11 @@ from pathlib import Path
 
 import numpy as np
 from aie import iron
+from aie.dialects import arith
+from aie.dialects._arith_enum_gen import CmpIPredicate
 from aie.helpers.taplib import TensorAccessPattern
-from aie.iron.controlflow import range_ as iron_range_
+from aie.ir import IndexType, IntegerType
+from aie.iron.controlflow import if_, range_ as iron_range_
 
 HERE = Path(__file__).resolve().parent
 NPU_DIR = HERE / "npu"
@@ -170,27 +173,58 @@ def build(
                 split_receive.release(0)
         else:
             active_col_tiles = config_obj.buf[2]
+            object_count = config_obj.buf[3]
+            index_ty = IndexType.get()
+            i32 = IntegerType.get_signless(32)
+            zero_i32 = arith.constant(i32, 0)
+            one_i32 = arith.constant(i32, 1)
+            two_i32 = arith.constant(i32, 2)
+            objects_base = arith.constant(index_ty, 4)
+
+            def process_object(packed, band, object_index):
+                obj_index = arith.index_cast(index_ty, object_index)
+                tile_count = config_obj.buf[
+                    arith.addi(objects_base, obj_index)
+                ]
+                first_col_tile = object_index * tiles_per_object
+                tile_kernel(
+                    packed,
+                    input_obj.buf,
+                    config_obj.buf,
+                    ctx.config,
+                    ctx.accum,
+                    band * max_col_tiles + first_col_tile,
+                    first_col_tile,
+                    tile_count,
+                    out.buf,
+                )
+
             for band in range(bands):
                 out = ctx.output[band]
                 out.prod.acquire(1)
-                for object_index in iron_range_(
-                    active_col_tiles // tiles_per_object
-                ):
-                    split_receive.start(0, sp_w)
-                    packed = split_receive.take(0)
-                    first_col_tile = object_index * tiles_per_object
-                    tile_kernel(
-                        packed,
-                        input_obj.buf,
-                        config_obj.buf,
-                        ctx.config,
-                        ctx.accum,
-                        band * max_col_tiles + first_col_tile,
-                        first_col_tile,
-                        tiles_per_object,
-                        out.buf,
-                    )
-                    split_receive.release(0)
+                with if_(arith.cmpi(CmpIPredicate.sgt, object_count, zero_i32)):
+                    for pair in iron_range_(object_count // 2):
+                        p2 = arith.muli(arith.index_cast(i32, pair), two_i32)
+                        split_receive.start(0, sp_w)
+                        split_receive.start(1, sp_w)
+                        packed0 = split_receive.take(0)
+                        process_object(packed0, band, p2)
+                        split_receive.release(0)
+                        packed1 = split_receive.take(1)
+                        process_object(packed1, band, arith.addi(p2, one_i32))
+                        split_receive.release(1)
+                    with if_(
+                        arith.cmpi(
+                            CmpIPredicate.eq,
+                            arith.remui(object_count, two_i32),
+                            one_i32,
+                        )
+                    ):
+                        last = arith.subi(object_count, one_i32)
+                        split_receive.start(0, sp_w)
+                        packed = split_receive.take(0)
+                        process_object(packed, band, last)
+                        split_receive.release(0)
                 out.cons.release(1)
         input_obj.prod.release(1)
         config_obj.prod.release(1)

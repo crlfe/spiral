@@ -342,6 +342,25 @@ TrainWeights Runner::prepare(const Train& train, const WeightSource* sources,
       if (tiles_per_object != static_cast<size_t>(kObjectTiles)) {
         throw std::runtime_error("split object tile count mismatch");
       }
+      size_t group_sources = 0;
+      for (size_t candidate = 0; candidate < count; ++candidate) {
+        const WeightSource& source = sources[candidate];
+        if (source.group == static_cast<int32_t>(g) ||
+            source.group < 0) {
+          ++group_sources;
+        }
+      }
+      if (group_sources == 0 ||
+          group_sources % (kRingSlots * kComputes) != 0) {
+        throw std::runtime_error("split sources are not ring aligned");
+      }
+      const size_t col_tiles =
+          group_sources / (kRingSlots * kComputes);
+      if (col_tiles == 0 || col_tiles > static_cast<size_t>(kColTiles)) {
+        throw std::runtime_error("split sources have invalid col_tiles");
+      }
+      const size_t objects_per_band =
+          (col_tiles + tiles_per_object - 1) / tiles_per_object;
       if (span.bytes % object_bytes != 0) {
         throw std::runtime_error("split span is not object aligned");
       }
@@ -356,18 +375,21 @@ TrainWeights Runner::prepare(const Train& train, const WeightSource* sources,
       }
       const size_t objects_per_band_compute =
           objects_per_wave / (kRingSlots * kComputes);
-      const size_t col_tiles = objects_per_band_compute * tiles_per_object;
-      if (col_tiles == 0 || col_tiles > static_cast<size_t>(kColTiles)) {
-        throw std::runtime_error("split span has invalid col_tiles");
+      if (objects_per_band_compute != objects_per_band) {
+        throw std::runtime_error("split span has wrong object count");
       }
       for (size_t i = 0; i < objects; ++i) {
         const size_t wave = i / objects_per_wave;
         const size_t rem = i % objects_per_wave;
         const size_t compute = rem % kComputes;
         const size_t band_object = rem / kComputes;
-        const size_t slot = band_object / objects_per_band_compute;
-        const size_t object_in_band = band_object % objects_per_band_compute;
-        for (size_t t = 0; t < tiles_per_object; ++t) {
+        const size_t slot = band_object / objects_per_band;
+        const size_t object_in_band = band_object % objects_per_band;
+        const size_t remaining =
+            col_tiles - object_in_band * tiles_per_object;
+        const size_t tile_count =
+            std::min(tiles_per_object, remaining);
+        for (size_t t = 0; t < tile_count; ++t) {
           const size_t col_tile = object_in_band * tiles_per_object + t;
           size_t source_index = count;
           int best_score = -1;

@@ -26,10 +26,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
   const int32_t group_unit_cols =
       cmd::kComputes * cmd::kRingSlots * kTileCols;
   const int32_t max_col_tiles = cmd::kColTiles;
-  int32_t min_col_tiles = (max_col_tiles == 1) ? 1 : 2;
-  if (cmd::kObjectTiles > min_col_tiles) {
-    min_col_tiles = cmd::kObjectTiles;
-  }
+  const int32_t min_col_tiles = (max_col_tiles == 1) ? 1 : 2;
   const int64_t chunk_capacity =
       static_cast<int64_t>(cmd::kGroups) * group_unit_cols * max_col_tiles;
 
@@ -103,7 +100,8 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
       train.train.weights.resize(cmd::kGroups);
       for (size_t g = 0; g < active_col_tiles.size(); ++g) {
         const int32_t objects_per_band =
-            active_col_tiles[g] / cmd::kObjectTiles;
+            (active_col_tiles[g] + cmd::kObjectTiles - 1) /
+            cmd::kObjectTiles;
         const size_t group_weight_bytes =
             waves * cmd::kRingSlots * static_cast<size_t>(objects_per_band) *
             cmd::kComputes * cmd::kSpW * 4;
@@ -128,8 +126,20 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
           train.config_words[object * cmd::kBcW] =
               static_cast<uint32_t>(kFormatCode);
           train.config_words[object * cmd::kBcW + 1] = (wave == 0) ? 1 : 0;
+          const int32_t col_tiles = active_col_tiles[g];
+          const int32_t objects_per_band =
+              (col_tiles + cmd::kObjectTiles - 1) / cmd::kObjectTiles;
           train.config_words[object * cmd::kBcW + 2] =
-              static_cast<uint32_t>(active_col_tiles[g]);
+              static_cast<uint32_t>(col_tiles);
+          train.config_words[object * cmd::kBcW + 3] =
+              static_cast<uint32_t>(objects_per_band);
+          for (int32_t obj = 0; obj < objects_per_band; ++obj) {
+            const int32_t remaining = col_tiles - obj * cmd::kObjectTiles;
+            const int32_t tiles =
+                std::min(cmd::kObjectTiles, remaining);
+            train.config_words[object * cmd::kBcW + 4 + obj] =
+                static_cast<uint32_t>(tiles);
+          }
         }
       }
 

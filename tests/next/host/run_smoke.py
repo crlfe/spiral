@@ -31,7 +31,7 @@ def main() -> int:
             "--max-col-tiles",
             "8",
             "--tiles-per-object",
-            "2",
+            "4",
             "--format",
             "q4_0",
         ],
