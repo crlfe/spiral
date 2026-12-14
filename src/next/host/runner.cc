@@ -175,38 +175,61 @@ TrainWeights Runner::prepare(const Train& train, const WeightSource* sources,
 
   // Repack each canonical source once. Quantized sources map to split objects;
   // already-prepared sources keep the old per-group copy path.
-  std::vector<std::vector<uint8_t>> tiles(count);
+  std::vector<std::vector<uint8_t>> tile_blobs(count);
+  std::vector<size_t> tile_counts(count, 0);
+  size_t tile_bytes = 0;
   bool any_tile = false;
   for (size_t i = 0; i < count; ++i) {
     const WeightSource& source = sources[i];
     if (!source.data) throw std::runtime_error("missing weight source data");
     if ((source.format == 2 || source.format == 14) && source.rows > 0 &&
         source.cols > 0) {
-      if (source.rows != 256 || source.cols != 16) {
-        throw std::runtime_error(
-            "quantized prepare currently expects a 256x16 source");
+      if (source.cols != 16) {
+        throw std::runtime_error("quantized prepare expects 16 columns");
       }
       if (source.format == 2) {
+        if (source.rows % 256 != 0) {
+          throw std::runtime_error("Q4_0 prepare expects 256-row multiples");
+        }
         const int64_t stride =
-            source.stride > 0 ? source.stride : (256 / 32) * 18;
+            source.stride > 0 ? source.stride : (source.rows / 32) * 18;
+        const size_t rows_tiles = static_cast<size_t>(source.rows) / 256;
         std::vector<uint8_t> transport(
-            spiral::quants::q4_0::kPackedTransportTileBytes);
+            rows_tiles * spiral::quants::q4_0::kPackedTransportTileBytes);
         const int64_t bytes = spiral::quants::q4_0::repack_weights(
-            source.data, stride, transport.data(), transport.size(), 256, 16);
+            source.data, stride, transport.data(), transport.size(),
+            source.rows, 16);
         if (bytes != static_cast<int64_t>(transport.size())) {
           throw std::runtime_error("Q4_0 source repack failed");
         }
         constexpr size_t kRecord = spiral::quants::q4_0::kPackedRecordBytes;
-        tiles[i].resize(2 * kRecord);
-        std::memcpy(tiles[i].data(), transport.data(), kRecord);
-        std::memcpy(tiles[i].data() + kRecord,
-                    transport.data() + 4 * kRecord, kRecord);
+        constexpr size_t kPair = 2 * kRecord;
+        tile_bytes = kPair;
+        tile_counts[i] = static_cast<size_t>(source.rows) / 64;
+        tile_blobs[i].resize(tile_counts[i] * kPair);
+        for (size_t tile = 0; tile < tile_counts[i]; ++tile) {
+          const size_t transport_at =
+              (tile / 4) * spiral::quants::q4_0::kPackedTransportTileBytes;
+          const size_t record = tile % 4;
+          uint8_t* dst = tile_blobs[i].data() + tile * kPair;
+          std::memcpy(dst, transport.data() + transport_at + record * kRecord,
+                      kRecord);
+          std::memcpy(dst + kRecord,
+                      transport.data() + transport_at + (4 + record) * kRecord,
+                      kRecord);
+        }
       } else {
+        if (source.rows % 256 != 0) {
+          throw std::runtime_error("Q6_K prepare expects 256-row multiples");
+        }
         const int64_t stride = source.stride > 0 ? source.stride : 210;
-        tiles[i].resize(spiral::quants::q6_k::kPackedTransportTileBytes);
+        tile_bytes = spiral::quants::q6_k::kPackedTransportTileBytes;
+        tile_counts[i] = static_cast<size_t>(source.rows) / 256;
+        tile_blobs[i].resize(tile_counts[i] * tile_bytes);
         const int64_t bytes = spiral::quants::q6_k::repack_weights(
-            source.data, stride, tiles[i].data(), tiles[i].size(), 256, 16);
-        if (bytes != static_cast<int64_t>(tiles[i].size())) {
+            source.data, stride, tile_blobs[i].data(), tile_blobs[i].size(),
+            source.rows, 16);
+        if (bytes != static_cast<int64_t>(tile_blobs[i].size())) {
           throw std::runtime_error("Q6_K source repack failed");
         }
       }
@@ -214,10 +237,13 @@ TrainWeights Runner::prepare(const Train& train, const WeightSource* sources,
     }
   }
   if (any_tile) {
-    for (const auto& tile : tiles) {
-      if (tile.empty()) {
+    for (size_t i = 0; i < count; ++i) {
+      if (tile_blobs[i].empty()) {
         throw std::runtime_error("mixed prepared and canonical weight sources");
       }
+    }
+    if (count != 1 && count != 2) {
+      throw std::runtime_error("quantized prepare expects one or two sources");
     }
   }
 
@@ -225,25 +251,22 @@ TrainWeights Runner::prepare(const Train& train, const WeightSource* sources,
     const Span& span = train.weights[g];
     if (!span.bytes) continue;
     if (any_tile) {
-      const size_t tile_bytes = tiles[0].size();
       if (span.bytes % tile_bytes != 0) {
         throw std::runtime_error("split span is not tile aligned");
       }
       const size_t objects = span.bytes / tile_bytes;
       for (size_t i = 0; i < objects; ++i) {
-        size_t source_index = 0;
-        if (count == 1) {
-          source_index = 0;
-        } else if (count == 2) {
-          source_index = (i / kComputes) % 2;
-        } else {
-          source_index = i % count;
+        const size_t wave = i / (kRingSlots * kComputes);
+        const size_t slot = (i / kComputes) % kRingSlots;
+        const size_t source_index = (count == 1) ? 0 : slot;
+        const size_t tile_index = wave;
+        if (source_index >= count || tile_index >= tile_counts[source_index]) {
+          throw std::runtime_error("not enough weight tiles for split object");
         }
-        if (source_index >= count) {
-          throw std::runtime_error("missing weight source for split object");
-        }
-        std::memcpy(mapped + span.offset + i * tile_bytes,
-                    tiles[source_index].data(), tile_bytes);
+        std::memcpy(
+            mapped + span.offset + i * tile_bytes,
+            tile_blobs[source_index].data() + tile_index * tile_bytes,
+            tile_bytes);
       }
     } else {
       const size_t source_index = (count == 1) ? 0 : g;

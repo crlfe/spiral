@@ -7,8 +7,9 @@
 // XRT stays in runner.cc, behind the pimpl.
 //
 // The implementation consumes the generated 8x4 command template and its
-// Q4_0 or Q6_K compute program. All groups must be active in every wave; the
-// remaining format/epilogue variants fill in as the template grows.
+// Q4_0 or Q6_K compute program. A train's waves are reduction steps; config
+// word 1 clears the persistent accumulator. All groups must be active in every
+// wave; the remaining format/epilogue variants fill in as the template grows.
 
 #include <cstddef>
 #include <cstdint>
@@ -81,9 +82,9 @@ class TrainTicket {
 // Canonical weight bytes for one source tensor. The runner repacks these into
 // the train's weight buffer; the plan only describes the destination.
 //
-// The initial Q4_0/Q6_K path accepts one canonical 256x16 source and repeats
-// its packed tile across the group's split slots. A zero rows/cols falls back
-// to copying already-prepared bytes.
+// The Q4_0/Q6_K path packs each reduction tile from one or two canonical
+// sources and maps the tiles to split slots in wave order. A zero rows/cols
+// falls back to copying already-prepared bytes.
 struct WeightSource {
   const uint8_t* data = nullptr;
   int64_t stride = 0;           // bytes per weights column

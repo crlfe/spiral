@@ -22,7 +22,8 @@ a problem in the previous design.
   `build/xclbin.txt`.
 - `npu/command.py`: command-stream chunking and template-header emission.
 - `host/plan.h`, `host/runner.h`, `host/runner.cc`: C++ train plan and runner
-  implementation.
+  implementation. A train's waves are reduction steps; config word 1 clears the
+  persistent accumulator on the first step.
 - `npu/q4_0_tile.aie.cc`: one real Q4_0 64-row x 16-column compute tile.
 - `npu/q6_k_tile.aie.cc`: one real Q6_K 256-row x 16-column compute tile.
 - [`../../integrations/llama.cpp/spiral_planner.h`](../../integrations/llama.cpp/spiral_planner.h):

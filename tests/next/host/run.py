@@ -30,6 +30,8 @@ def main() -> int:
                 str(case),
                 "--format",
                 name,
+                "--waves",
+                str(waves),
             ],
             check=True,
         )

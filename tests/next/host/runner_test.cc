@@ -50,22 +50,21 @@ int check_outputs(const std::vector<uint32_t>& io, size_t waves,
   constexpr size_t kOutW = spiral::next::cmd::kOutW;
   const size_t input_words = waves * kGroups * kBcW;
   const auto* bits = reinterpret_cast<const uint16_t*>(io.data());
-  for (size_t wave = 0; wave < waves; ++wave) {
-    for (size_t group = 0; group < kGroups; ++group) {
-      const size_t seed = wave * kGroups + group;
-      const size_t out_base =
-          (input_words + seed * kRingSlots * kComputes * kOutW) * 2;
-      for (size_t slot = 0; slot < kRingSlots; ++slot) {
-        for (size_t compute = 0; compute < kComputes; ++compute) {
-          const uint16_t* out =
-              bits + out_base + (slot * kComputes + compute) * kOutW * 2;
-          for (size_t i = 0; i < expected[slot].size(); ++i) {
-            if (out[i] != expected[slot][i]) {
-              std::cerr << "FAIL w" << wave << " g" << group << " s" << slot
-                        << " c" << compute << " i" << i << ": " << out[i]
-                        << " want " << expected[slot][i] << "\n";
-              return 1;
-            }
+  const size_t wave = waves - 1;
+  for (size_t group = 0; group < kGroups; ++group) {
+    const size_t seed = wave * kGroups + group;
+    const size_t out_base =
+        (input_words + seed * kRingSlots * kComputes * kOutW) * 2;
+    for (size_t slot = 0; slot < kRingSlots; ++slot) {
+      for (size_t compute = 0; compute < kComputes; ++compute) {
+        const uint16_t* out =
+            bits + out_base + (slot * kComputes + compute) * kOutW * 2;
+        for (size_t i = 0; i < expected[slot].size(); ++i) {
+          if (out[i] != expected[slot][i]) {
+            std::cerr << "FAIL final w" << wave << " g" << group << " s"
+                      << slot << " c" << compute << " i" << i << ": "
+                      << out[i] << " want " << expected[slot][i] << "\n";
+            return 1;
           }
         }
       }
@@ -113,9 +112,11 @@ int main(int argc, char** argv) {
   const std::vector<uint8_t>* canonical[2] = {&canonical0, &canonical1};
   for (size_t i = 0; i < 2; ++i) {
     sources[i].data = canonical[i]->data();
-    sources[i].stride = (format == 2) ? 144 : 210;
+    sources[i].stride = canonical[i]->size() / 16;
     sources[i].format = format;
-    sources[i].rows = 256;
+    sources[i].rows = (format == 2)
+                          ? static_cast<int32_t>(sources[i].stride / 18 * 32)
+                          : static_cast<int32_t>(sources[i].stride / 210 * 256);
     sources[i].cols = 16;
   }
 
@@ -143,14 +144,27 @@ int main(int argc, char** argv) {
   }
 
   std::vector<uint32_t> configs(waves * kGroups * kBcW, 0);
-  for (size_t seed = 0; seed < waves * kGroups; ++seed) {
-    configs[seed * kBcW] = format;
+  for (size_t wave = 0; wave < waves; ++wave) {
+    for (size_t group = 0; group < kGroups; ++group) {
+      const size_t seed = wave * kGroups + group;
+      configs[seed * kBcW] = format;
+      configs[seed * kBcW + 1] = (wave == 0) ? 1 : 0;
+    }
   }
 
   std::vector<uint32_t> io(input_words + output_words, 0);
   auto* io_bytes = reinterpret_cast<uint8_t*>(io.data());
-  for (size_t seed = 0; seed < waves * kGroups; ++seed) {
-    std::memcpy(io_bytes + seed * kBcW * 4, inputs.data(), inputs.size());
+  const size_t input_object_bytes = kBcW * 4;
+  if (inputs.size() < waves * input_object_bytes) {
+    throw std::runtime_error("input fixture is too short");
+  }
+  for (size_t wave = 0; wave < waves; ++wave) {
+    for (size_t group = 0; group < kGroups; ++group) {
+      const size_t seed = wave * kGroups + group;
+      std::memcpy(io_bytes + seed * input_object_bytes,
+                  inputs.data() + wave * input_object_bytes,
+                  input_object_bytes);
+    }
   }
 
   HostBuffers buffers;

@@ -67,7 +67,8 @@ NPU attached.
   patch table; `run.py` builds and runs the C++ driver.
 - `host/`: C++ `Runner` test against Q4_0 and Q6_K trains. `gen_case.py`
   emits deterministic fixtures; `src/next/build.py` emits the format-specific
-  1x1 and 8x4 command templates; `run.py` runs one-wave and three-wave trains.
+  1x1 and 8x4 command templates; `run.py` runs one-wave and three-wave K-step
+  trains.
 
 ## Examples
 

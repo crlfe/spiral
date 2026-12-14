@@ -90,7 +90,7 @@ def build(groups: int, computes: int, format: str):
         input_bcast_bytes=spec["bcast_bytes"],
         input_split_bytes=spec["split_bytes"],
         output_bytes=128,
-        accum_bytes=256,
+        accum_bytes=512,
         config_bytes=64,
     )
     bc_w = config.input_bcast_words
@@ -105,9 +105,12 @@ def build(groups: int, computes: int, format: str):
         f"{format}_tile",
         arg_types=[
             np.ndarray[(sp_w,), np.dtype[np.int32]],
+            np.ndarray[(sp_w,), np.dtype[np.int32]],
             np.ndarray[(bc_w,), np.dtype[np.int32]],
             np.ndarray[(bc_w,), np.dtype[np.int32]],
             np.ndarray[(CONFIG_LEN,), np.dtype[np.int32]],
+            np.ndarray[(128,), np.dtype[np.float32]],
+            np.ndarray[(out_w,), np.dtype[np.int32]],
             np.ndarray[(out_w,), np.dtype[np.int32]],
         ],
         include_dirs=[str(SRC_ROOT)],
@@ -123,17 +126,22 @@ def build(groups: int, computes: int, format: str):
         split_receive.start(0, sp_w)
         split_receive.start(1, sp_w)
         splits = (split_receive.take(0), split_receive.take(1))
-        for slot in range(RING_SLOTS):
-            out = ctx.output[slot]
-            out.prod.acquire(1)
-            tile_kernel(
-                splits[slot],
-                input_obj.buf,
-                config_obj.buf,
-                ctx.config,
-                out.buf,
-            )
-            out.cons.release(1)
+        out0 = ctx.output[0]
+        out1 = ctx.output[1]
+        out0.prod.acquire(1)
+        out1.prod.acquire(1)
+        tile_kernel(
+            splits[0],
+            splits[1],
+            input_obj.buf,
+            config_obj.buf,
+            ctx.config,
+            ctx.accum,
+            out0.buf,
+            out1.buf,
+        )
+        out1.cons.release(1)
+        out0.cons.release(1)
         split_receive.release(1)
         split_receive.release(0)
         input_obj.prod.release(1)
@@ -247,7 +255,7 @@ def emit(out: Path, groups: int, computes: int, format: str) -> None:
         input_bcast_bytes=FORMATS[format]["bcast_bytes"],
         input_split_bytes=FORMATS[format]["split_bytes"],
         output_bytes=128,
-        accum_bytes=256,
+        accum_bytes=512,
         config_bytes=64,
     )
     out.mkdir(parents=True, exist_ok=True)

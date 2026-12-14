@@ -1,9 +1,10 @@
-// One Q6_K transport tile for the next-design compute tile.
+// Two Q6_K output bands for one reduction step.
 //
-// The split stream delivers one packed 256-row x 16-column Q6_K transport
-// tile. The broadcast stream delivers one 256-row step of four bf16 input
-// vectors. The kernel checks the config header, accumulates the Q6_K tile,
-// and stores bf16 outputs in the native [column tile][input vec][8] order.
+// Each split slot carries one 256-row x 16-column Q6_K tile for a different
+// output band. Both bands share the broadcasted 256-row input step. The kernel
+// keeps a persistent f32 accumulator and either clears it (the first K step)
+// or accumulates into it; both bands are written as bf16 on every step so the
+// output ring stays balanced. Only the final step's output is meaningful.
 
 #include <stdint.h>
 
@@ -20,24 +21,32 @@ constexpr int kTileCols = 16;
 constexpr int kOutputsElems = 4 * kTileCols;
 
 static_assert(kTileRows == spiral::quants::q6_k::kTransportTileRows);
-static_assert(kTileCols == spiral::quants::q6_k::kTransportTileCols);
 
 }  // namespace
 
-extern "C" void q6_k_tile(const uint8_t* packed,
+extern "C" void q6_k_tile(const uint8_t* packed0,
+                          const uint8_t* packed1,
                           const uint16_t* inputs,
                           const int32_t* config,
                           int32_t* config_out,
-                          bfloat16* output) {
+                          float* accum,
+                          bfloat16* out0,
+                          bfloat16* out1) {
   for (int32_t i = 0; i < kConfigWords; ++i) config_out[i] = config[i];
   if (config[0] != kFormatQ6K) return;
+  if (config[1] != 0) {
+    for (int i = 0; i < 2 * kOutputsElems; ++i) accum[i] = 0.0f;
+  }
 
   aie::scoped_mode rounding{aie::rounding_mode::conv_even};
-  alignas(64) float accum[kOutputsElems] = {};
   spiral::quants::q6_k::unpack_mmul<kTileRows, kTileCols>(
-      packed, reinterpret_cast<const bfloat16*>(inputs), accum);
+      packed0, reinterpret_cast<const bfloat16*>(inputs), accum);
+  spiral::quants::q6_k::unpack_mmul<kTileRows, kTileCols>(
+      packed1, reinterpret_cast<const bfloat16*>(inputs),
+      accum + kOutputsElems);
 
   for (int i = 0; i < kOutputsElems; ++i) {
-    output[i] = bfloat16(accum[i]);
+    out0[i] = bfloat16(accum[i]);
+    out1[i] = bfloat16(accum[kOutputsElems + i]);
   }
 }
