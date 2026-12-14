@@ -1,4 +1,4 @@
-"""Exercise the compute-pushed DynamicReceive from src/next.
+"""Exercise the compute-pushed DynamicReceive from src/next/npu.
 
 Two tiles of different sizes flow shim -> MemTile -> compute. The compute tile
 patches each receive length, ping-pongs two L1 buffers, and checksums each
@@ -46,7 +46,7 @@ from aie.iron import (
 from aie.iron.device import Tile
 from aie.utils.benchmark import run_iters
 
-SRC_NEXT = Path(__file__).resolve().parents[2] / "src" / "next"
+SRC_NEXT = Path(__file__).resolve().parents[2] / "src" / "next" / "npu"
 if str(SRC_NEXT) not in sys.path:
     sys.path.insert(0, str(SRC_NEXT))
 

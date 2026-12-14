@@ -55,7 +55,7 @@ import argparse
 import math
 from dataclasses import dataclass, field
 
-# The fixed design in src/next.
+# The fixed design in src/next/npu.
 GROUPS = 8
 COMPUTES_PER_GROUP = 4
 COMPUTE_TILES = GROUPS * COMPUTES_PER_GROUP
@@ -746,7 +746,7 @@ QUANT_BITS_PER_WEIGHT = {
 }
 
 # Transport sizes and one-token activation/output sizes. Keep these in sync
-# with the fixed Design buffers in src/next/design.py.
+# with the fixed Design buffers in src/next/npu/design.py.
 TOKEN_BYTES = 2
 ACTIVATION_ELEMS = 512
 INPUT_BCAST_WORDS = 256

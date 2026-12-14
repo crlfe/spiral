@@ -11,13 +11,16 @@ a problem in the previous design.
 - Runtime programs overlap transfers and execution.
 - Compute programs are built for the fixed configuration and loaded dynamically.
 
-## Files
+## Layout
 
-- `design.py`: fixed topology, contexts, rings, and DMA programs.
-- `dynamic_dma.py`: compute-pushed channels and a ping-pong receive with
+- `npu/design.py`: fixed topology, contexts, rings, and DMA programs.
+- `npu/dynamic_dma.py`: compute-pushed channels and a ping-pong receive with
   runtime-patched transfer lengths.
-- `grouped_loop.h`: grouped tail decomposition for C++ kernels.
-- `pinned.py`: pinned switchbox and shim routing for the broadcast tree.
+- `npu/grouped_loop.h`: grouped tail decomposition for C++ kernels.
+- `npu/pinned.py`: pinned switchbox and shim routing for the broadcast tree.
+- `host/plan.h`, `host/runner.h`: C++ train plan and runner API sketches.
+- [`../../integrations/llama.cpp/spiral_planner.h`](../../integrations/llama.cpp/spiral_planner.h):
+  GGML-facing planner declaration.
 
 Tests and benchmarks live in [`../../tests/next`](../../tests/next).
 

@@ -3,7 +3,7 @@
 # `tests/next` tests
 
 Integration tests and probes for the design in
-[`../../src/next`](../../src/next). Run them from the repository root with the
+[`../../src/next/npu`](../../src/next/npu). Run them from the repository root with the
 NPU attached.
 
 ## Tests
@@ -12,7 +12,7 @@ NPU attached.
   `--bcast auto|group|all`.
 - `memory.py`: mmul-shaped transport bandwidth probe.
 - `dynamic_dma.py`: mixed-size compute-pushed receives through
-  `src/next/dynamic_dma.py`; `--check` validates the generated IR without the
+  `src/next/npu/dynamic_dma.py`; `--check` validates the generated IR without the
   NPU.
 - `dynamic_sequence.py`: runtime config sequencing through `DynamicReceive`.
   One compiled shape runs several `(count, size)` pairs, including even, odd
@@ -101,5 +101,5 @@ python tests/next/run_plan.py --model gemma4_e2b_q4_0 --algorithm optimal
 python tests/next/run_plan.py --model gemma4_e2b_q4_0 --wave 19
 ```
 
-Each test inserts `src/next` on `sys.path` itself; no environment setup beyond
+Each test inserts `src/next/npu` on `sys.path` itself; no environment setup beyond
 `tools/env.sh` is required.

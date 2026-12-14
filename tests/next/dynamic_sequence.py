@@ -49,7 +49,7 @@ from aie.iron.controlflow import if_, range_
 from aie.iron.device import Tile
 from aie.utils.benchmark import run_iters
 
-SRC_NEXT = Path(__file__).resolve().parents[2] / "src" / "next"
+SRC_NEXT = Path(__file__).resolve().parents[2] / "src" / "next" / "npu"
 if str(SRC_NEXT) not in sys.path:
     sys.path.insert(0, str(SRC_NEXT))
 

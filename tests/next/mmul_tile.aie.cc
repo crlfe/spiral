@@ -1,7 +1,7 @@
 #include <stdint.h>
 #include <aie_api/aie.hpp>
 
-#include "next/grouped_loop.h"
+#include "next/npu/grouped_loop.h"
 
 #ifndef MMUL_TILE_COLUMNS
 #define MMUL_TILE_COLUMNS 16

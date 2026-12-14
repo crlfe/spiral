@@ -42,7 +42,7 @@ from aie import iron
 from aie.helpers.taplib import TensorAccessPattern
 from aie.utils import config as aie_config
 
-SRC_NEXT = Path(__file__).resolve().parents[2] / "src" / "next"
+SRC_NEXT = Path(__file__).resolve().parents[2] / "src" / "next" / "npu"
 if str(SRC_NEXT) not in sys.path:
     sys.path.insert(0, str(SRC_NEXT))
 

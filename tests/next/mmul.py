@@ -82,7 +82,7 @@ from aie.iron.controlflow import else_, if_, range_
 from aie.utils.benchmark import run_iters
 from ml_dtypes import bfloat16
 
-SRC_NEXT = Path(__file__).resolve().parents[2] / "src" / "next"
+SRC_NEXT = Path(__file__).resolve().parents[2] / "src" / "next" / "npu"
 TILE_SOURCE = Path(__file__).with_name("mmul_tile.aie.cc")
 if str(SRC_NEXT) not in sys.path:
     sys.path.insert(0, str(SRC_NEXT))
