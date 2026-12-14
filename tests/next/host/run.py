@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the 8x4 template, compile the runner test, and run it."""
+"""Build the Q4_0 template, compile the runner test, and run it."""
 
 from __future__ import annotations
 
@@ -12,36 +12,53 @@ ROOT = HERE.parents[2]
 BUILD = HERE / "build"
 
 
+CASES = ((1, 1, 1), (8, 4, 3))
+
+
 def main() -> int:
+    case = BUILD / "q4_case"
     subprocess.run(
-        [
-            sys.executable,
-            str(ROOT / "src" / "next" / "build.py"),
-            "--out",
-            str(BUILD),
-        ],
+        [sys.executable, str(HERE / "gen_q4_case.py"), str(case)],
         check=True,
     )
-    xclbin = (BUILD / "xclbin.txt").read_text().strip()
-    exe = BUILD / "runner_test"
-    subprocess.run(
-        [
-            "clang++",
-            "-O2",
-            "-g",
-            "-std=c++17",
-            f"-I{ROOT / 'src' / 'next' / 'host'}",
-            f"-I{BUILD}",
-            "-o",
-            str(exe),
-            str(HERE / "runner_test.cc"),
-            str(ROOT / "src" / "next" / "host" / "runner.cc"),
-            "-lxrt++",
-            "-lxrt_coreutil",
-        ],
-        check=True,
-    )
-    subprocess.run([str(exe), xclbin], check=True)
+    for groups, computes, waves in CASES:
+        build = BUILD / f"{groups}x{computes}"
+        subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "src" / "next" / "build.py"),
+                "--out",
+                str(build),
+                "--groups",
+                str(groups),
+                "--computes",
+                str(computes),
+            ],
+            check=True,
+        )
+        xclbin = (build / "xclbin.txt").read_text().strip()
+        exe = build / "runner_test"
+        subprocess.run(
+            [
+                "clang++",
+                "-O2",
+                "-g",
+                "-std=c++17",
+                f"-I{ROOT / 'src'}",
+                f"-I{ROOT / 'src' / 'next' / 'host'}",
+                f"-I{build}",
+                "-o",
+                str(exe),
+                str(HERE / "runner_test.cc"),
+                str(ROOT / "src" / "next" / "host" / "runner.cc"),
+                "-lxrt++",
+                "-lxrt_coreutil",
+            ],
+            check=True,
+        )
+        subprocess.run(
+            [str(exe), xclbin, str(waves), str(case)], check=True
+        )
     return 0
 
 

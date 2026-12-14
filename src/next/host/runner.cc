@@ -1,8 +1,8 @@
 // Initial next-design train runner implementation.
 //
-// The command template comes from src/next/build.py for the fixed 8x4 design.
-// The runner owns the XRT device/kernel and the three train buffers: configs,
-// weights, and one combined broadcast/output buffer.
+// The command template comes from src/next/build.py for the fixed 8x4 Q4_0
+// design. The runner owns the XRT device/kernel and the three train buffers:
+// configs, weights, and one combined broadcast/output buffer.
 
 #include "runner.h"
 
@@ -64,6 +64,7 @@ struct TrainWeights::Impl {
 struct TrainTicket::Impl {
   std::unique_ptr<xrt::run> run;
   std::shared_ptr<xrt::bo> io_bo;
+  std::shared_ptr<xrt::bo> config_bo;
   void* io_data = nullptr;
   std::vector<Span> outputs;
   TrainTimings timings;
@@ -107,7 +108,9 @@ struct Runner::Impl {
       for (const Patch& patch : kGroupPatches) {
         const Group& group = group_at(wave, patch.group);
         const Span* span = nullptr;
-        if (patch.kind == kBcast) {
+        if (patch.kind == kConfig) {
+          span = &group.config;
+        } else if (patch.kind == kBcast || patch.kind == kInput) {
           span = &group.input;
         } else if (patch.kind == kOut) {
           span = &group.output;
@@ -199,6 +202,7 @@ TrainTicket Runner::submit(const Train& train, const TrainWeights& weights,
   ticket_impl->timings.build_us = elapsed_us(ticket_impl->start);
 
   size_t io_end = 0;
+  size_t config_end = 0;
   for (size_t g = 0; g < train.weights.size(); ++g) {
     const Span& span = train.weights[g];
     if (span.offset + span.bytes > weights.impl_->bytes) {
@@ -211,21 +215,30 @@ TrainTicket Runner::submit(const Train& train, const TrainWeights& weights,
           "wave does not have one group per physical group");
     }
     for (const Group& group : wave.groups) {
-      if (group.config.bytes) {
-        throw std::runtime_error("config buffer is not in this template");
+      if (!group.config.bytes) {
+        throw std::runtime_error("missing group config span");
       }
       if (!group.input.bytes || !group.output.bytes) {
         throw std::runtime_error("inactive groups are not in this template");
       }
+      const size_t config_end_g = group.config.offset + group.config.bytes;
       const size_t input_end = group.input.offset + group.input.bytes;
       const size_t output_end = group.output.offset + group.output.bytes;
+      if (config_end_g > buffers.configs_bytes) {
+        throw std::runtime_error("config span outside config buffer");
+      }
       if (input_end > buffers.io_bytes || output_end > buffers.io_bytes) {
         throw std::runtime_error("group span outside io buffer");
       }
+      config_end = std::max(config_end, config_end_g);
       io_end = std::max(io_end, input_end);
       io_end = std::max(io_end, output_end);
     }
   }
+  if (config_end == 0) {
+    throw std::runtime_error("train has no config spans");
+  }
+  if (!buffers.configs) throw std::runtime_error("missing config buffer");
   if (io_end == 0) io_end = kBcW * 4;
   if (io_end % 4 != 0) throw std::runtime_error("io buffer not aligned");
   if (!buffers.io) throw std::runtime_error("missing io buffer");
@@ -238,6 +251,14 @@ TrainTicket Runner::submit(const Train& train, const TrainWeights& weights,
   std::memcpy(io_bo->map<void*>(), buffers.io,
               std::min(buffers.io_bytes, io_end));
   io_bo->sync(XCL_BO_SYNC_BO_TO_DEVICE);
+
+  auto config_bo = std::make_shared<xrt::bo>(
+      impl_->device, config_end, xrt::bo::flags::host_only,
+      impl_->kernel->group_id(5));
+  std::memset(config_bo->map<void*>(), 0, config_end);
+  std::memcpy(config_bo->map<void*>(), buffers.configs,
+              std::min(buffers.configs_bytes, config_end));
+  config_bo->sync(XCL_BO_SYNC_BO_TO_DEVICE);
 
   auto insts = std::make_shared<xrt::bo>(
       impl_->device, command.size() * 4, xrt::bo::flags::cacheable,
@@ -253,10 +274,12 @@ TrainTicket Runner::submit(const Train& train, const TrainWeights& weights,
   run->set_arg(2, static_cast<uint32_t>(command.size() * 4));
   run->set_arg(3, *io_bo);
   run->set_arg(4, *weights.impl_->bo);
+  run->set_arg(5, *config_bo);
   run->start();
   ticket_impl->timings.start_us = elapsed_us(start);
   ticket_impl->run = std::move(run);
   ticket_impl->io_bo = io_bo;
+  ticket_impl->config_bo = config_bo;
   ticket_impl->io_data = buffers.io;
   for (const Wave& wave : train.waves) {
     for (const Group& group : wave.groups) {

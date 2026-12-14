@@ -23,10 +23,11 @@ a problem in the previous design.
 - `npu/command.py`: command-stream chunking and template-header emission.
 - `host/plan.h`, `host/runner.h`, `host/runner.cc`: C++ train plan and runner
   implementation.
+- `npu/q4_0_tile.aie.cc`: one real Q4_0 64-row x 16-column compute tile.
 - [`../../integrations/llama.cpp/spiral_planner.h`](../../integrations/llama.cpp/spiral_planner.h):
   GGML-facing planner declaration.
 
-Build the 8x4 template and run the multi-wave runner test:
+Build the 8x4 Q4_0 template and run the multi-wave runner test:
 
 ```sh
 source tools/env.sh

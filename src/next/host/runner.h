@@ -6,9 +6,9 @@
 //
 // XRT stays in runner.cc, behind the pimpl.
 //
-// The implementation consumes the generated 8x4 command template. All eight
-// groups must be active in every wave; the config buffer and production
-// compute kernels are filled in as the template grows.
+// The implementation consumes the generated 8x4 command template and its
+// Q4_0 compute program. All groups must be active in every wave; Q6_K and the
+// remaining format/epilogue variants fill in as the template grows.
 
 #include <cstddef>
 #include <cstdint>

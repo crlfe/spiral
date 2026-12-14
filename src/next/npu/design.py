@@ -334,6 +334,7 @@ class Design:
                     *self._ct_receives[g][c].device_args(),
                 ],
                 tile=ct,
+                stack_size=8192,
             )
             for g in range(self.config.groups)
             for c, (ct, rings) in enumerate(zip(self._tiles[g].cts, self._ct_rings[g]))

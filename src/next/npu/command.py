@@ -12,7 +12,8 @@ from pathlib import Path
 import numpy as np
 from aie.utils import txn_trace
 
-KINDS = {"split": 0, "bcast": 1, "out": 2, "all": 3}
+KINDS = {"split": 0, "bcast": 1, "out": 2, "all": 3, "config": 4,
+         "input": 5}
 
 
 def op_words(ops) -> list[int]:
@@ -46,11 +47,18 @@ def split_stream(words):
     )
 
 
-def patches(ops, chunk: str):
-    """Descriptor patch points in one chunk, relative to the chunk start."""
+def patches(ops, chunk: str, kinds=None):
+    """Descriptor patch points in one chunk, relative to the chunk start.
+
+    ``kinds`` names the patch kinds in a repeated group block. The train probe
+    uses ``("bcast", "out")``; the production wave block uses
+    ``("config", "input", "out")``.
+    """
     out = []
     word_at = 0
     ordinal = 0
+    if chunk == "group" and kinds is None:
+        kinds = ("bcast", "out")
     for index, op in enumerate(ops):
         if op.kind != "blockwrite" or index + 1 >= len(ops):
             word_at += len(op.words)
@@ -63,8 +71,8 @@ def patches(ops, chunk: str):
             kind = "split"
             group = (op.addr >> 25) & 0xFF
         elif chunk == "group":
-            kind = "bcast" if ordinal % 2 == 0 else "out"
-            group = ordinal // 2
+            kind = kinds[ordinal % len(kinds)]
+            group = ordinal // len(kinds)
             ordinal += 1
         elif chunk == "all":
             if ordinal == 0:
@@ -143,7 +151,10 @@ def write_header(path: Path, namespace: str, table, chunks, prelude_entries,
         "",
         f"namespace {namespace} {{",
         "",
-        "enum PatchKind { kSplit = 0, kBcast = 1, kOut = 2, kGlobal = 3 };",
+        "enum PatchKind {",
+        "  kSplit = 0, kBcast = 1, kOut = 2, kGlobal = 3,",
+        "  kConfig = 4, kInput = 5,",
+        "};",
         "struct Patch {",
         "  int kind;",
         "  int group;",
@@ -154,6 +165,8 @@ def write_header(path: Path, namespace: str, table, chunks, prelude_entries,
         "};",
         "",
         "inline constexpr int kGroups = %d;" % table["layout"]["groups"],
+        "inline constexpr int kComputes = %d;"
+        % table["layout"].get("computes", 1),
         "inline constexpr int kMaxWaves = %d;" % table["layout"]["max_waves"],
         "inline constexpr int kBcW = %d;" % table["layout"]["bc_w"],
         "inline constexpr int kSpW = %d;" % table["layout"]["sp_w"],
