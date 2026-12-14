@@ -40,6 +40,7 @@ struct PlannedOutput {
   int32_t col_tile = 0;
   size_t io_offset = 0;
   int64_t column_offset = 0;
+  int32_t row_band = 0;
 };
 
 // One host-ready train: passive plan data, canonical weight sources, the
@@ -48,6 +49,7 @@ struct PlannedTrain {
   int32_t node_index = -1;
   std::vector<int32_t> node_indices;
   const uint8_t* input_data = nullptr;
+  int32_t row_band_phases = 1;
   int64_t column_offset = 0;
   std::vector<int32_t> active_col_tiles;
   std::vector<PlannedOutput> outputs;

@@ -223,10 +223,23 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
         break;
       }
     }
-    const size_t phases = same_shape ? specs.size() : 1;
     const size_t phase_count = specs.size();
-    const size_t total_waves = waves * phase_count;
-    const size_t input_bytes = waves * kInputBytes;
+    const bool merged_columns = same_shape && phase_count > 1;
+    const int64_t input_vectors = input->ne[1];
+    int32_t row_band_phases = 1;
+    if (phase_count == 1 && input_vectors > 4) {
+      row_band_phases = static_cast<int32_t>((input_vectors + 3) / 4);
+      constexpr int32_t kMaxRowBandPhases = 8;
+      if (row_band_phases > kMaxRowBandPhases) {
+        row_band_phases = kMaxRowBandPhases;
+      }
+    }
+    const size_t column_phases = merged_columns ? phase_count : 1;
+    const size_t total_phases =
+        column_phases * static_cast<size_t>(row_band_phases);
+    const size_t total_waves = waves * total_phases;
+    const size_t input_bytes =
+        static_cast<size_t>(row_band_phases) * waves * kInputBytes;
     const size_t group_output_bytes =
         cmd::kRingSlots * cmd::kComputes * kOutputBytes;
     const size_t output_bytes =
@@ -240,9 +253,12 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
       train.node_index = node_index;
       train.node_indices.push_back(node_index);
       train.input_data = static_cast<const uint8_t*>(input->data);
+      train.row_band_phases = row_band_phases;
       train.column_offset = specs[phase_indices[0]].column_offset;
       train.active_col_tiles = active;
-      const size_t local_waves_total = waves * pcount;
+      const size_t local_phases =
+          pcount * static_cast<size_t>(row_band_phases);
+      const size_t local_waves_total = waves * local_phases;
       train.train.weights.resize(cmd::kGroups);
       size_t weight_offset = 0;
       for (size_t g = 0; g < active.size(); ++g) {
@@ -251,8 +267,9 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
         const size_t per_phase_bytes =
             waves * cmd::kRingSlots * static_cast<size_t>(objects_per_band) *
             cmd::kComputes * cmd::kSpW * 4;
-        const size_t group_bytes = merged ? per_phase_bytes * pcount
-                                          : per_phase_bytes;
+        const size_t group_bytes =
+            per_phase_bytes *
+            ((merged || row_band_phases > 1) ? local_phases : 1);
         train.train.weights[g] = {weight_offset, group_bytes};
         weight_offset += group_bytes;
       }
@@ -260,18 +277,21 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
           local_waves_total * static_cast<size_t>(cmd::kGroups) * cmd::kBcW, 0);
       train.train.waves.resize(local_waves_total);
       for (size_t wave = 0; wave < local_waves_total; ++wave) {
-        const size_t phase_local = wave / waves;
+        const size_t phase_index = wave / waves;
         const size_t wave_in_chunk = wave % waves;
         const size_t spec_index =
-            phase_indices[merged ? phase_local : 0];
+            phase_indices[merged ? (phase_index / row_band_phases) : 0];
         const ChunkSpec& spec = specs[spec_index];
+        const size_t row_phase =
+            phase_index % static_cast<size_t>(row_band_phases);
         Wave& out_wave = train.train.waves[wave];
         out_wave.groups.resize(cmd::kGroups);
         for (size_t g = 0; g < active.size(); ++g) {
           const size_t object = wave * cmd::kGroups + g;
           Group& group = out_wave.groups[g];
           group.config = {object * kConfigBytes, kConfigBytes};
-          group.input = {wave_in_chunk * kInputBytes, kInputBytes};
+          group.input = {(row_phase * waves + wave_in_chunk) * kInputBytes,
+                         kInputBytes};
           group.output = {input_bytes + object * group_output_bytes,
                           group_output_bytes};
           train.config_words[object * cmd::kBcW] =
@@ -326,7 +346,9 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
                 source.slot = static_cast<int32_t>(band);
                 source.compute = static_cast<int32_t>(compute);
                 source.col_tile = col_tile;
-                source.chunk = merged ? static_cast<int32_t>(spec_index) : -1;
+                source.chunk = (merged && row_band_phases == 1)
+                                   ? static_cast<int32_t>(spec_index)
+                                   : -1;
                 train.weights.push_back(source);
               }
             }
@@ -339,52 +361,61 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
       for (size_t pi = 0; pi < pcount; ++pi) {
         const size_t spec_index = phase_indices[pi];
         const ChunkSpec& spec = specs[spec_index];
-        const size_t final_wave =
-            merged ? pi * waves + (waves - 1) : (waves - 1);
-        int64_t out_column = spec.column_offset;
-        for (size_t g = 0; g < active.size(); ++g) {
-          const int32_t col_tiles = active[g];
-          const size_t object = final_wave * cmd::kGroups + g;
-          const size_t group_io_base =
-              input_bytes + object * group_output_bytes;
-          train.train.output_spans.push_back(
-              Span{group_io_base, group_output_bytes});
-          for (int32_t band = 0; band < cmd::kRingSlots; ++band) {
-            for (int32_t compute = 0; compute < cmd::kComputes; ++compute) {
-              const size_t wide_base =
-                  static_cast<size_t>(band * cmd::kComputes + compute) *
-                  wide_out_bytes;
-              for (int32_t col_tile = 0; col_tile < col_tiles; ++col_tile) {
-                const int64_t column =
-                    out_column +
-                    static_cast<int64_t>(
-                        (band * cmd::kComputes + compute) * col_tiles +
-                        col_tile) *
-                        kTileCols;
-                PlannedOutput out;
-                out.node_index = node_index;
-                out.group = static_cast<int32_t>(g);
-                out.band = band;
-                out.compute = compute;
-                out.col_tile = col_tile;
-                out.io_offset = group_io_base + wide_base +
-                                static_cast<size_t>(col_tile) * kTileOutBytes;
-                out.column_offset = column;
-                train.outputs.push_back(out);
+        for (int32_t row_phase = 0; row_phase < row_band_phases;
+             ++row_phase) {
+          const size_t phase_index =
+              (merged ? pi : 0) * static_cast<size_t>(row_band_phases) +
+              static_cast<size_t>(row_phase);
+          const size_t final_wave =
+              merged || row_band_phases > 1
+                  ? phase_index * waves + (waves - 1)
+                  : (waves - 1);
+          int64_t out_column = spec.column_offset;
+          for (size_t g = 0; g < active.size(); ++g) {
+            const int32_t col_tiles = active[g];
+            const size_t object = final_wave * cmd::kGroups + g;
+            const size_t group_io_base =
+                input_bytes + object * group_output_bytes;
+            train.train.output_spans.push_back(
+                Span{group_io_base, group_output_bytes});
+            for (int32_t band = 0; band < cmd::kRingSlots; ++band) {
+              for (int32_t compute = 0; compute < cmd::kComputes; ++compute) {
+                const size_t wide_base =
+                    static_cast<size_t>(band * cmd::kComputes + compute) *
+                    wide_out_bytes;
+                for (int32_t col_tile = 0; col_tile < col_tiles; ++col_tile) {
+                  const int64_t column =
+                      out_column +
+                      static_cast<int64_t>(
+                          (band * cmd::kComputes + compute) * col_tiles +
+                          col_tile) *
+                          kTileCols;
+                  PlannedOutput out;
+                  out.node_index = node_index;
+                  out.group = static_cast<int32_t>(g);
+                  out.band = band;
+                  out.compute = compute;
+                  out.col_tile = col_tile;
+                  out.io_offset = group_io_base + wide_base +
+                                  static_cast<size_t>(col_tile) * kTileOutBytes;
+                  out.column_offset = column;
+                  out.row_band = row_phase;
+                  train.outputs.push_back(out);
+                }
               }
             }
+            out_column += static_cast<int64_t>(group_unit_cols) * col_tiles;
           }
-          out_column += static_cast<int64_t>(group_unit_cols) * col_tiles;
         }
       }
       train.io_bytes = input_bytes + output_bytes;
       return train;
     };
 
-    if (same_shape && phase_count > 1) {
+    if (merged_columns || row_band_phases > 1) {
       std::vector<size_t> all_phases(phase_count);
       for (size_t i = 0; i < phase_count; ++i) all_phases[i] = i;
-      planned.trains.push_back(build_phases(all_phases, true));
+      planned.trains.push_back(build_phases(all_phases, merged_columns));
     } else {
       for (size_t c = 0; c < phase_count; ++c) {
         planned.trains.push_back(build_phases({c}, false));
