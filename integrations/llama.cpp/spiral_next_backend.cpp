@@ -55,6 +55,15 @@ struct Cache {
 
 namespace {
 
+struct ProfileTicketAccum {
+  double build = 0.0;
+  double upload = 0.0;
+  double start = 0.0;
+  double wait = 0.0;
+  double sync = 0.0;
+};
+thread_local ProfileTicketAccum profile_tickets;
+
 double opt_us() {
   using Clock = std::chrono::steady_clock;
   static const Clock::time_point epoch = Clock::now();
@@ -589,6 +598,14 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph) {
     for (size_t index = 0; index < entry.chunks.size(); ++index) {
       Chunk& chunk = entry.chunks[index];
       cache.runner->wait(tickets[index]);
+      if (std::getenv("SPIRAL_NEXT_PROFILE") != nullptr) {
+        const TrainTimings& timings = tickets[index].timings();
+        profile_tickets.build += timings.build_us;
+        profile_tickets.upload += timings.upload_us;
+        profile_tickets.start += timings.start_us;
+        profile_tickets.wait += timings.wait_us;
+        profile_tickets.sync += timings.sync_us;
+      }
       for (const PlannedOutput& out : chunk.planned.outputs) {
         size_t pos = output_nodes.size();
         for (size_t p = 0; p < output_nodes.size(); ++p) {
@@ -722,6 +739,7 @@ ComputeStatus compute(Cache& cache, ggml_cgraph* cgraph, ggml_backend* cpu) {
       }
       if (!flush_cpu(i)) return ComputeStatus::failed;
       const double entry_start = profile ? profile_us() : 0.0;
+      if (profile) profile_tickets = ProfileTicketAccum{};
       const bool entry_ok =
           execute_entry(cache, plan->entries[entry_at], cgraph);
       const double entry_us = profile ? profile_us() - entry_start : 0.0;
@@ -737,10 +755,12 @@ ComputeStatus compute(Cache& cache, ggml_cgraph* cgraph, ggml_backend* cpu) {
         for (const Chunk& chunk : entry.chunks) io_bytes += chunk.io.size();
         std::fprintf(
             stderr,
-            "SPIRAL_PROFILE ENTRY call=%d node=%d name=%s nodes=%zu chunks=%zu waves=%zu io=%zu us=%.1f\n",
+            "SPIRAL_PROFILE ENTRY call=%d node=%d name=%s nodes=%zu chunks=%zu waves=%zu io=%zu us=%.1f build=%.1f upload=%.1f start=%.1f wait=%.1f sync=%.1f\n",
             call_id, i, node->name ? node->name : "",
             entry.node_indices.size(), entry.chunks.size(), waves, io_bytes,
-            entry_us);
+            entry_us, profile_tickets.build, profile_tickets.upload,
+            profile_tickets.start, profile_tickets.wait,
+            profile_tickets.sync);
       }
       if (!entry_ok) return ComputeStatus::failed;
       continue;
