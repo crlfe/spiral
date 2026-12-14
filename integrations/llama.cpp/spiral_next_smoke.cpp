@@ -6,9 +6,7 @@
 
 #include "ggml-impl.h"
 
-#include "layout.h"
-#include "spiral_planner.h"
-#include "train_template.h"
+#include "spiral_next_backend.h"
 
 #include <chrono>
 #include <cmath>
@@ -26,8 +24,6 @@ constexpr int32_t kRows = 1536;
 constexpr int32_t kCols = 512;
 constexpr int64_t kColumnStride = (kRows / 32) * 18;
 constexpr size_t kVecs = 4;
-constexpr size_t kInputBytes = spiral::next::cmd::kBcW * 4;
-constexpr size_t kOutputBytes = spiral::next::cmd::kOutW * 4;
 
 std::vector<uint8_t> read_file(const std::string& path) {
   std::ifstream file(path, std::ios::binary | std::ios::ate);
@@ -84,83 +80,52 @@ int main(int argc, char** argv) {
   graph.n_nodes = 1;
   graph.nodes = nodes;
 
-  spiral::next::Planner planner;
-  auto planned = planner.plan(graph);
-  if (planned.trains.size() != 1) {
-    throw std::runtime_error("planner did not produce one train");
-  }
-  const auto& train = planned.trains[0];
-  const size_t waves = train.train.waves.size();
-  if (waves == 0 || train.io_bytes == 0) {
-    throw std::runtime_error("planner produced an empty train");
-  }
+  std::vector<float> output_data(kVecs * kCols, 0.0f);
+  output.type = GGML_TYPE_F32;
+  output.ne[0] = kCols;
+  output.ne[1] = kVecs;
+  output.nb[1] = kCols * sizeof(float);
+  output.data = output_data.data();
 
-  std::vector<uint8_t> io(train.io_bytes, 0);
-  const size_t step_rows = kInputBytes / (kVecs * 2);
-  const auto* input_bits = reinterpret_cast<const uint16_t*>(input_bytes.data());
-  for (size_t wave = 0; wave < waves; ++wave) {
-    const auto& groups = train.train.waves[wave].groups;
-    const auto& first = groups[0];
-    if (first.input.bytes != kInputBytes) {
-      throw std::runtime_error("unexpected input span");
-    }
-    spiral::next::pack_inputs(input_bits, kVecs, kRows, wave * step_rows,
-                              step_rows, reinterpret_cast<uint16_t*>(
-                                             io.data() + first.input.offset));
+  auto cache = spiral::next::backend::create(xclbin.c_str());
+  if (!cache) {
+    std::cerr << "FAIL: cannot create next backend cache\n";
+    return 1;
   }
-
-  spiral::next::HostBuffers buffers;
-  buffers.configs = train.config_words.data();
-  buffers.configs_bytes = train.config_words.size() * sizeof(uint32_t);
-  buffers.io = io.data();
-  buffers.io_bytes = io.size();
-
-  spiral::next::Runner runner(xclbin);
-  auto weights =
-      runner.prepare(train.train, train.weights.data(), train.weights.size());
+  if (!spiral::next::backend::optimize(*cache, &graph)) {
+    std::cerr << "FAIL: planner cache did not accept the node\n";
+    return 1;
+  }
+  if (graph.nodes[0]->extra == nullptr) {
+    std::cerr << "FAIL: optimizer did not stamp node->extra\n";
+    return 1;
+  }
   const auto start = std::chrono::steady_clock::now();
-  auto ticket = runner.submit(train.train, weights, buffers);
-  runner.wait(ticket);
+  const auto status = spiral::next::backend::compute(*cache, &graph, nullptr);
   const auto end = std::chrono::steady_clock::now();
+  if (status != spiral::next::backend::ComputeStatus::done) {
+    std::cerr << "FAIL: cached compute failed\n";
+    return 1;
+  }
   const double elapsed_us =
       std::chrono::duration<double, std::micro>(end - start).count();
 
-  std::vector<uint16_t> result(kVecs * kCols, 0);
-  const auto& final_groups = train.train.waves.back().groups;
+  std::vector<uint16_t> got_bits(kVecs * kCols, 0);
+  ggml_fp32_to_bf16_row_ref(output_data.data(),
+                            reinterpret_cast<ggml_bf16_t*>(got_bits.data()),
+                            static_cast<int64_t>(got_bits.size()));
   const auto* expected = reinterpret_cast<const uint16_t*>(expected_bytes.data());
-  const int32_t bands = spiral::next::cmd::kRingSlots;
-  const int32_t computes = spiral::next::cmd::kComputes;
-  for (size_t g = 0; g < final_groups.size(); ++g) {
-    if (final_groups[g].output.bytes == 0) continue;
-    for (int32_t band = 0; band < bands; ++band) {
-      for (int32_t compute = 0; compute < computes; ++compute) {
-        const size_t column =
-            ((g * bands + band) * computes + compute) * 16;
-        const auto* tile =
-            reinterpret_cast<const uint16_t*>(io.data()) +
-            final_groups[g].output.offset / 2 +
-            (band * computes + compute) * (kOutputBytes / 2);
-        spiral::next::unpack_band_tile(tile, kVecs, 16, result.data(), kCols,
-                                       column);
-      }
-    }
-  }
-
   int worst_ulp = 0;
-  for (size_t vec = 0; vec < kVecs; ++vec) {
-    for (size_t col = 0; col < kCols; ++col) {
-      const int delta =
-          std::abs(static_cast<int>(result[vec * kCols + col]) -
-                   static_cast<int>(expected[vec * kCols + col]));
-      if (delta > worst_ulp) worst_ulp = delta;
-    }
+  for (size_t i = 0; i < got_bits.size(); ++i) {
+    const int delta = std::abs(static_cast<int>(got_bits[i]) -
+                               static_cast<int>(expected[i]));
+    if (delta > worst_ulp) worst_ulp = delta;
   }
   if (worst_ulp > 1) {
     std::cerr << "FAIL: worst bf16 ULP delta " << worst_ulp << "\n";
     return 1;
   }
-  std::cout << "PASS: planner+runner 1536x512 Q4_0, " << waves
-            << " waves, " << elapsed_us << " us, worst bf16 ULP "
-            << worst_ulp << "\n";
+  std::cout << "PASS: cached planner+runner 1536x512 Q4_0, "
+            << elapsed_us << " us, worst bf16 ULP " << worst_ulp << "\n";
   return 0;
 }

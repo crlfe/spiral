@@ -35,6 +35,7 @@ struct PlannerOptions {
 // One host-ready train: passive plan data, canonical weight sources, the
 // config buffer contents, and the IO buffer size.
 struct PlannedTrain {
+  int32_t node_index = -1;
   Train train;
   std::vector<WeightSource> weights;
   std::vector<uint32_t> config_words;

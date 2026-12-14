@@ -198,8 +198,12 @@ def write_header(path: Path, namespace: str, table, chunks, prelude_entries,
             "",
             emit_patches("kGroupPatches", group_entries),
             "",
-            emit_patches("kAllPatches", all_entries),
-            "",
+        ]
+    )
+    if all_entries:
+        parts.extend([emit_patches("kAllPatches", all_entries), ""])
+    parts.extend(
+        [
             f"}}  // namespace {namespace}",
             "",
         ]

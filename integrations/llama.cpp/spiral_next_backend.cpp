@@ -1,0 +1,332 @@
+#include "spiral_next_backend.h"
+
+#include "ggml-impl.h"
+#include "ggml-backend.h"
+#include "layout.h"
+#include "runner.h"
+#include "spiral_planner.h"
+#include "train_template.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace spiral::next::backend {
+namespace {
+
+constexpr uint64_t kLinkMagic = 0x5358ull << 48;  // "SX"
+
+struct Entry {
+  PlannedTrain planned;
+  std::shared_ptr<TrainWeights> weights;
+  std::vector<uint8_t> io;
+};
+
+struct Plan {
+  uint32_t id = 0;
+  uint64_t key = 0;
+  std::vector<Entry> entries;
+  std::vector<int32_t> entry_at;
+};
+
+}  // namespace
+
+struct Cache {
+  std::unique_ptr<Runner> runner;
+  std::unordered_map<uint64_t, uint32_t> key_to_id;
+  std::unordered_map<uint32_t, Plan> plans;
+  uint32_t next_id = 1;
+};
+
+namespace {
+
+uint64_t graph_key(const ggml_cgraph* cgraph) {
+  uint64_t key = 0xcbf29ce484222325ull;
+  auto mix = [&key](uint64_t value) {
+    key ^= value;
+    key *= 0x100000001b3ull;
+  };
+  for (int32_t i = 0; i < cgraph->n_nodes; ++i) {
+    const ggml_tensor* node = cgraph->nodes[i];
+    mix(static_cast<uint64_t>(node->op));
+    for (int j = 0; j < 4; ++j) mix(static_cast<uint64_t>(node->ne[j]));
+    for (const char* p = node->name; p != nullptr && *p != '\0'; ++p) {
+      mix(static_cast<unsigned char>(*p));
+    }
+  }
+  return key;
+}
+
+void* pack_link(uint32_t plan_id, uint32_t entry_index) {
+  const uint64_t value = kLinkMagic |
+                         (static_cast<uint64_t>(plan_id) << 16) |
+                         static_cast<uint64_t>(entry_index + 1);
+  return reinterpret_cast<void*>(static_cast<uintptr_t>(value));
+}
+
+bool decode_link(const void* extra, uint32_t& plan_id, uint32_t& entry_index) {
+  const uint64_t value =
+      static_cast<uint64_t>(reinterpret_cast<uintptr_t>(extra));
+  if ((value >> 48) != (kLinkMagic >> 48)) return false;
+  plan_id = static_cast<uint32_t>((value >> 16) & 0xffffffffu);
+  const uint32_t entry = static_cast<uint32_t>(value & 0xffffu);
+  if (entry == 0) return false;
+  entry_index = entry - 1;
+  return true;
+}
+
+void clear_links(Cache& cache, ggml_cgraph* cgraph) {
+  for (int32_t i = 0; i < cgraph->n_nodes; ++i) {
+    ggml_tensor* node = cgraph->nodes[i];
+    uint32_t plan_id = 0;
+    uint32_t entry = 0;
+    if (decode_link(node->extra, plan_id, entry) &&
+        cache.plans.count(plan_id) != 0) {
+      node->extra = nullptr;
+    }
+  }
+}
+
+}  // namespace
+
+std::shared_ptr<Cache> create(const char* xclbin) {
+  if (xclbin == nullptr || xclbin[0] == '\0') return nullptr;
+  try {
+    auto cache = std::make_shared<Cache>();
+    cache->runner = std::make_unique<Runner>(xclbin);
+    return cache;
+  } catch (const std::exception& error) {
+    GGML_LOG_ERROR("spiral next: cannot load %s: %s\n", xclbin, error.what());
+    return nullptr;
+  }
+}
+
+bool optimize(Cache& cache, ggml_cgraph* cgraph) {
+  if (cgraph == nullptr || cache.runner == nullptr) return false;
+  const uint64_t key = graph_key(cgraph);
+  clear_links(cache, cgraph);
+
+  auto cached = cache.key_to_id.find(key);
+  if (cached != cache.key_to_id.end()) {
+    auto found = cache.plans.find(cached->second);
+    if (found != cache.plans.end()) {
+      Plan& plan = found->second;
+      for (size_t e = 0; e < plan.entries.size(); ++e) {
+        const int32_t node = plan.entries[e].planned.node_index;
+        if (node >= 0 && node < cgraph->n_nodes) {
+          cgraph->nodes[node]->extra =
+              pack_link(plan.id, static_cast<uint32_t>(e));
+        }
+      }
+      return true;
+    }
+  }
+
+  try {
+    Planner planner;
+    PlannedGraph planned = planner.plan(*cgraph);
+    if (planned.trains.empty()) return false;
+
+    if (cache.plans.size() >= 8) {
+      cache.plans.clear();
+      cache.key_to_id.clear();
+    }
+    Plan plan;
+    plan.id = cache.next_id++;
+    plan.key = key;
+    plan.entry_at.assign(static_cast<size_t>(cgraph->n_nodes), -1);
+    for (auto& pt : planned.trains) {
+      if (pt.node_index < 0 || pt.node_index >= cgraph->n_nodes) continue;
+      Entry entry;
+      entry.planned = std::move(pt);
+      entry.io.assign(entry.planned.io_bytes, 0);
+      entry.weights = std::make_shared<TrainWeights>(
+          cache.runner->prepare(entry.planned.train,
+                                entry.planned.weights.data(),
+                                entry.planned.weights.size()));
+      const int32_t entry_index = static_cast<int32_t>(plan.entries.size());
+      plan.entry_at[entry.planned.node_index] = entry_index;
+      plan.entries.push_back(std::move(entry));
+    }
+    if (plan.entries.empty()) return false;
+    for (size_t e = 0; e < plan.entries.size(); ++e) {
+      const int32_t node = plan.entries[e].planned.node_index;
+      cgraph->nodes[node]->extra = pack_link(plan.id, static_cast<uint32_t>(e));
+    }
+    const uint32_t id = plan.id;
+    cache.key_to_id.emplace(key, id);
+    cache.plans.emplace(id, std::move(plan));
+    return true;
+  } catch (const std::exception& error) {
+    GGML_LOG_ERROR("spiral next: plan failed: %s\n", error.what());
+    return false;
+  }
+}
+
+namespace {
+
+bool run_cpu_node(ggml_backend* cpu, ggml_cgraph* cgraph, int32_t node) {
+  if (cpu == nullptr) return false;
+  ggml_cgraph one{};
+  one.n_nodes = 1;
+  one.nodes = cgraph->nodes + node;
+  one.use_counts = cgraph->use_counts;
+  one.visited_hash_set = cgraph->visited_hash_set;
+  one.order = cgraph->order;
+  return ggml_backend_graph_compute(cpu, &one) == GGML_STATUS_SUCCESS;
+}
+
+bool execute_entry(Cache& cache, Entry& entry, const ggml_tensor* node) {
+  const ggml_tensor* weight = node->src[0];
+  const ggml_tensor* src1 = node->src[1];
+  if (weight == nullptr || src1 == nullptr || node->data == nullptr ||
+      cache.runner == nullptr || entry.weights == nullptr) {
+    return false;
+  }
+  if (node->type != GGML_TYPE_F32) return false;
+  const int64_t rows = weight->ne[0];
+  const int64_t cols = weight->ne[1];
+  const int64_t input_rows =
+      std::min<int64_t>(std::min<int64_t>(src1->ne[1], 4), 4);
+  if (rows <= 0 || cols <= 0 || input_rows <= 0) return false;
+
+  std::vector<uint16_t> activation(static_cast<size_t>(4 * rows), 0);
+  if (src1->type == GGML_TYPE_F32) {
+    const auto* base = static_cast<const uint8_t*>(src1->data);
+    for (int64_t r = 0; r < input_rows; ++r) {
+      const auto* row = reinterpret_cast<const float*>(base + r * src1->nb[1]);
+      ggml_fp32_to_bf16_row_ref(
+          row, reinterpret_cast<ggml_bf16_t*>(activation.data() + r * rows),
+          rows);
+    }
+  } else if (src1->type == GGML_TYPE_BF16) {
+    const auto* base = static_cast<const uint8_t*>(src1->data);
+    for (int64_t r = 0; r < input_rows; ++r) {
+      std::memcpy(activation.data() + r * rows, base + r * src1->nb[1],
+                  static_cast<size_t>(rows) * 2);
+    }
+  } else {
+    return false;
+  }
+
+  const auto& waves = entry.planned.train.waves;
+  for (size_t wave = 0; wave < waves.size(); ++wave) {
+    Span input{};
+    for (const Group& group : waves[wave].groups) {
+      if (group.input.bytes != 0) {
+        input = group.input;
+        break;
+      }
+    }
+    if (input.bytes == 0) continue;
+    const size_t step_rows = input.bytes / (4 * 2);
+    if (input.offset + input.bytes > entry.io.size() ||
+        (wave + 1) * step_rows > static_cast<size_t>(rows)) {
+      return false;
+    }
+    pack_inputs(activation.data(), 4, static_cast<size_t>(rows),
+                wave * step_rows, step_rows,
+                reinterpret_cast<uint16_t*>(entry.io.data() + input.offset));
+  }
+
+  HostBuffers buffers;
+  buffers.configs = entry.planned.config_words.data();
+  buffers.configs_bytes = entry.planned.config_words.size() * sizeof(uint32_t);
+  buffers.io = entry.io.data();
+  buffers.io_bytes = entry.io.size();
+  auto ticket = cache.runner->submit(entry.planned.train, *entry.weights,
+                                     buffers);
+  cache.runner->wait(ticket);
+
+  constexpr size_t kVecs = 4;
+  constexpr size_t kBandCols = 16;
+  constexpr size_t kOutBytes = spiral::next::cmd::kOutW * 4;
+  std::vector<uint16_t> result(static_cast<size_t>(kVecs * cols), 0);
+  const Wave& final_wave = waves.back();
+  const int32_t bands = spiral::next::cmd::kRingSlots;
+  const int32_t computes = spiral::next::cmd::kComputes;
+  for (size_t g = 0; g < final_wave.groups.size(); ++g) {
+    const Span output = final_wave.groups[g].output;
+    if (output.bytes == 0) continue;
+    for (int32_t band = 0; band < bands; ++band) {
+      for (int32_t compute = 0; compute < computes; ++compute) {
+        const size_t column =
+            ((g * bands + band) * computes + compute) * kBandCols;
+        if (column + kBandCols > static_cast<size_t>(cols)) return false;
+        const size_t tile_offset =
+            output.offset +
+            static_cast<size_t>(band * computes + compute) * kOutBytes;
+        if (tile_offset + kOutBytes > entry.io.size()) return false;
+        const auto* tile =
+            reinterpret_cast<const uint16_t*>(entry.io.data() + tile_offset);
+        unpack_band_tile(tile, kVecs, kBandCols, result.data(),
+                         static_cast<size_t>(cols), column);
+      }
+    }
+  }
+
+  auto* dst_base = static_cast<uint8_t*>(node->data);
+  for (int64_t r = 0; r < input_rows; ++r) {
+    auto* dst = reinterpret_cast<float*>(dst_base + r * node->nb[1]);
+    ggml_bf16_to_fp32_row(
+        reinterpret_cast<const ggml_bf16_t*>(result.data() + r * cols), dst,
+        cols);
+  }
+  return true;
+}
+
+}  // namespace
+
+ComputeStatus compute(Cache& cache, ggml_cgraph* cgraph, ggml_backend* cpu) {
+  if (cgraph == nullptr) return ComputeStatus::none;
+  Plan* plan = nullptr;
+  for (int32_t i = 0; i < cgraph->n_nodes; ++i) {
+    uint32_t plan_id = 0;
+    uint32_t entry = 0;
+    if (!decode_link(cgraph->nodes[i]->extra, plan_id, entry)) continue;
+    auto found = cache.plans.find(plan_id);
+    if (found != cache.plans.end()) {
+      plan = &found->second;
+      break;
+    }
+  }
+  if (plan == nullptr) {
+    auto found = cache.key_to_id.find(graph_key(cgraph));
+    if (found != cache.key_to_id.end()) {
+      auto p = cache.plans.find(found->second);
+      if (p != cache.plans.end()) plan = &p->second;
+    }
+  }
+  if (plan == nullptr) return ComputeStatus::none;
+
+  for (int32_t i = 0; i < cgraph->n_nodes; ++i) {
+    ggml_tensor* node = cgraph->nodes[i];
+    uint32_t plan_id = 0;
+    uint32_t entry_index = 0;
+    bool planned = decode_link(node->extra, plan_id, entry_index) &&
+                   plan_id == plan->id &&
+                   entry_index < plan->entries.size() &&
+                   plan->entries[entry_index].planned.node_index == i;
+    int32_t entry_at = -1;
+    if (planned) {
+      entry_at = static_cast<int32_t>(entry_index);
+    } else if (i < static_cast<int32_t>(plan->entry_at.size())) {
+      entry_at = plan->entry_at[i];
+    }
+    if (entry_at >= 0) {
+      if (!execute_entry(cache, plan->entries[entry_at], node)) {
+        return ComputeStatus::failed;
+      }
+      continue;
+    }
+    if (!run_cpu_node(cpu, cgraph, i)) return ComputeStatus::failed;
+  }
+  return ComputeStatus::done;
+}
+
+}  // namespace spiral::next::backend

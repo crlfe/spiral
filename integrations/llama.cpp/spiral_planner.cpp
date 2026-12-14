@@ -33,7 +33,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     const ggml_tensor* input = node->src[1];
     if (weight == nullptr || input == nullptr) continue;
     if (weight->type != GGML_TYPE_Q4_0 ||
-        input->type != GGML_TYPE_BF16) {
+        (input->type != GGML_TYPE_BF16 && input->type != GGML_TYPE_F32)) {
       continue;
     }
 
@@ -55,6 +55,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
         waves * static_cast<size_t>(cmd::kGroups) * group_output_bytes;
 
     PlannedTrain train;
+    train.node_index = node_index;
     train.train.weights.resize(cmd::kGroups);
     for (size_t g = 0; g < static_cast<size_t>(active_groups); ++g) {
       train.train.weights[g] = {g * group_weight_bytes, group_weight_bytes};
