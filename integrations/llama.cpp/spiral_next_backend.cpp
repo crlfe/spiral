@@ -23,10 +23,15 @@ namespace {
 
 constexpr uint64_t kLinkMagic = 0x5358ull << 48;  // "SX"
 
-struct Entry {
+struct Chunk {
   PlannedTrain planned;
   std::shared_ptr<TrainWeights> weights;
   std::vector<uint8_t> io;
+};
+
+struct Entry {
+  int32_t node_index = -1;
+  std::vector<Chunk> chunks;
 };
 
 struct Plan {
@@ -125,8 +130,7 @@ bool supports_mul_mat(const ggml_tensor* op) {
   if (rows <= 0 || cols <= 0 || rows % 64 != 0) return false;
   const int64_t columns_per_group =
       spiral::next::cmd::kComputes * spiral::next::cmd::kRingSlots * 16;
-  if (cols % columns_per_group != 0) return false;
-  return cols / columns_per_group <= spiral::next::cmd::kGroups;
+  return cols % columns_per_group == 0;
 }
 
 std::shared_ptr<Cache> create(const char* xclbin) {
@@ -165,7 +169,7 @@ bool optimize(Cache& cache, ggml_cgraph* cgraph) {
     if (found != cache.plans.end()) {
       Plan& plan = found->second;
       for (size_t e = 0; e < plan.entries.size(); ++e) {
-        const int32_t node = plan.entries[e].planned.node_index;
+        const int32_t node = plan.entries[e].node_index;
         if (node >= 0 && node < cgraph->n_nodes) {
           cgraph->nodes[node]->extra =
               pack_link(plan.id, static_cast<uint32_t>(e));
@@ -216,21 +220,29 @@ bool optimize(Cache& cache, ggml_cgraph* cgraph) {
               nullptr) {
         continue;
       }
-      if (first_only && !plan.entries.empty()) continue;
-      Entry entry;
-      entry.planned = std::move(pt);
-      entry.io.assign(entry.planned.io_bytes, 0);
-      entry.weights = std::make_shared<TrainWeights>(
-          cache.runner->prepare(entry.planned.train,
-                                entry.planned.weights.data(),
-                                entry.planned.weights.size()));
-      const int32_t entry_index = static_cast<int32_t>(plan.entries.size());
-      plan.entry_at[entry.planned.node_index] = entry_index;
-      plan.entries.push_back(std::move(entry));
+      if (plan.entries.empty() ||
+          plan.entries.back().node_index != pt.node_index) {
+        if (first_only) break;
+        Entry entry;
+        entry.node_index = pt.node_index;
+        plan.entry_at[pt.node_index] =
+            static_cast<int32_t>(plan.entries.size());
+        plan.entries.push_back(std::move(entry));
+      }
+      Entry& entry = plan.entries.back();
+      Chunk chunk;
+      chunk.planned = std::move(pt);
+      chunk.io.assign(chunk.planned.io_bytes, 0);
+      chunk.weights = std::make_shared<TrainWeights>(
+          cache.runner->prepare(chunk.planned.train,
+                                chunk.planned.weights.data(),
+                                chunk.planned.weights.size()));
+      entry.chunks.push_back(std::move(chunk));
     }
+
     if (plan.entries.empty()) return false;
     for (size_t e = 0; e < plan.entries.size(); ++e) {
-      const int32_t node = plan.entries[e].planned.node_index;
+      const int32_t node = plan.entries[e].node_index;
       cgraph->nodes[node]->extra = pack_link(plan.id, static_cast<uint32_t>(e));
     }
     if (debug) {
@@ -264,7 +276,7 @@ bool execute_entry(Cache& cache, Entry& entry, const ggml_tensor* node) {
   const ggml_tensor* weight = node->src[0];
   const ggml_tensor* src1 = node->src[1];
   if (weight == nullptr || src1 == nullptr || node->data == nullptr ||
-      cache.runner == nullptr || entry.weights == nullptr) {
+      cache.runner == nullptr || entry.chunks.empty()) {
     return false;
   }
   if (node->type != GGML_TYPE_F32) return false;
@@ -293,58 +305,68 @@ bool execute_entry(Cache& cache, Entry& entry, const ggml_tensor* node) {
     return false;
   }
 
-  const auto& waves = entry.planned.train.waves;
-  for (size_t wave = 0; wave < waves.size(); ++wave) {
-    Span input{};
-    for (const Group& group : waves[wave].groups) {
-      if (group.input.bytes != 0) {
-        input = group.input;
-        break;
-      }
-    }
-    if (input.bytes == 0) continue;
-    const size_t step_rows = input.bytes / (4 * 2);
-    if (input.offset + input.bytes > entry.io.size() ||
-        (wave + 1) * step_rows > static_cast<size_t>(rows)) {
-      return false;
-    }
-    pack_inputs(activation.data(), 4, static_cast<size_t>(rows),
-                wave * step_rows, step_rows,
-                reinterpret_cast<uint16_t*>(entry.io.data() + input.offset));
-  }
-
-  HostBuffers buffers;
-  buffers.configs = entry.planned.config_words.data();
-  buffers.configs_bytes = entry.planned.config_words.size() * sizeof(uint32_t);
-  buffers.io = entry.io.data();
-  buffers.io_bytes = entry.io.size();
-  auto ticket = cache.runner->submit(entry.planned.train, *entry.weights,
-                                     buffers);
-  cache.runner->wait(ticket);
-
   constexpr size_t kVecs = 4;
   constexpr size_t kBandCols = 16;
   constexpr size_t kOutBytes = spiral::next::cmd::kOutW * 4;
-  std::vector<uint16_t> result(static_cast<size_t>(kVecs * cols), 0);
-  const Wave& final_wave = waves.back();
   const int32_t bands = spiral::next::cmd::kRingSlots;
   const int32_t computes = spiral::next::cmd::kComputes;
-  for (size_t g = 0; g < final_wave.groups.size(); ++g) {
-    const Span output = final_wave.groups[g].output;
-    if (output.bytes == 0) continue;
-    for (int32_t band = 0; band < bands; ++band) {
-      for (int32_t compute = 0; compute < computes; ++compute) {
-        const size_t column =
-            ((g * bands + band) * computes + compute) * kBandCols;
-        if (column + kBandCols > static_cast<size_t>(cols)) return false;
-        const size_t tile_offset =
-            output.offset +
-            static_cast<size_t>(band * computes + compute) * kOutBytes;
-        if (tile_offset + kOutBytes > entry.io.size()) return false;
-        const auto* tile =
-            reinterpret_cast<const uint16_t*>(entry.io.data() + tile_offset);
-        unpack_band_tile(tile, kVecs, kBandCols, result.data(),
-                         static_cast<size_t>(cols), column);
+  std::vector<uint16_t> result(static_cast<size_t>(kVecs * cols), 0);
+
+  for (Chunk& chunk : entry.chunks) {
+    const auto& waves = chunk.planned.train.waves;
+    for (size_t wave = 0; wave < waves.size(); ++wave) {
+      Span input{};
+      for (const Group& group : waves[wave].groups) {
+        if (group.input.bytes != 0) {
+          input = group.input;
+          break;
+        }
+      }
+      if (input.bytes == 0) continue;
+      const size_t step_rows = input.bytes / (4 * 2);
+      if (input.offset + input.bytes > chunk.io.size() ||
+          (wave + 1) * step_rows > static_cast<size_t>(rows)) {
+        return false;
+      }
+      pack_inputs(activation.data(), 4, static_cast<size_t>(rows),
+                  wave * step_rows, step_rows,
+                  reinterpret_cast<uint16_t*>(chunk.io.data() + input.offset));
+    }
+
+    HostBuffers buffers;
+    buffers.configs = chunk.planned.config_words.data();
+    buffers.configs_bytes =
+        chunk.planned.config_words.size() * sizeof(uint32_t);
+    buffers.io = chunk.io.data();
+    buffers.io_bytes = chunk.io.size();
+    auto ticket = cache.runner->submit(chunk.planned.train, *chunk.weights,
+                                       buffers);
+    cache.runner->wait(ticket);
+
+    const Wave& final_wave = waves.back();
+    for (size_t g = 0; g < final_wave.groups.size(); ++g) {
+      const Span output = final_wave.groups[g].output;
+      if (output.bytes == 0) continue;
+      for (int32_t band = 0; band < bands; ++band) {
+        for (int32_t compute = 0; compute < computes; ++compute) {
+          const int64_t column =
+              chunk.planned.column_offset +
+              static_cast<int64_t>((g * bands + band) * computes + compute) *
+                  kBandCols;
+          if (column + static_cast<int64_t>(kBandCols) >
+              static_cast<int64_t>(cols)) {
+            return false;
+          }
+          const size_t tile_offset =
+              output.offset +
+              static_cast<size_t>(band * computes + compute) * kOutBytes;
+          if (tile_offset + kOutBytes > chunk.io.size()) return false;
+          const auto* tile =
+              reinterpret_cast<const uint16_t*>(chunk.io.data() + tile_offset);
+          unpack_band_tile(tile, kVecs, kBandCols, result.data(),
+                           static_cast<size_t>(cols),
+                           static_cast<size_t>(column));
+        }
       }
     }
   }
@@ -390,7 +412,7 @@ ComputeStatus compute(Cache& cache, ggml_cgraph* cgraph, ggml_backend* cpu) {
     bool planned = decode_link(node->extra, plan_id, entry_index) &&
                    plan_id == plan->id &&
                    entry_index < plan->entries.size() &&
-                   plan->entries[entry_index].planned.node_index == i;
+                   plan->entries[entry_index].node_index == i;
     int32_t entry_at = -1;
     if (planned) {
       entry_at = static_cast<int32_t>(entry_index);

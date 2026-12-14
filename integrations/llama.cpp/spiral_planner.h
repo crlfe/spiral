@@ -36,6 +36,7 @@ struct PlannerOptions {
 // config buffer contents, and the IO buffer size.
 struct PlannedTrain {
   int32_t node_index = -1;
+  int64_t column_offset = 0;
   Train train;
   std::vector<WeightSource> weights;
   std::vector<uint32_t> config_words;

@@ -41,10 +41,10 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     const int64_t cols = weight->ne[1];
     if (rows <= 0 || cols <= 0 || rows % kTileRows != 0) continue;
     if (cols % columns_per_group != 0) continue;
-    const int64_t active_groups = cols / columns_per_group;
-    if (active_groups < 1 || active_groups > cmd::kGroups) continue;
     if (weight->nb[1] <= 0 || weight->data == nullptr) continue;
 
+    const int64_t chunk_capacity =
+        static_cast<int64_t>(cmd::kGroups) * columns_per_group;
     const size_t waves = static_cast<size_t>(rows / kTileRows);
     const size_t group_weight_bytes =
         waves * cmd::kRingSlots * cmd::kComputes * cmd::kSpW * 4;
@@ -54,56 +54,67 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     const size_t output_bytes =
         waves * static_cast<size_t>(cmd::kGroups) * group_output_bytes;
 
-    PlannedTrain train;
-    train.node_index = node_index;
-    train.train.weights.resize(cmd::kGroups);
-    for (size_t g = 0; g < static_cast<size_t>(active_groups); ++g) {
-      train.train.weights[g] = {g * group_weight_bytes, group_weight_bytes};
-    }
+    for (int64_t column_offset = 0; column_offset < cols;
+         column_offset += chunk_capacity) {
+      const int64_t chunk_cols =
+          std::min(chunk_capacity, cols - column_offset);
+      const int64_t active_groups = chunk_cols / columns_per_group;
+      if (active_groups < 1 || active_groups > cmd::kGroups) continue;
 
-    train.config_words.assign(
-        waves * static_cast<size_t>(cmd::kGroups) * cmd::kBcW, 0);
-    train.train.waves.resize(waves);
-    for (size_t wave = 0; wave < waves; ++wave) {
-      Wave& out_wave = train.train.waves[wave];
-      out_wave.groups.resize(cmd::kGroups);
+      PlannedTrain train;
+      train.node_index = node_index;
+      train.column_offset = column_offset;
+      train.train.weights.resize(cmd::kGroups);
       for (size_t g = 0; g < static_cast<size_t>(active_groups); ++g) {
-        const size_t object = wave * cmd::kGroups + g;
-        Group& group = out_wave.groups[g];
-        group.config = {object * kConfigBytes, kConfigBytes};
-        group.input = {wave * kInputBytes, kInputBytes};
-        group.output = {
-            input_bytes + object * group_output_bytes,
-            group_output_bytes,
-        };
-        train.config_words[object * cmd::kBcW] =
-            static_cast<uint32_t>(kFormatQ4_0);
-        train.config_words[object * cmd::kBcW + 1] = (wave == 0) ? 1 : 0;
+        train.train.weights[g] = {g * group_weight_bytes, group_weight_bytes};
       }
-    }
 
-    for (size_t g = 0; g < static_cast<size_t>(active_groups); ++g) {
-      for (size_t band = 0; band < cmd::kRingSlots; ++band) {
-        for (size_t compute = 0; compute < cmd::kComputes; ++compute) {
-          const size_t column =
-              ((g * cmd::kRingSlots + band) * cmd::kComputes + compute) *
-              kTileCols;
-          WeightSource source;
-          source.data = static_cast<const uint8_t*>(weight->data) +
-                        column * static_cast<size_t>(weight->nb[1]);
-          source.stride = weight->nb[1];
-          source.format = kFormatQ4_0;
-          source.rows = static_cast<int32_t>(rows);
-          source.cols = kTileCols;
-          source.group = static_cast<int32_t>(g);
-          source.slot = static_cast<int32_t>(band);
-          source.compute = static_cast<int32_t>(compute);
-          train.weights.push_back(source);
+      train.config_words.assign(
+          waves * static_cast<size_t>(cmd::kGroups) * cmd::kBcW, 0);
+      train.train.waves.resize(waves);
+      for (size_t wave = 0; wave < waves; ++wave) {
+        Wave& out_wave = train.train.waves[wave];
+        out_wave.groups.resize(cmd::kGroups);
+        for (size_t g = 0; g < static_cast<size_t>(active_groups); ++g) {
+          const size_t object = wave * cmd::kGroups + g;
+          Group& group = out_wave.groups[g];
+          group.config = {object * kConfigBytes, kConfigBytes};
+          group.input = {wave * kInputBytes, kInputBytes};
+          group.output = {
+              input_bytes + object * group_output_bytes,
+              group_output_bytes,
+          };
+          train.config_words[object * cmd::kBcW] =
+              static_cast<uint32_t>(kFormatQ4_0);
+          train.config_words[object * cmd::kBcW + 1] = (wave == 0) ? 1 : 0;
         }
       }
+
+      for (size_t g = 0; g < static_cast<size_t>(active_groups); ++g) {
+        for (size_t band = 0; band < cmd::kRingSlots; ++band) {
+          for (size_t compute = 0; compute < cmd::kComputes; ++compute) {
+            const int64_t column =
+                column_offset +
+                static_cast<int64_t>(
+                    ((g * cmd::kRingSlots + band) * cmd::kComputes + compute) *
+                    kTileCols);
+            WeightSource source;
+            source.data = static_cast<const uint8_t*>(weight->data) +
+                          column * static_cast<size_t>(weight->nb[1]);
+            source.stride = weight->nb[1];
+            source.format = kFormatQ4_0;
+            source.rows = static_cast<int32_t>(rows);
+            source.cols = kTileCols;
+            source.group = static_cast<int32_t>(g);
+            source.slot = static_cast<int32_t>(band);
+            source.compute = static_cast<int32_t>(compute);
+            train.weights.push_back(source);
+          }
+        }
+      }
+      train.io_bytes = input_bytes + output_bytes;
+      planned.trains.push_back(std::move(train));
     }
-    train.io_bytes = input_bytes + output_bytes;
-    planned.trains.push_back(std::move(train));
   }
   return planned;
 }
