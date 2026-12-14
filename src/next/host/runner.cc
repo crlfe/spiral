@@ -182,6 +182,12 @@ TrainWeights Runner::prepare(const Train& train, const WeightSource* sources,
   for (size_t i = 0; i < count; ++i) {
     const WeightSource& source = sources[i];
     if (!source.data) throw std::runtime_error("missing weight source data");
+    if (source.group >= static_cast<int32_t>(train.weights.size())) {
+      throw std::runtime_error("weight source group is out of range");
+    }
+    if (source.slot >= kRingSlots) {
+      throw std::runtime_error("weight source slot is out of range");
+    }
     if ((source.format == 2 || source.format == 14) && source.rows > 0 &&
         source.cols > 0) {
       if (source.cols != 16) {
@@ -242,9 +248,6 @@ TrainWeights Runner::prepare(const Train& train, const WeightSource* sources,
         throw std::runtime_error("mixed prepared and canonical weight sources");
       }
     }
-    if (count != 1 && count != 2) {
-      throw std::runtime_error("quantized prepare expects one or two sources");
-    }
   }
 
   for (size_t g = 0; g < train.weights.size(); ++g) {
@@ -258,14 +261,33 @@ TrainWeights Runner::prepare(const Train& train, const WeightSource* sources,
       for (size_t i = 0; i < objects; ++i) {
         const size_t wave = i / (kRingSlots * kComputes);
         const size_t slot = (i / kComputes) % kRingSlots;
-        const size_t source_index = (count == 1) ? 0 : slot;
-        const size_t tile_index = wave;
-        if (source_index >= count || tile_index >= tile_counts[source_index]) {
+        size_t source_index = count;
+        int best_score = -1;
+        for (size_t candidate = 0; candidate < count; ++candidate) {
+          const WeightSource& source = sources[candidate];
+          if (source.group >= 0 &&
+              source.group != static_cast<int32_t>(g)) {
+            continue;
+          }
+          if (source.slot >= 0 &&
+              source.slot != static_cast<int32_t>(slot)) {
+            continue;
+          }
+          int score = 0;
+          if (source.group == static_cast<int32_t>(g)) score += 2;
+          if (source.slot == static_cast<int32_t>(slot)) score += 1;
+          if (score > best_score) {
+            best_score = score;
+            source_index = candidate;
+          }
+        }
+        if (source_index >= count ||
+            wave >= tile_counts[source_index]) {
           throw std::runtime_error("not enough weight tiles for split object");
         }
         std::memcpy(
             mapped + span.offset + i * tile_bytes,
-            tile_blobs[source_index].data() + tile_index * tile_bytes,
+            tile_blobs[source_index].data() + wave * tile_bytes,
             tile_bytes);
       }
     } else {

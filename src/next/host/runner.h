@@ -91,6 +91,8 @@ struct WeightSource {
   int32_t format = 0;           // ggml_type, mapped by the runner
   int32_t rows = 0;             // canonical reduction rows
   int32_t cols = 0;             // canonical output columns
+  int32_t group = -1;           // -1: every group
+  int32_t slot = -1;            // -1: every output band
 };
 
 class Runner {

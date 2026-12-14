@@ -32,6 +32,8 @@ def main() -> int:
                 name,
                 "--waves",
                 str(waves),
+                "--groups",
+                str(groups),
             ],
             check=True,
         )

@@ -60,8 +60,9 @@ int check_outputs(const std::vector<uint32_t>& io, size_t waves,
       for (size_t compute = 0; compute < kComputes; ++compute) {
         const uint16_t* out =
             bits + out_base + (slot * kComputes + compute) * kOutW * 2;
-        for (size_t i = 0; i < expected[slot].size(); ++i) {
-          if (out[i] != expected[slot][i]) {
+        const auto& want = expected[group * 2 + slot];
+        for (size_t i = 0; i < want.size(); ++i) {
+          if (out[i] != want[i]) {
             std::cerr << "FAIL final w" << wave << " g" << group << " s"
                       << slot << " c" << compute << " i" << i << ": "
                       << out[i] << " want " << expected[slot][i] << "\n";
@@ -96,30 +97,39 @@ int main(int argc, char** argv) {
     return 2;
   }
 
-  const auto canonical0 = read_file(case_dir + "/weights0.bin");
-  const auto canonical1 = read_file(case_dir + "/weights1.bin");
   const auto inputs = read_file(case_dir + "/inputs.bin");
-  std::vector<std::vector<uint16_t>> expected(2);
-  for (size_t i = 0; i < 2; ++i) {
-    const auto bytes = read_file(case_dir + "/expected" + std::to_string(i) +
-                                 ".bin");
-    expected[i].resize(bytes.size() / 2);
-    std::memcpy(expected[i].data(), bytes.data(), bytes.size());
+  std::vector<std::vector<uint8_t>> canonical(kGroups * 2);
+  std::vector<std::vector<uint16_t>> expected(kGroups * 2);
+  for (size_t group = 0; group < kGroups; ++group) {
+    for (size_t slot = 0; slot < 2; ++slot) {
+      const size_t index = group * 2 + slot;
+      const std::string stem =
+          std::to_string(group) + "_" + std::to_string(slot);
+      canonical[index] = read_file(case_dir + "/weights_" + stem + ".bin");
+      const auto bytes = read_file(case_dir + "/expected_" + stem + ".bin");
+      expected[index].resize(bytes.size() / 2);
+      std::memcpy(expected[index].data(), bytes.data(), bytes.size());
+    }
   }
 
   const size_t group_weight_words = waves * kRingSlots * kComputes * kSpW;
   const size_t group_weight_bytes = group_weight_words * 4;
 
-  WeightSource sources[2];
-  const std::vector<uint8_t>* canonical[2] = {&canonical0, &canonical1};
-  for (size_t i = 0; i < 2; ++i) {
-    sources[i].data = canonical[i]->data();
-    sources[i].stride = canonical[i]->size() / 16;
-    sources[i].format = format;
-    sources[i].rows = (format == 2)
-                          ? static_cast<int32_t>(sources[i].stride / 18 * 32)
-                          : static_cast<int32_t>(sources[i].stride / 210 * 256);
-    sources[i].cols = 16;
+  std::vector<WeightSource> sources(kGroups * 2);
+  for (size_t group = 0; group < kGroups; ++group) {
+    for (size_t slot = 0; slot < 2; ++slot) {
+      const size_t index = group * 2 + slot;
+      sources[index].data = canonical[index].data();
+      sources[index].stride = canonical[index].size() / 16;
+      sources[index].format = format;
+      sources[index].rows =
+          (format == 2)
+              ? static_cast<int32_t>(sources[index].stride / 18 * 32)
+              : static_cast<int32_t>(sources[index].stride / 210 * 256);
+      sources[index].cols = 16;
+      sources[index].group = static_cast<int32_t>(group);
+      sources[index].slot = static_cast<int32_t>(slot);
+    }
   }
 
   Train train;
@@ -180,7 +190,7 @@ int main(int argc, char** argv) {
   buffers.io_bytes = io.size() * sizeof(uint32_t);
 
   Runner runner(argv[1]);
-  TrainWeights prepared = runner.prepare(train, sources, 2);
+  TrainWeights prepared = runner.prepare(train, sources.data(), sources.size());
 
   for (int iter = 0; iter < 2; ++iter) {
     std::fill(io.begin() + input_words, io.end(), 0);

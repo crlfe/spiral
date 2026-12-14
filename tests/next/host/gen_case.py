@@ -23,6 +23,7 @@ def main(argv=None) -> int:
     parser.add_argument("out", type=Path)
     parser.add_argument("--format", choices=("q4_0", "q6_k"), default="q4_0")
     parser.add_argument("--waves", type=int, default=1)
+    parser.add_argument("--groups", type=int, default=1)
     args = parser.parse_args(argv)
 
     args.out.mkdir(parents=True, exist_ok=True)
@@ -32,27 +33,30 @@ def main(argv=None) -> int:
     source_rows = 256 if args.format == "q4_0" else k_rows
     inputs, inputs_rows = mmul.make_inputs(k_rows, 1, 4, 8)
     cols_tiles = 16 // 8
-    sources = []
-    expected = []
-    for seed in (1, 2):
-        case = common.prepare_case(fmt, args.format, seed, source_rows, 16)
-        weights = (
-            case.expected_weights.reshape(cols_tiles, source_rows, 8)
-            .transpose(1, 0, 2)
-            .reshape(source_rows, 16)[:k_rows]
-        )
-        sources.append(np.asarray(case.raw, dtype=np.uint8))
-        expected.append(inputs_rows @ weights)
-    for index, (canonical, values) in enumerate(zip(sources, expected)):
-        raw = np.zeros((cols_tiles, 4, 8), dtype=np.float32)
-        for col in range(16):
-            raw[col // 8, :, col % 8] = values[:, col]
-        bits = raw.astype(np.dtype("bfloat16")).view(np.uint16).reshape(-1)
-        (args.out / f"weights{index}.bin").write_bytes(canonical.tobytes())
-        (args.out / f"expected{index}.bin").write_bytes(bits.tobytes())
+    for group in range(args.groups):
+        for band in (0, 1):
+            seed = 1 + group * 2 + band
+            case = common.prepare_case(fmt, args.format, seed, source_rows, 16)
+            weights = (
+                case.expected_weights.reshape(cols_tiles, source_rows, 8)
+                .transpose(1, 0, 2)
+                .reshape(source_rows, 16)[:k_rows]
+            )
+            values = inputs_rows @ weights
+            raw = np.zeros((cols_tiles, 4, 8), dtype=np.float32)
+            for col in range(16):
+                raw[col // 8, :, col % 8] = values[:, col]
+            bits = raw.astype(np.dtype("bfloat16")).view(np.uint16).reshape(-1)
+            canonical = np.asarray(case.raw, dtype=np.uint8)
+            (args.out / f"weights_{group}_{band}.bin").write_bytes(
+                canonical.tobytes()
+            )
+            (args.out / f"expected_{group}_{band}.bin").write_bytes(
+                bits.tobytes()
+            )
     (args.out / "inputs.bin").write_bytes(np.asarray(inputs).tobytes())
     (args.out / "format.txt").write_text(f"{args.format}\n")
-    print(f"wrote {args.out} ({args.format}, {canonical.size} canonical bytes)")
+    print(f"wrote {args.out} ({args.format}, {args.groups} groups)")
     return 0
 
 
