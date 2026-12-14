@@ -42,13 +42,24 @@ def main(argv=None) -> int:
     for tile_index in range(cols // tile_cols):
         column = tile_index * tile_cols
         seed = 1 + tile_index
-        case = common.prepare_case(fmt, "q4_0", seed, rows, tile_cols)
-        raw = np.asarray(case.raw, dtype=np.uint8).reshape(
+        if rows % 256 == 0:
+            case = common.prepare_case(
+                fmt, "q4_0", seed, rows, tile_cols
+            )
+            raw = case.raw
+            expected_weights = case.expected_weights
+        else:
+            rng = np.random.default_rng(seed)
+            raw = fmt.make_raw(rows, tile_cols, rng)
+            expected_weights = fmt.reference_weights(
+                raw, rows, tile_cols
+            )
+        raw = np.asarray(raw, dtype=np.uint8).reshape(
             tile_cols, col_stride
         )
         weights[column : column + tile_cols] = raw
         tile = (
-            case.expected_weights.reshape(tile_cols // 8, rows, 8)
+            np.asarray(expected_weights).reshape(tile_cols // 8, rows, 8)
             .transpose(1, 0, 2)
             .reshape(rows, tile_cols)
         )

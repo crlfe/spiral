@@ -82,16 +82,29 @@ FORMATS = {
 }
 
 
-def build(groups: int, computes: int, bands: int, max_col_tiles: int, format: str):
+def build(
+    groups: int,
+    computes: int,
+    bands: int,
+    max_col_tiles: int,
+    tiles_per_object: int,
+    format: str,
+):
     spec = FORMATS[format]
     if bands < 2 or bands % 2 != 0:
         raise ValueError("bands must be an even number >= 2")
+    if max_col_tiles == 1 and tiles_per_object != 1:
+        raise ValueError("max_col_tiles=1 requires tiles_per_object=1")
+    if tiles_per_object < 1 or tiles_per_object > max_col_tiles:
+        raise ValueError("tiles_per_object must be in 1..max_col_tiles")
+    if max_col_tiles % tiles_per_object != 0:
+        raise ValueError("max_col_tiles must be a multiple of tiles_per_object")
     config = DesignConfig(
         groups=groups,
         computes_per_group=computes,
         ring_slots=bands,
         input_bcast_bytes=spec["bcast_bytes"],
-        input_split_bytes=spec["split_bytes"],
+        input_split_bytes=spec["split_bytes"] * tiles_per_object,
         output_bytes=max_col_tiles * 128,
         accum_bytes=bands * max_col_tiles * 256,
         config_bytes=64,
@@ -112,6 +125,7 @@ def build(groups: int, computes: int, bands: int, max_col_tiles: int, format: st
             np.ndarray[(bc_w,), np.dtype[np.int32]],
             np.ndarray[(CONFIG_LEN,), np.dtype[np.int32]],
             np.ndarray[(bands * max_col_tiles * 64,), np.dtype[np.float32]],
+            np.int32,
             np.int32,
             np.int32,
             np.ndarray[(out_w,), np.dtype[np.int32]],
@@ -141,6 +155,7 @@ def build(groups: int, computes: int, bands: int, max_col_tiles: int, format: st
                     ctx.accum,
                     band,
                     0,
+                    1,
                     out.buf,
                 )
                 out.cons.release(1)
@@ -151,23 +166,23 @@ def build(groups: int, computes: int, bands: int, max_col_tiles: int, format: st
             for band in range(bands):
                 out = ctx.output[band]
                 out.prod.acquire(1)
-                for pair in iron_range_(active_col_tiles // 2):
+                for object_index in iron_range_(
+                    active_col_tiles // tiles_per_object
+                ):
                     split_receive.start(0, sp_w)
-                    split_receive.start(1, sp_w)
-                    splits = (split_receive.take(0), split_receive.take(1))
-                    for offset in range(2):
-                        col_tile = pair * 2 + offset
-                        tile_kernel(
-                            splits[offset],
-                            input_obj.buf,
-                            config_obj.buf,
-                            ctx.config,
-                            ctx.accum,
-                            band * max_col_tiles + col_tile,
-                            col_tile,
-                            out.buf,
-                        )
-                    split_receive.release(1)
+                    packed = split_receive.take(0)
+                    first_col_tile = object_index * tiles_per_object
+                    tile_kernel(
+                        packed,
+                        input_obj.buf,
+                        config_obj.buf,
+                        ctx.config,
+                        ctx.accum,
+                        band * max_col_tiles + first_col_tile,
+                        first_col_tile,
+                        tiles_per_object,
+                        out.buf,
+                    )
                     split_receive.release(0)
                 out.cons.release(1)
         input_obj.prod.release(1)
@@ -255,20 +270,33 @@ def train_tile(
     computes: iron.CompileTime[int] = 4,
     bands: iron.CompileTime[int] = 2,
     max_col_tiles: iron.CompileTime[int] = 1,
+    tiles_per_object: iron.CompileTime[int] = 1,
     format: iron.CompileTime[str] = "q4_0",
 ):
-    return build(groups, computes, bands, max_col_tiles, format)
+    return build(
+        groups, computes, bands, max_col_tiles, tiles_per_object, format
+    )
 
 
-def emit(out: Path, groups: int, computes: int, bands: int, max_col_tiles: int, format: str) -> None:
+def emit(
+    out: Path,
+    groups: int,
+    computes: int,
+    bands: int,
+    max_col_tiles: int,
+    tiles_per_object: int,
+    format: str,
+) -> None:
     spec = train_tile.specialize(
         groups=groups, computes=computes, bands=bands,
-        max_col_tiles=max_col_tiles, format=format
+        max_col_tiles=max_col_tiles, tiles_per_object=tiles_per_object,
+        format=format
     )
     xclbin, _ = spec.compile()
     words = train_tile.instructions(
         groups=groups, computes=computes, bands=bands,
-        max_col_tiles=max_col_tiles, format=format
+        max_col_tiles=max_col_tiles, tiles_per_object=tiles_per_object,
+        format=format
     )
 
     gh, gp, gw, ge = split_stream(words)
@@ -284,7 +312,7 @@ def emit(out: Path, groups: int, computes: int, bands: int, max_col_tiles: int, 
         computes_per_group=computes,
         ring_slots=bands,
         input_bcast_bytes=FORMATS[format]["bcast_bytes"],
-        input_split_bytes=FORMATS[format]["split_bytes"],
+        input_split_bytes=FORMATS[format]["split_bytes"] * tiles_per_object,
         output_bytes=max_col_tiles * 128,
         accum_bytes=bands * max_col_tiles * 256,
         config_bytes=64,
@@ -297,6 +325,7 @@ def emit(out: Path, groups: int, computes: int, bands: int, max_col_tiles: int, 
             "computes": computes,
             "ring_slots": bands,
             "col_tiles": max_col_tiles,
+            "tiles_per_object": tiles_per_object,
             "max_waves": MAX_WAVES,
             "bc_w": config.input_bcast_words,
             "sp_w": config.input_split_words,
@@ -348,10 +377,11 @@ def main(argv=None) -> int:
     parser.add_argument("--computes", type=int, default=4)
     parser.add_argument("--bands", type=int, default=2)
     parser.add_argument("--max-col-tiles", type=int, default=1)
+    parser.add_argument("--tiles-per-object", type=int, default=1)
     parser.add_argument("--format", choices=sorted(FORMATS), default="q4_0")
     args = parser.parse_args(argv)
     emit(args.out, args.groups, args.computes, args.bands,
-         args.max_col_tiles, args.format)
+         args.max_col_tiles, args.tiles_per_object, args.format)
     return 0
 
 

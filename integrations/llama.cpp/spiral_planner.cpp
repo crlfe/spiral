@@ -26,7 +26,10 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
   const int32_t group_unit_cols =
       cmd::kComputes * cmd::kRingSlots * kTileCols;
   const int32_t max_col_tiles = cmd::kColTiles;
-  const int32_t min_col_tiles = (max_col_tiles == 1) ? 1 : 2;
+  int32_t min_col_tiles = (max_col_tiles == 1) ? 1 : 2;
+  if (cmd::kObjectTiles > min_col_tiles) {
+    min_col_tiles = cmd::kObjectTiles;
+  }
   const int64_t chunk_capacity =
       static_cast<int64_t>(cmd::kGroups) * group_unit_cols * max_col_tiles;
 
@@ -90,8 +93,10 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
       train.active_col_tiles = active_col_tiles;
       train.train.weights.resize(cmd::kGroups);
       for (size_t g = 0; g < active_col_tiles.size(); ++g) {
+        const int32_t objects_per_band =
+            active_col_tiles[g] / cmd::kObjectTiles;
         const size_t group_weight_bytes =
-            waves * cmd::kRingSlots * active_col_tiles[g] *
+            waves * cmd::kRingSlots * static_cast<size_t>(objects_per_band) *
             cmd::kComputes * cmd::kSpW * 4;
         train.train.weights[g] = {g * group_weight_bytes, group_weight_bytes};
       }

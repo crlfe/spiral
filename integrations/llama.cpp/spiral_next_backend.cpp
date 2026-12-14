@@ -130,7 +130,11 @@ bool supports_mul_mat(const ggml_tensor* op) {
   if (rows <= 0 || cols <= 0 || rows % 64 != 0) return false;
   const int64_t group_unit =
       spiral::next::cmd::kComputes * spiral::next::cmd::kRingSlots * 16;
-  const int64_t min_col_tiles = (spiral::next::cmd::kColTiles == 1) ? 1 : 2;
+  int64_t min_col_tiles =
+      (spiral::next::cmd::kColTiles == 1) ? 1 : 2;
+  if (spiral::next::cmd::kObjectTiles > min_col_tiles) {
+    min_col_tiles = spiral::next::cmd::kObjectTiles;
+  }
   return cols % (group_unit * min_col_tiles) == 0;
 }
 

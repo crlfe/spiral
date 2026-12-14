@@ -30,6 +30,8 @@ def main() -> int:
             "2",
             "--max-col-tiles",
             "8",
+            "--tiles-per-object",
+            "2",
             "--format",
             "q4_0",
         ],
@@ -66,7 +68,7 @@ def main() -> int:
         ],
         check=True,
     )
-    cases = ((1536, 512), (256, 1536))
+    cases = ((1536, 512), (256, 1536), (704, 512))
     for rows, cols in cases:
         case = BUILD / f"case_{rows}x{cols}"
         subprocess.run(

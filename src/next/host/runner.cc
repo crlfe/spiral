@@ -253,17 +253,34 @@ TrainWeights Runner::prepare(const Train& train, const WeightSource* sources,
         throw std::runtime_error("quantized prepare expects 16 columns");
       }
       if (source.format == 2) {
-        if (source.rows % 256 != 0) {
-          throw std::runtime_error("Q4_0 prepare expects 256-row multiples");
+        if (source.rows % 64 != 0) {
+          throw std::runtime_error("Q4_0 prepare expects 64-row multiples");
         }
         const int64_t stride =
             source.stride > 0 ? source.stride : (source.rows / 32) * 18;
-        const size_t rows_tiles = static_cast<size_t>(source.rows) / 256;
+        std::vector<uint8_t> padded;
+        const uint8_t* repack_src = source.data;
+        int64_t repack_stride = stride;
+        int64_t repack_rows = source.rows;
+        if (source.rows % 256 != 0) {
+          repack_rows = ((source.rows + 255) / 256) * 256;
+          repack_stride = (repack_rows / 32) * 18;
+          const int64_t valid_col_bytes = (source.rows / 32) * 18;
+          padded.assign(static_cast<size_t>(16 * repack_stride), 0);
+          for (int64_t col = 0; col < 16; ++col) {
+            std::memcpy(padded.data() + col * repack_stride,
+                        source.data + col * stride,
+                        static_cast<size_t>(valid_col_bytes));
+          }
+          repack_src = padded.data();
+        }
+        const size_t rows_tiles =
+            static_cast<size_t>(repack_rows) / 256;
         std::vector<uint8_t> transport(
             rows_tiles * spiral::quants::q4_0::kPackedTransportTileBytes);
         const int64_t bytes = spiral::quants::q4_0::repack_weights(
-            source.data, stride, transport.data(), transport.size(),
-            source.rows, 16);
+            repack_src, repack_stride, transport.data(), transport.size(),
+            repack_rows, 16);
         if (bytes != static_cast<int64_t>(transport.size())) {
           throw std::runtime_error("Q4_0 source repack failed");
         }
@@ -313,10 +330,18 @@ TrainWeights Runner::prepare(const Train& train, const WeightSource* sources,
     const Span& span = train.weights[g];
     if (!span.bytes) continue;
     if (any_tile) {
-      if (span.bytes % tile_bytes != 0) {
-        throw std::runtime_error("split span is not tile aligned");
+      const size_t object_bytes = static_cast<size_t>(kSpW) * 4;
+      if (tile_bytes == 0 || object_bytes % tile_bytes != 0) {
+        throw std::runtime_error("split object is not tile aligned");
       }
-      const size_t objects = span.bytes / tile_bytes;
+      const size_t tiles_per_object = object_bytes / tile_bytes;
+      if (tiles_per_object != static_cast<size_t>(kObjectTiles)) {
+        throw std::runtime_error("split object tile count mismatch");
+      }
+      if (span.bytes % object_bytes != 0) {
+        throw std::runtime_error("split span is not object aligned");
+      }
+      const size_t objects = span.bytes / object_bytes;
       const size_t waves = train.waves.size();
       if (waves == 0 || objects % waves != 0) {
         throw std::runtime_error("split span does not match train waves");
@@ -325,8 +350,9 @@ TrainWeights Runner::prepare(const Train& train, const WeightSource* sources,
       if (objects_per_wave % (kRingSlots * kComputes) != 0) {
         throw std::runtime_error("split span is not ring aligned");
       }
-      const size_t col_tiles =
+      const size_t objects_per_band_compute =
           objects_per_wave / (kRingSlots * kComputes);
+      const size_t col_tiles = objects_per_band_compute * tiles_per_object;
       if (col_tiles == 0 || col_tiles > static_cast<size_t>(kColTiles)) {
         throw std::runtime_error("split span has invalid col_tiles");
       }
@@ -334,47 +360,50 @@ TrainWeights Runner::prepare(const Train& train, const WeightSource* sources,
         const size_t wave = i / objects_per_wave;
         const size_t rem = i % objects_per_wave;
         const size_t compute = rem % kComputes;
-        const size_t slot_compute = rem / kComputes;
-        const size_t slot = slot_compute / col_tiles;
-        const size_t col_tile = slot_compute % col_tiles;
-        size_t source_index = count;
-        int best_score = -1;
-        for (size_t candidate = 0; candidate < count; ++candidate) {
-          const WeightSource& source = sources[candidate];
-          if (source.group >= 0 &&
-              source.group != static_cast<int32_t>(g)) {
-            continue;
+        const size_t band_object = rem / kComputes;
+        const size_t slot = band_object / objects_per_band_compute;
+        const size_t object_in_band = band_object % objects_per_band_compute;
+        for (size_t t = 0; t < tiles_per_object; ++t) {
+          const size_t col_tile = object_in_band * tiles_per_object + t;
+          size_t source_index = count;
+          int best_score = -1;
+          for (size_t candidate = 0; candidate < count; ++candidate) {
+            const WeightSource& source = sources[candidate];
+            if (source.group >= 0 &&
+                source.group != static_cast<int32_t>(g)) {
+              continue;
+            }
+            if (source.slot >= 0 &&
+                source.slot != static_cast<int32_t>(slot)) {
+              continue;
+            }
+            if (source.compute >= 0 &&
+                source.compute != static_cast<int32_t>(compute)) {
+              continue;
+            }
+            if (source.col_tile >= 0 &&
+                source.col_tile != static_cast<int32_t>(col_tile)) {
+              continue;
+            }
+            int score = 0;
+            if (source.group == static_cast<int32_t>(g)) score += 8;
+            if (source.slot == static_cast<int32_t>(slot)) score += 4;
+            if (source.compute == static_cast<int32_t>(compute)) score += 2;
+            if (source.col_tile == static_cast<int32_t>(col_tile)) score += 1;
+            if (score > best_score) {
+              best_score = score;
+              source_index = candidate;
+            }
           }
-          if (source.slot >= 0 &&
-              source.slot != static_cast<int32_t>(slot)) {
-            continue;
+          if (source_index >= count ||
+              wave >= tile_counts[source_index]) {
+            throw std::runtime_error("not enough weight tiles for split object");
           }
-          if (source.compute >= 0 &&
-              source.compute != static_cast<int32_t>(compute)) {
-            continue;
-          }
-          if (source.col_tile >= 0 &&
-              source.col_tile != static_cast<int32_t>(col_tile)) {
-            continue;
-          }
-          int score = 0;
-          if (source.group == static_cast<int32_t>(g)) score += 8;
-          if (source.slot == static_cast<int32_t>(slot)) score += 4;
-          if (source.compute == static_cast<int32_t>(compute)) score += 2;
-          if (source.col_tile == static_cast<int32_t>(col_tile)) score += 1;
-          if (score > best_score) {
-            best_score = score;
-            source_index = candidate;
-          }
+          std::memcpy(
+              mapped + span.offset + i * object_bytes + t * tile_bytes,
+              tile_blobs[source_index].data() + wave * tile_bytes,
+              tile_bytes);
         }
-        if (source_index >= count ||
-            wave >= tile_counts[source_index]) {
-          throw std::runtime_error("not enough weight tiles for split object");
-        }
-        std::memcpy(
-            mapped + span.offset + i * tile_bytes,
-            tile_blobs[source_index].data() + wave * tile_bytes,
-            tile_bytes);
       }
     } else {
       const size_t source_index = (count == 1) ? 0 : g;
