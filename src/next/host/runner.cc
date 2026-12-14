@@ -394,14 +394,13 @@ TrainWeights Runner::prepare(const Train& train, const WeightSource* sources,
         }
         for (size_t i = 0; i < wave_objects; ++i) {
           const size_t object_index = object_cursor + i;
-          const size_t per_k = objects_per_band * kComputes;
-          const size_t per_band = k_tiles * per_k;
-          const size_t slot = i / per_band;
-          const size_t rem_band = i % per_band;
-          const size_t k_local = rem_band / per_k;
-          const size_t rem = rem_band % per_k;
+          const size_t per_k = kRingSlots * objects_per_band * kComputes;
+          const size_t k_local = i / per_k;
+          const size_t rem = i % per_k;
           const size_t compute = rem % kComputes;
-          const size_t object_in_band = rem / kComputes;
+          const size_t band_object = rem / kComputes;
+          const size_t slot = band_object / objects_per_band;
+          const size_t object_in_band = band_object % objects_per_band;
           const size_t global_k = k_tile_cursor + k_local;
           const size_t chunk = global_k / row_tiles;
           const size_t row_tile = global_k % row_tiles;

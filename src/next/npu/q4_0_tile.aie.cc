@@ -14,7 +14,7 @@
 namespace {
 
 constexpr int32_t kFormatQ4_0 = 2;
-constexpr int32_t kConfigWords = 16;
+constexpr int32_t kConfigWords = 32;
 constexpr int kTileRows = 64;
 constexpr int kTileCols = 16;
 constexpr int kOutputsElems = 4 * kTileCols;
@@ -36,7 +36,7 @@ extern "C" void q4_0_tile(const uint8_t* packed,
                           int32_t clear_accum,
                           int32_t write_output,
                           bfloat16* out) {
-  for (int32_t i = 0; i < kConfigWords; ++i) config_out[i] = config[i];
+  (void)config_out;
   if (config[0] != kFormatQ4_0) return;
 
   aie::scoped_mode rounding{aie::rounding_mode::conv_even};

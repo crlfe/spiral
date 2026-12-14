@@ -474,7 +474,15 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph) {
       if (group.input.bytes == 0) continue;
       if (wave_input_bytes == 0) wave_input_bytes = group.input.bytes;
       if (group.input.bytes != wave_input_bytes) return false;
-      wave_input_spans[wave].push_back(group.input);
+      bool seen = false;
+      for (const Span& existing : wave_input_spans[wave]) {
+        if (existing.offset == group.input.offset &&
+            existing.bytes == group.input.bytes) {
+          seen = true;
+          break;
+        }
+      }
+      if (!seen) wave_input_spans[wave].push_back(group.input);
     }
   }
   if (wave_input_bytes == 0 || wave_input_bytes % (kVecs * 2) != 0) {
@@ -488,8 +496,18 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph) {
   if (step_bytes > wave_input_bytes || rows % static_cast<int64_t>(step_rows) != 0) {
     return false;
   }
-  const size_t k_waves = static_cast<size_t>(rows) / step_rows;
-  if (k_waves == 0) return false;
+  const size_t k_tiles_total = static_cast<size_t>(rows) / step_rows;
+  if (k_tiles_total == 0 || cmd::kWaveRows <= 0) return false;
+  const size_t step_rows_per_object =
+      static_cast<size_t>(cmd::kWaveRows) / step_rows;
+  if (step_rows_per_object == 0) return false;
+  const size_t input_object_bytes =
+      static_cast<size_t>(cmd::kWaveRows) * kVecs * 2;
+  if (input_object_bytes == 0 ||
+      wave_input_bytes % input_object_bytes != 0) {
+    return false;
+  }
+  const size_t k_objects = wave_input_bytes / input_object_bytes;
   std::vector<int32_t> wave_k_tiles = entry.chunks[0].planned.train.wave_k_tiles;
   std::vector<int32_t> wave_row_bands =
       entry.chunks[0].planned.train.wave_row_bands;
@@ -550,25 +568,28 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph) {
       }
     }
 
-    size_t k_pos = 0;
     for (size_t wave = 0; wave < first_waves.size(); ++wave) {
       const int32_t k_tiles = wave_k_tiles[wave];
       const int32_t row_phase = wave_row_bands[wave];
       if (k_tiles <= 0 || row_phase < 0 ||
           row_phase >= row_band_phases ||
-          k_pos + static_cast<size_t>(k_tiles) > k_waves) {
+          static_cast<size_t>(k_tiles) != k_tiles_total) {
         return false;
       }
-      const size_t rows_this =
-          static_cast<size_t>(k_tiles) * step_rows;
-      if (rows_this * kVecs * 2 > wave_input_bytes) return false;
       std::fill(packed_waves[wave].begin(), packed_waves[wave].end(), 0);
-      pack_inputs(activations[row_phase].data(), kVecs,
-                  static_cast<size_t>(rows), k_pos * step_rows,
-                  rows_this,
-                  reinterpret_cast<uint16_t*>(packed_waves[wave].data()));
-      k_pos += static_cast<size_t>(k_tiles);
-      if (k_pos == k_waves) k_pos = 0;
+      for (size_t obj = 0; obj < k_objects; ++obj) {
+        const size_t k_start = obj * step_rows_per_object;
+        if (k_start >= k_tiles_total) break;
+        const size_t k_count =
+            std::min(step_rows_per_object, k_tiles_total - k_start);
+        const size_t rows_this = k_count * step_rows;
+        if (rows_this * kVecs * 2 > input_object_bytes) return false;
+        pack_inputs(activations[row_phase].data(), kVecs,
+                    static_cast<size_t>(rows), k_start * step_rows,
+                    rows_this,
+                    reinterpret_cast<uint16_t*>(
+                        packed_waves[wave].data() + obj * input_object_bytes));
+      }
     }
 
     tickets.clear();

@@ -252,8 +252,14 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     const size_t column_phases = merged_columns ? phase_count : 1;
     const size_t total_phases =
         column_phases * static_cast<size_t>(row_band_phases);
-    const size_t total_waves = waves_per_phase * total_phases;
-    const size_t input_bytes = total_waves * kInputBytes;
+    const size_t k_objects_per_phase =
+        (k_tiles_total + wave_k_tiles - 1) / wave_k_tiles;
+    const size_t total_waves = total_phases;
+    const size_t pad_objects_per_phase =
+        (k_objects_per_phase % 2 == 0) ? 1 : 0;
+    const size_t input_stream_bytes =
+        (k_objects_per_phase + pad_objects_per_phase) * kInputBytes;
+    const size_t input_bytes = total_waves * input_stream_bytes;
     const size_t group_output_bytes =
         cmd::kRingSlots * cmd::kComputes * kOutputBytes;
     const size_t output_bytes =
@@ -272,7 +278,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
       train.active_col_tiles = active;
       const size_t local_phases =
           pcount * static_cast<size_t>(row_band_phases);
-      const size_t local_waves_total = waves_per_phase * local_phases;
+      const size_t local_waves_total = local_phases;
       train.train.weights.resize(cmd::kGroups);
       size_t weight_offset = 0;
       for (size_t g = 0; g < active.size(); ++g) {
@@ -294,18 +300,14 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
       train.train.wave_k_tiles.resize(local_waves_total);
       train.train.wave_row_bands.resize(local_waves_total);
       for (size_t wave = 0; wave < local_waves_total; ++wave) {
-        const size_t phase_index = wave / waves_per_phase;
-        const size_t wave_in_chunk = wave % waves_per_phase;
+        const size_t phase_index = wave;
         const size_t spec_index =
             phase_indices[merged ? (phase_index / row_band_phases) : 0];
         const ChunkSpec& spec = specs[spec_index];
         const size_t row_phase =
             phase_index % static_cast<size_t>(row_band_phases);
-        const size_t k_tile_start = wave_in_chunk * wave_k_tiles;
-        const size_t k_tiles_this = std::min(
-            wave_k_tiles, k_tiles_total - k_tile_start);
         train.train.wave_k_tiles[wave] =
-            static_cast<int32_t>(k_tiles_this);
+            static_cast<int32_t>(k_tiles_total);
         train.train.wave_row_bands[wave] =
             static_cast<int32_t>(row_phase);
         Wave& out_wave = train.train.waves[wave];
@@ -315,18 +317,22 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
           const size_t output_object = phase_index * cmd::kGroups + g;
           Group& group = out_wave.groups[g];
           group.config = {object * kConfigBytes, kConfigBytes};
-          group.input = {wave * kInputBytes, kInputBytes};
+          group.input = {wave * input_stream_bytes, input_stream_bytes};
           group.output = {input_bytes + output_object * group_output_bytes,
                           group_output_bytes};
           train.config_words[object * cmd::kBcW] =
               static_cast<uint32_t>(node_format);
-          train.config_words[object * cmd::kBcW + 1] =
-              (wave_in_chunk == 0) ? 1 : 0;
-          train.config_words[object * cmd::kBcW + 12] =
-              (wave_in_chunk + 1 == waves_per_phase) ? 1 : 0;
+          train.config_words[object * cmd::kBcW + 1] = 1;
+          train.config_words[object * cmd::kBcW + 12] = 1;
           train.config_words[object * cmd::kBcW + 13] =
-              static_cast<uint32_t>(k_tiles_this);
+              static_cast<uint32_t>(wave_k_tiles);
+          train.config_words[object * cmd::kBcW + 14] =
+              static_cast<uint32_t>(k_objects_per_phase);
           train.config_words[object * cmd::kBcW + 15] = 1;
+          train.config_words[object * cmd::kBcW + 16] =
+              static_cast<uint32_t>(k_tiles_total);
+          train.config_words[object * cmd::kBcW + 17] =
+              static_cast<uint32_t>(pad_objects_per_phase);
           const int32_t col_tiles = active[g];
           const int32_t objects_per_band =
               (col_tiles + object_tiles - 1) / object_tiles;

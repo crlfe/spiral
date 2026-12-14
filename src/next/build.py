@@ -49,7 +49,7 @@ from design import (  # noqa: E402
 )
 
 MAX_WAVES = 16
-CONFIG_LEN = 16
+CONFIG_LEN = 32
 Q4_0_TILE_SOURCE = NPU_DIR / "q4_0_tile.aie.cc"
 Q6_K_TILE_SOURCE = NPU_DIR / "q6_k_tile.aie.cc"
 Q4_0_HEADERS = [
@@ -136,7 +136,7 @@ def build(
         input_split_bytes=spec["split_bytes"] * tiles_per_object,
         output_bytes=max_col_tiles * 128,
         accum_bytes=bands * max_col_tiles * 256,
-        config_bytes=64,
+        config_bytes=CONFIG_LEN * 4,
     )
     bc_w = config.input_bcast_words
     sp_w = config.input_split_words
@@ -153,7 +153,7 @@ def build(
             arg_types=[
                 np.ndarray[(sp_w,), np.dtype[np.int32]],
                 np.ndarray[(bc_w,), np.dtype[np.int32]],
-                np.ndarray[(bc_w,), np.dtype[np.int32]],
+                np.ndarray[(CONFIG_LEN,), np.dtype[np.int32]],
                 np.ndarray[(CONFIG_LEN,), np.dtype[np.int32]],
                 np.ndarray[(bands * max_col_tiles * 64,), np.dtype[np.float32]],
                 np.int32,
@@ -178,11 +178,26 @@ def build(
     else:
         kernels = [make_kernel("q6_k_tile", Q6_K_TILE_SOURCE)]
 
-    def compute(ctx: ComputeContext, split_receive, kernel0, kernel1=None):
+    config_kernel = iron.ExternalFunction(
+        "next_config_copy",
+        arg_types=[
+            np.ndarray[(bc_w,), np.dtype[np.int32]],
+            np.ndarray[(CONFIG_LEN,), np.dtype[np.int32]],
+        ],
+        source_string=f"""
+#include <stdint.h>
+extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
+  for (int i = 0; i < {CONFIG_LEN}; ++i) dst[i] = src[i];
+}}
+""",
+    )
+
+    def compute(ctx: ComputeContext, split_receive, config_copy,
+                kernel0, kernel1=None):
         config_obj = ctx.input_bcast[0]
-        input_obj = ctx.input_bcast[1]
         config_obj.cons.acquire(1)
-        input_obj.cons.acquire(1)
+        config_copy(config_obj.buf, ctx.config)
+        config_obj.prod.release(1)
 
         index_ty = IndexType.get()
         i32 = IntegerType.get_signless(32)
@@ -190,12 +205,12 @@ def build(
         one_i32 = arith.constant(i32, 1)
         two_i32 = arith.constant(i32, 2)
 
-        def invoke(kernel, packed, band, first, tiles, out,
+        def invoke(kernel, packed, act_buf, band, first, tiles, out,
                    k_index, clear, write):
             kernel(
                 packed,
-                input_obj.buf,
-                config_obj.buf,
+                act_buf,
+                ctx.config,
                 ctx.config,
                 ctx.accum,
                 band * max_col_tiles + first,
@@ -207,28 +222,30 @@ def build(
                 out,
             )
 
-        def invoke_any(packed, band, first, tiles, out,
+        def invoke_any(packed, act_buf, band, first, tiles, out,
                        k_index, clear, write):
             if format == "mixed":
-                fmt_value = config_obj.buf[0]
+                fmt_value = ctx.config[0]
                 two = arith.constant(i32, 2)
                 with if_(arith.cmpi(CmpIPredicate.eq, fmt_value, two)) as branch:
-                    invoke(kernel0, packed, band, first, tiles, out,
+                    invoke(kernel0, packed, act_buf, band, first, tiles, out,
                            k_index, clear, write)
                 with else_(branch):
-                    invoke(kernel1, packed, band, first, tiles, out,
+                    invoke(kernel1, packed, act_buf, band, first, tiles, out,
                            k_index, clear, write)
             else:
-                invoke(kernel0, packed, band, first, tiles, out,
+                invoke(kernel0, packed, act_buf, band, first, tiles, out,
                        k_index, clear, write)
 
         if max_col_tiles == 1:
+            act = ctx.input_bcast[1]
+            act.cons.acquire(1)
             k_zero = zero_i32
-            clear = config_obj.buf[1]
+            clear = ctx.config[1]
             legacy_write = arith.select(
-                arith.cmpi(CmpIPredicate.eq, config_obj.buf[15], zero_i32),
+                arith.cmpi(CmpIPredicate.eq, ctx.config[15], zero_i32),
                 one_i32,
-                config_obj.buf[12],
+                ctx.config[12],
             )
             for pair in range(0, bands, 2):
                 split_receive.start(0, sp_w)
@@ -238,90 +255,142 @@ def build(
                     band = pair + offset
                     out = ctx.output[band]
                     out.prod.acquire(1)
-                    invoke_any(splits[offset], band, 0, 1, out.buf,
+                    invoke_any(splits[offset], act.buf, band, 0, 1, out.buf,
                                k_zero, clear, legacy_write)
                     out.cons.release(1)
                 split_receive.release(1)
                 split_receive.release(0)
+            act.prod.release(1)
         else:
-            active_col_tiles = config_obj.buf[2]
-            object_count = config_obj.buf[3]
-            raw_k_tiles = config_obj.buf[13]
-            k_tiles = arith.select(
-                arith.cmpi(CmpIPredicate.sgt, raw_k_tiles, zero_i32),
-                raw_k_tiles,
+            object_count = ctx.config[3]
+            raw_k_per_obj = ctx.config[13]
+            raw_k_total = ctx.config[16]
+            raw_n_blocks = ctx.config[14]
+            k_per_obj = arith.select(
+                arith.cmpi(CmpIPredicate.sgt, raw_k_per_obj, zero_i32),
+                raw_k_per_obj,
                 one_i32,
             )
-            clear_base = config_obj.buf[1]
-            write_base = config_obj.buf[12]
-            gate = config_obj.buf[15]
+            k_total = arith.select(
+                arith.cmpi(CmpIPredicate.sgt, raw_k_total, zero_i32),
+                raw_k_total,
+                one_i32,
+            )
+            n_blocks = arith.select(
+                arith.cmpi(CmpIPredicate.sgt, raw_n_blocks, zero_i32),
+                raw_n_blocks,
+                one_i32,
+            )
+            clear_base = ctx.config[1]
+            write_base = ctx.config[12]
+            gate = ctx.config[15]
             objects_base = arith.constant(index_ty, 4)
+            last_k_total = arith.subi(k_total, one_i32)
 
-            def process_object(packed, band, object_index, out,
+            def process_object(packed, act_buf, band, object_index, out_buf,
                                k_index, clear, write):
                 obj_index = arith.index_cast(index_ty, object_index)
-                tile_count = config_obj.buf[
+                tile_count = ctx.config[
                     arith.addi(objects_base, obj_index)
                 ]
                 first_col_tile = object_index * tiles_per_object
-                invoke_any(packed, band, first_col_tile, tile_count, out.buf,
-                           k_index, clear, write)
+                invoke_any(packed, act_buf, band, first_col_tile, tile_count,
+                           out_buf, k_index, clear, write)
 
-            last_k = arith.subi(k_tiles, one_i32)
-            for band in range(bands):
-                out = ctx.output[band]
-                out.prod.acquire(1)
-                with if_(arith.cmpi(CmpIPredicate.sgt, object_count, zero_i32)):
-                    for k_tile in iron_range_(k_tiles):
-                        k_i = arith.index_cast(i32, k_tile)
-                        clear = arith.select(
-                            arith.cmpi(CmpIPredicate.eq, k_i, zero_i32),
-                            clear_base,
-                            zero_i32,
-                        )
-                        write_gated = arith.select(
-                            arith.cmpi(CmpIPredicate.eq, k_i, last_k),
-                            write_base,
-                            zero_i32,
-                        )
-                        write = arith.select(
-                            arith.cmpi(CmpIPredicate.eq, gate, zero_i32),
-                            one_i32,
-                            write_gated,
-                        )
-                        for pair in iron_range_(object_count // 2):
-                            p2 = arith.muli(
-                                arith.index_cast(i32, pair), two_i32
+            def process_block(block_i, act_buf):
+                k_start = arith.muli(block_i, k_per_obj)
+                remaining = arith.subi(k_total, k_start)
+                k_this = arith.select(
+                    arith.cmpi(CmpIPredicate.slt, remaining, k_per_obj),
+                    remaining,
+                    k_per_obj,
+                )
+                with if_(arith.cmpi(CmpIPredicate.sgt, k_this, zero_i32)):
+                    with if_(arith.cmpi(CmpIPredicate.sgt, object_count, zero_i32)):
+                        for k_local in iron_range_(k_this):
+                            k_i = arith.index_cast(i32, k_local)
+                            global_k = arith.addi(k_start, k_i)
+                            clear = arith.select(
+                                arith.cmpi(CmpIPredicate.eq, global_k, zero_i32),
+                                clear_base,
+                                zero_i32,
                             )
-                            split_receive.start(0, sp_w)
-                            split_receive.start(1, sp_w)
-                            packed0 = split_receive.take(0)
-                            process_object(packed0, band, p2, out,
-                                           k_i, clear, write)
-                            split_receive.release(0)
-                            packed1 = split_receive.take(1)
-                            process_object(
-                                packed1, band,
-                                arith.addi(p2, one_i32), out,
-                                k_i, clear, write,
+                            write_gated = arith.select(
+                                arith.cmpi(CmpIPredicate.eq, global_k,
+                                           last_k_total),
+                                write_base,
+                                zero_i32,
                             )
-                            split_receive.release(1)
-                        with if_(
-                            arith.cmpi(
-                                CmpIPredicate.eq,
-                                arith.remui(object_count, two_i32),
+                            write = arith.select(
+                                arith.cmpi(CmpIPredicate.eq, gate, zero_i32),
                                 one_i32,
+                                write_gated,
                             )
-                        ):
-                            last_obj = arith.subi(object_count, one_i32)
-                            split_receive.start(0, sp_w)
-                            packed = split_receive.take(0)
-                            process_object(packed, band, last_obj, out,
-                                           k_i, clear, write)
-                            split_receive.release(0)
-                out.cons.release(1)
-        input_obj.prod.release(1)
-        config_obj.prod.release(1)
+                            for band in range(bands):
+                                out_buf = ctx.output[band].buf
+                                for pair in iron_range_(object_count // 2):
+                                    p2 = arith.muli(
+                                        arith.index_cast(i32, pair), two_i32
+                                    )
+                                    split_receive.start(0, sp_w)
+                                    split_receive.start(1, sp_w)
+                                    packed0 = split_receive.take(0)
+                                    process_object(packed0, act_buf, band, p2,
+                                                   out_buf, k_i, clear, write)
+                                    split_receive.release(0)
+                                    packed1 = split_receive.take(1)
+                                    process_object(
+                                        packed1, act_buf, band,
+                                        arith.addi(p2, one_i32), out_buf,
+                                        k_i, clear, write,
+                                    )
+                                    split_receive.release(1)
+                                with if_(
+                                    arith.cmpi(
+                                        CmpIPredicate.eq,
+                                        arith.remui(object_count, two_i32),
+                                        one_i32,
+                                    )
+                                ):
+                                    last_obj = arith.subi(object_count, one_i32)
+                                    split_receive.start(0, sp_w)
+                                    packed = split_receive.take(0)
+                                    process_object(packed, act_buf, band,
+                                                   last_obj, out_buf,
+                                                   k_i, clear, write)
+                                    split_receive.release(0)
+
+            for band in range(bands):
+                ctx.output[band].prod.acquire(1)
+            with if_(arith.cmpi(CmpIPredicate.sgt, n_blocks, zero_i32)):
+                for pair in iron_range_(n_blocks // 2):
+                    b0 = arith.muli(arith.index_cast(i32, pair), two_i32)
+                    slot1 = ctx.input_bcast[1]
+                    slot1.cons.acquire(1)
+                    process_block(b0, slot1.buf)
+                    slot1.prod.release(1)
+                    slot0 = ctx.input_bcast[0]
+                    slot0.cons.acquire(1)
+                    process_block(arith.addi(b0, one_i32), slot0.buf)
+                    slot0.prod.release(1)
+                with if_(
+                    arith.cmpi(
+                        CmpIPredicate.eq,
+                        arith.remui(n_blocks, two_i32),
+                        one_i32,
+                    )
+                ):
+                    last_block = arith.subi(n_blocks, one_i32)
+                    slot1 = ctx.input_bcast[1]
+                    slot1.cons.acquire(1)
+                    process_block(last_block, slot1.buf)
+                    slot1.prod.release(1)
+                with if_(arith.cmpi(CmpIPredicate.ne, ctx.config[17], zero_i32)):
+                    pad_slot = ctx.input_bcast[1]
+                    pad_slot.cons.acquire(1)
+                    pad_slot.prod.release(1)
+            for band in range(bands):
+                ctx.output[band].cons.release(1)
 
     def control(ctx: ControlContext, buf, split, config):
         split_task = iron.TaskGroup()
@@ -421,7 +490,7 @@ def build(
             np.ndarray[(config_words,), np.dtype[np.int32]],
         ],
         compute,
-        kernels,
+        [config_kernel, *kernels],
     )
 
 
@@ -501,7 +570,7 @@ def emit(
         input_split_bytes=FORMATS[format]["split_bytes"] * tiles_per_object,
         output_bytes=max_col_tiles * 128,
         accum_bytes=bands * max_col_tiles * 256,
-        config_bytes=64,
+        config_bytes=CONFIG_LEN * 4,
     )
     out.mkdir(parents=True, exist_ok=True)
     chunks = (("prelude", gp), ("group", gw), ("epilogue", ge))

@@ -63,17 +63,17 @@ int main() {
                spiral::next::cmd::kRingSlots * 16);
   const size_t waves = kRows / 64;
   check(active_groups == 4, "expected four active groups");
-  check(train.train.waves.size() == waves, "wrong wave count");
+  check(train.train.waves.size() == 1, "expected one whole-op wave");
   check(train.weights.size() ==
             static_cast<size_t>(active_groups) *
                 spiral::next::cmd::kRingSlots *
                 spiral::next::cmd::kComputes,
         "wrong weight source count");
   check(train.config_words.size() ==
-            waves * spiral::next::cmd::kGroups * spiral::next::cmd::kBcW,
+            spiral::next::cmd::kGroups * spiral::next::cmd::kBcW,
         "wrong config size");
 
-  for (size_t wave = 0; wave < waves; ++wave) {
+  for (size_t wave = 0; wave < train.train.waves.size(); ++wave) {
     const auto& groups = train.train.waves[wave].groups;
     check(groups.size() == spiral::next::cmd::kGroups, "wrong group count");
     for (size_t g = 0; g < groups.size(); ++g) {
@@ -86,9 +86,9 @@ int main() {
         "wrong config format");
   check(train.config_words[object * spiral::next::cmd::kBcW + 1] == 1,
         "first wave must clear the accumulator");
-  const size_t later = (spiral::next::cmd::kGroups) * spiral::next::cmd::kBcW;
-  check(train.config_words[later + 1] == 0,
-        "later wave must accumulate");
+  check(train.config_words[13] == 1, "wrong k tiles per object");
+  check(train.config_words[14] == waves, "wrong k object count");
+  check(train.config_words[16] == waves, "wrong total k tile count");
 
   for (const auto& source : train.weights) {
     check(source.data >= weight_data.data(), "source data before tensor");
