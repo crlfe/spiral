@@ -146,26 +146,28 @@ def build(
         input_obj.cons.acquire(1)
 
         if max_col_tiles == 1:
-            split_receive.start(0, sp_w)
-            split_receive.start(1, sp_w)
-            splits = (split_receive.take(0), split_receive.take(1))
-            for band in range(bands):
-                out = ctx.output[band]
-                out.prod.acquire(1)
-                tile_kernel(
-                    splits[band],
-                    input_obj.buf,
-                    config_obj.buf,
-                    ctx.config,
-                    ctx.accum,
-                    band,
-                    0,
-                    1,
-                    out.buf,
-                )
-                out.cons.release(1)
-            split_receive.release(1)
-            split_receive.release(0)
+            for pair in range(0, bands, 2):
+                split_receive.start(0, sp_w)
+                split_receive.start(1, sp_w)
+                splits = (split_receive.take(0), split_receive.take(1))
+                for offset in range(2):
+                    band = pair + offset
+                    out = ctx.output[band]
+                    out.prod.acquire(1)
+                    tile_kernel(
+                        splits[offset],
+                        input_obj.buf,
+                        config_obj.buf,
+                        ctx.config,
+                        ctx.accum,
+                        band,
+                        0,
+                        1,
+                        out.buf,
+                    )
+                    out.cons.release(1)
+                split_receive.release(1)
+                split_receive.release(0)
         else:
             active_col_tiles = config_obj.buf[2]
             for band in range(bands):
@@ -256,18 +258,30 @@ def build(
                     group=task,
                     wait=True,
                 )
-        for g in range(groups):
-            ctx.groups[g].output.drain(
-                buf,
-                tap=TensorAccessPattern(
-                    [buf_words],
-                    g * bands * computes * out_w,
-                    [bands * computes * out_w],
-                    [1],
-                ),
-                group=task,
-                wait=True,
-            )
+                ctx.groups[g].output.drain(
+                    buf,
+                    tap=TensorAccessPattern(
+                        [buf_words],
+                        g * bands * computes * out_w,
+                        [bands * computes * out_w],
+                        [1],
+                    ),
+                    group=task,
+                    wait=True,
+                )
+        if broadcast_all:
+            for g in range(groups):
+                ctx.groups[g].output.drain(
+                    buf,
+                    tap=TensorAccessPattern(
+                        [buf_words],
+                        g * bands * computes * out_w,
+                        [bands * computes * out_w],
+                        [1],
+                    ),
+                    group=task,
+                    wait=True,
+                )
         task.finish()
         split_task.finish()
 
