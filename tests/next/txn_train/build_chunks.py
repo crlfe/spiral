@@ -27,97 +27,21 @@ import numpy as np
 from aie.utils import txn_trace
 
 HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
+NPU_DIR = ROOT / "src" / "next" / "npu"
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
+if str(NPU_DIR) not in sys.path:
+    sys.path.insert(0, str(NPU_DIR))
 
-import txn_train as tt
-
-
-def op_words(ops) -> list[int]:
-    words: list[int] = []
-    for op in ops:
-        words.extend(op.words)
-    return words
-
-
-def split_stream(words):
-    """Return (header, prelude, wave block, epilogue) op lists."""
-    ops = txn_trace.decode(words)
-    if ops[0].kind != "header":
-        raise RuntimeError("missing TXN header")
-    body = ops[1:]
-    first_wave = next(
-        i
-        for i, op in enumerate(body)
-        if op.kind == "blockwrite" and (op.addr & 0xFFF) == 0x020
-    )
-    first_split_wait = next(
-        i
-        for i, op in enumerate(body)
-        if op.kind == "tct" and ((op.words[3] >> 24) & 0xFF) == 1
-    )
-    return (
-        words[:4],
-        body[:first_wave],
-        body[first_wave:first_split_wait],
-        body[first_split_wait:],
-    )
-
-
-def patches(ops, chunk: str):
-    """Descriptor patch points in one chunk, relative to the chunk start."""
-    out = []
-    word_at = 0
-    ordinal = 0
-    for index, op in enumerate(ops):
-        if op.kind != "blockwrite" or index + 1 >= len(ops):
-            word_at += len(op.words)
-            continue
-        nxt = ops[index + 1]
-        if nxt.kind != "patch":
-            word_at += len(op.words)
-            continue
-        if chunk == "prelude":
-            kind = "split"
-            group = (op.addr >> 25) & 0xFF
-        elif chunk == "group":
-            kind = "bcast" if ordinal % 2 == 0 else "out"
-            group = ordinal // 2
-            ordinal += 1
-        elif chunk == "all":
-            if ordinal == 0:
-                kind = "all"
-                group = -1
-            else:
-                kind = "out"
-                group = ordinal - 1
-            ordinal += 1
-        else:
-            raise ValueError(f"unknown chunk {chunk!r}")
-        arg, plus = nxt.data
-        out.append(
-            {
-                "chunk": chunk,
-                "kind": kind,
-                "group": int(group),
-                "arg": int(arg),
-                "length_word": word_at + 4,
-                "offset_word": word_at + len(op.words) + 10,
-                "offset_high_word": word_at + len(op.words) + 11,
-                "canonical_offset": int(plus),
-            }
-        )
-        word_at += len(op.words)
-    return out
-
-
-def assemble(header, chunks, op_counts):
-    words = list(header)
-    for chunk in chunks:
-        words.extend(op_words(chunk))
-    words[2] = sum(op_counts)
-    words[3] = 4 * len(words)
-    return np.asarray(words, dtype=np.uint32)
+from command import (  # noqa: E402
+    assemble,
+    op_words,
+    patches,
+    split_stream,
+    write_header,
+)
+import txn_train as tt  # noqa: E402
 
 
 def patch_offsets(chunk, entries, values):
@@ -160,98 +84,6 @@ def two_wave_group_check(two_words, prelude, group, epilogue, prelude_entries,
     words[2] = len(prelude) + 2 * len(group) + len(epilogue)
     words[3] = 4 * len(words)
     return np.asarray(words, dtype=np.uint32)
-
-
-KINDS = {"split": 0, "bcast": 1, "out": 2, "all": 3}
-
-
-def emit_words(name: str, words) -> str:
-    lines = [f"inline constexpr uint32_t {name}[] = {{"]
-    row = []
-    for word in words:
-        row.append(f"0x{int(word):08x}u")
-        if len(row) == 8:
-            lines.append("    " + ", ".join(row) + ",")
-            row = []
-    if row:
-        lines.append("    " + ", ".join(row) + ",")
-    lines.append("};")
-    return "\n".join(lines)
-
-
-def emit_patches(name: str, entries) -> str:
-    lines = [f"inline constexpr Patch {name}[] = {{"]
-    for entry in entries:
-        lines.append(
-            "    {%d, %d, %d, %d, %d, 0x%xull},"
-            % (
-                KINDS[entry["kind"]],
-                entry["group"],
-                entry["arg"],
-                entry["length_word"],
-                entry["offset_word"],
-                entry["canonical_offset"],
-            )
-        )
-    lines.append("};")
-    return "\n".join(lines)
-
-
-def write_header(path: Path, table, chunks, prelude_entries, group_entries,
-                 all_entries) -> None:
-    parts = [
-        "#pragma once",
-        "#include <cstdint>",
-        "",
-        "namespace txn_train {",
-        "",
-        "enum PatchKind { kSplit = 0, kBcast = 1, kOut = 2, kGlobal = 3 };",
-        "struct Patch {",
-        "  int kind;",
-        "  int group;",
-        "  int arg;",
-        "  int length_word;",
-        "  int offset_word;",
-        "  uint64_t canonical_offset;",
-        "};",
-        "",
-        "inline constexpr int kGroups = %d;" % table["layout"]["groups"],
-        "inline constexpr int kMaxWaves = %d;" % table["layout"]["max_waves"],
-        "inline constexpr int kBcW = %d;" % table["layout"]["bc_w"],
-        "inline constexpr int kSpW = %d;" % table["layout"]["sp_w"],
-        "inline constexpr int kOutW = %d;" % table["layout"]["out_w"],
-        "inline constexpr int kBufWords = %d;" % table["layout"]["buf_words"],
-        "inline constexpr int kSplitWords = %d;"
-        % table["layout"]["split_words"],
-        "",
-        emit_words("kHeader", table["header"]),
-        "",
-    ]
-    for name, ops in chunks:
-        parts.append(emit_words("k" + name.capitalize(), op_words(ops)))
-        parts.append("")
-    parts.extend(
-        [
-            "inline constexpr int kPreludeOps = %d;"
-            % table["chunks"]["prelude"]["ops"],
-            "inline constexpr int kGroupOps = %d;"
-            % table["chunks"]["group"]["ops"],
-            "inline constexpr int kAllOps = %d;"
-            % table["chunks"]["all"]["ops"],
-            "inline constexpr int kEpilogueOps = %d;"
-            % table["chunks"]["epilogue"]["ops"],
-            "",
-            emit_patches("kPreludePatches", prelude_entries),
-            "",
-            emit_patches("kGroupPatches", group_entries),
-            "",
-            emit_patches("kAllPatches", all_entries),
-            "",
-            "}  // namespace txn_train",
-            "",
-        ]
-    )
-    path.write_text("\n".join(parts))
 
 
 def main(argv=None) -> int:
@@ -327,6 +159,7 @@ def main(argv=None) -> int:
     (out / "insts_chunks.json").write_text(json.dumps(table, indent=2) + "\n")
     write_header(
         out / "insts_chunks.h",
+        "txn_train",
         table,
         chunks,
         prelude_entries,
