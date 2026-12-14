@@ -28,11 +28,12 @@ extern "C" void q6_k_tile(const uint8_t* packed,
                           const int32_t* config,
                           int32_t* config_out,
                           float* accum,
-                          int32_t band,
+                          int32_t band_slot,
+                          int32_t col_tile,
                           bfloat16* out) {
   for (int32_t i = 0; i < kConfigWords; ++i) config_out[i] = config[i];
   if (config[0] != kFormatQ6K) return;
-  float* band_accum = accum + band * kOutputsElems;
+  float* band_accum = accum + band_slot * kOutputsElems;
   if (config[1] != 0) {
     for (int i = 0; i < kOutputsElems; ++i) band_accum[i] = 0.0f;
   }
@@ -41,7 +42,8 @@ extern "C" void q6_k_tile(const uint8_t* packed,
   spiral::quants::q6_k::unpack_mmul<kTileRows, kTileCols>(
       packed, reinterpret_cast<const bfloat16*>(inputs), band_accum);
 
+  bfloat16* tile_out = out + col_tile * kOutputsElems;
   for (int i = 0; i < kOutputsElems; ++i) {
-    out[i] = bfloat16(band_accum[i]);
+    tile_out[i] = bfloat16(band_accum[i]);
   }
 }

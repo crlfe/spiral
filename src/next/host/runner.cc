@@ -317,10 +317,26 @@ TrainWeights Runner::prepare(const Train& train, const WeightSource* sources,
         throw std::runtime_error("split span is not tile aligned");
       }
       const size_t objects = span.bytes / tile_bytes;
+      const size_t waves = train.waves.size();
+      if (waves == 0 || objects % waves != 0) {
+        throw std::runtime_error("split span does not match train waves");
+      }
+      const size_t objects_per_wave = objects / waves;
+      if (objects_per_wave % (kRingSlots * kComputes) != 0) {
+        throw std::runtime_error("split span is not ring aligned");
+      }
+      const size_t col_tiles =
+          objects_per_wave / (kRingSlots * kComputes);
+      if (col_tiles == 0 || col_tiles > static_cast<size_t>(kColTiles)) {
+        throw std::runtime_error("split span has invalid col_tiles");
+      }
       for (size_t i = 0; i < objects; ++i) {
-        const size_t wave = i / (kRingSlots * kComputes);
-        const size_t slot = (i / kComputes) % kRingSlots;
-        const size_t compute = i % kComputes;
+        const size_t wave = i / objects_per_wave;
+        const size_t rem = i % objects_per_wave;
+        const size_t compute = rem % kComputes;
+        const size_t slot_compute = rem / kComputes;
+        const size_t slot = slot_compute / col_tiles;
+        const size_t col_tile = slot_compute % col_tiles;
         size_t source_index = count;
         int best_score = -1;
         for (size_t candidate = 0; candidate < count; ++candidate) {
@@ -337,10 +353,15 @@ TrainWeights Runner::prepare(const Train& train, const WeightSource* sources,
               source.compute != static_cast<int32_t>(compute)) {
             continue;
           }
+          if (source.col_tile >= 0 &&
+              source.col_tile != static_cast<int32_t>(col_tile)) {
+            continue;
+          }
           int score = 0;
-          if (source.group == static_cast<int32_t>(g)) score += 4;
-          if (source.slot == static_cast<int32_t>(slot)) score += 2;
-          if (source.compute == static_cast<int32_t>(compute)) score += 1;
+          if (source.group == static_cast<int32_t>(g)) score += 8;
+          if (source.slot == static_cast<int32_t>(slot)) score += 4;
+          if (source.compute == static_cast<int32_t>(compute)) score += 2;
+          if (source.col_tile == static_cast<int32_t>(col_tile)) score += 1;
           if (score > best_score) {
             best_score = score;
             source_index = candidate;

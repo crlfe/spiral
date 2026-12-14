@@ -169,6 +169,8 @@ def write_header(path: Path, namespace: str, table, chunks, prelude_entries,
         % table["layout"].get("computes", 1),
         "inline constexpr int kRingSlots = %d;"
         % table["layout"].get("ring_slots", 2),
+        "inline constexpr int kColTiles = %d;"
+        % table["layout"].get("col_tiles", 1),
         "inline constexpr int kMaxWaves = %d;" % table["layout"]["max_waves"],
         "inline constexpr int kBcW = %d;" % table["layout"]["bc_w"],
         "inline constexpr int kSpW = %d;" % table["layout"]["sp_w"],

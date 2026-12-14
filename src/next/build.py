@@ -24,6 +24,7 @@ from pathlib import Path
 import numpy as np
 from aie import iron
 from aie.helpers.taplib import TensorAccessPattern
+from aie.iron.controlflow import range_ as iron_range_
 
 HERE = Path(__file__).resolve().parent
 NPU_DIR = HERE / "npu"
@@ -81,7 +82,7 @@ FORMATS = {
 }
 
 
-def build(groups: int, computes: int, bands: int, format: str):
+def build(groups: int, computes: int, bands: int, max_col_tiles: int, format: str):
     spec = FORMATS[format]
     if bands < 2 or bands % 2 != 0:
         raise ValueError("bands must be an even number >= 2")
@@ -91,15 +92,15 @@ def build(groups: int, computes: int, bands: int, format: str):
         ring_slots=bands,
         input_bcast_bytes=spec["bcast_bytes"],
         input_split_bytes=spec["split_bytes"],
-        output_bytes=128,
-        accum_bytes=bands * 256,
+        output_bytes=max_col_tiles * 128,
+        accum_bytes=bands * max_col_tiles * 256,
         config_bytes=64,
     )
     bc_w = config.input_bcast_words
     sp_w = config.input_split_words
     out_w = config.output_words
-    buf_words = groups * MAX_WAVES * bc_w
-    split_words = groups * MAX_WAVES * bands * computes * sp_w
+    split_words = groups * MAX_WAVES * bands * max_col_tiles * computes * sp_w
+    buf_words = groups * MAX_WAVES * bands * computes * out_w
     config_words = groups * MAX_WAVES * bc_w
 
     design = Design(config)
@@ -110,7 +111,8 @@ def build(groups: int, computes: int, bands: int, format: str):
             np.ndarray[(bc_w,), np.dtype[np.int32]],
             np.ndarray[(bc_w,), np.dtype[np.int32]],
             np.ndarray[(CONFIG_LEN,), np.dtype[np.int32]],
-            np.ndarray[(bands * 64,), np.dtype[np.float32]],
+            np.ndarray[(bands * max_col_tiles * 64,), np.dtype[np.float32]],
+            np.int32,
             np.int32,
             np.ndarray[(out_w,), np.dtype[np.int32]],
         ],
@@ -124,27 +126,50 @@ def build(groups: int, computes: int, bands: int, format: str):
         config_obj.cons.acquire(1)
         input_obj.cons.acquire(1)
 
-        for pair in range(0, bands, 2):
+        if max_col_tiles == 1:
             split_receive.start(0, sp_w)
             split_receive.start(1, sp_w)
             splits = (split_receive.take(0), split_receive.take(1))
-            for offset in range(2):
-                band = pair + offset
+            for band in range(bands):
                 out = ctx.output[band]
                 out.prod.acquire(1)
                 tile_kernel(
-                    splits[offset],
+                    splits[band],
                     input_obj.buf,
                     config_obj.buf,
                     ctx.config,
                     ctx.accum,
                     band,
+                    0,
                     out.buf,
                 )
                 out.cons.release(1)
             split_receive.release(1)
             split_receive.release(0)
-
+        else:
+            active_col_tiles = config_obj.buf[2]
+            for band in range(bands):
+                out = ctx.output[band]
+                out.prod.acquire(1)
+                for pair in iron_range_(active_col_tiles // 2):
+                    split_receive.start(0, sp_w)
+                    split_receive.start(1, sp_w)
+                    splits = (split_receive.take(0), split_receive.take(1))
+                    for offset in range(2):
+                        col_tile = pair * 2 + offset
+                        tile_kernel(
+                            splits[offset],
+                            input_obj.buf,
+                            config_obj.buf,
+                            ctx.config,
+                            ctx.accum,
+                            band * max_col_tiles + col_tile,
+                            col_tile,
+                            out.buf,
+                        )
+                    split_receive.release(1)
+                    split_receive.release(0)
+                out.cons.release(1)
         input_obj.prod.release(1)
         config_obj.prod.release(1)
 
@@ -155,8 +180,8 @@ def build(groups: int, computes: int, bands: int, format: str):
                 split,
                 tap=TensorAccessPattern(
                     [split_words],
-                    g * bands * computes * sp_w,
-                    [bands * computes * sp_w],
+                    g * bands * max_col_tiles * computes * sp_w,
+                    [bands * max_col_tiles * computes * sp_w],
                     [1],
                 ),
                 group=split_task,
@@ -229,18 +254,21 @@ def train_tile(
     groups: iron.CompileTime[int] = 8,
     computes: iron.CompileTime[int] = 4,
     bands: iron.CompileTime[int] = 2,
+    max_col_tiles: iron.CompileTime[int] = 1,
     format: iron.CompileTime[str] = "q4_0",
 ):
-    return build(groups, computes, bands, format)
+    return build(groups, computes, bands, max_col_tiles, format)
 
 
-def emit(out: Path, groups: int, computes: int, bands: int, format: str) -> None:
+def emit(out: Path, groups: int, computes: int, bands: int, max_col_tiles: int, format: str) -> None:
     spec = train_tile.specialize(
-        groups=groups, computes=computes, bands=bands, format=format
+        groups=groups, computes=computes, bands=bands,
+        max_col_tiles=max_col_tiles, format=format
     )
     xclbin, _ = spec.compile()
     words = train_tile.instructions(
-        groups=groups, computes=computes, bands=bands, format=format
+        groups=groups, computes=computes, bands=bands,
+        max_col_tiles=max_col_tiles, format=format
     )
 
     gh, gp, gw, ge = split_stream(words)
@@ -257,8 +285,8 @@ def emit(out: Path, groups: int, computes: int, bands: int, format: str) -> None
         ring_slots=bands,
         input_bcast_bytes=FORMATS[format]["bcast_bytes"],
         input_split_bytes=FORMATS[format]["split_bytes"],
-        output_bytes=128,
-        accum_bytes=bands * 256,
+        output_bytes=max_col_tiles * 128,
+        accum_bytes=bands * max_col_tiles * 256,
         config_bytes=64,
     )
     out.mkdir(parents=True, exist_ok=True)
@@ -268,15 +296,23 @@ def emit(out: Path, groups: int, computes: int, bands: int, format: str) -> None
             "groups": groups,
             "computes": computes,
             "ring_slots": bands,
+            "col_tiles": max_col_tiles,
             "max_waves": MAX_WAVES,
             "bc_w": config.input_bcast_words,
             "sp_w": config.input_split_words,
             "out_w": config.output_words,
-            "buf_words": groups * MAX_WAVES * config.input_bcast_words,
+            "buf_words": (
+                groups
+                * MAX_WAVES
+                * bands
+                * computes
+                * config.output_words
+            ),
             "split_words": (
                 groups
                 * MAX_WAVES
                 * bands
+                * max_col_tiles
                 * computes
                 * config.input_split_words
             ),
@@ -311,9 +347,11 @@ def main(argv=None) -> int:
     parser.add_argument("--groups", type=int, default=8)
     parser.add_argument("--computes", type=int, default=4)
     parser.add_argument("--bands", type=int, default=2)
+    parser.add_argument("--max-col-tiles", type=int, default=1)
     parser.add_argument("--format", choices=sorted(FORMATS), default="q4_0")
     args = parser.parse_args(argv)
-    emit(args.out, args.groups, args.computes, args.bands, args.format)
+    emit(args.out, args.groups, args.computes, args.bands,
+         args.max_col_tiles, args.format)
     return 0
 
 

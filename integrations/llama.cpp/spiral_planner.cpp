@@ -23,8 +23,12 @@ Planner::Planner(PlannerOptions options) : options_(options) {}
 
 PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
   PlannedGraph planned;
-  const int32_t columns_per_group =
+  const int32_t group_unit_cols =
       cmd::kComputes * cmd::kRingSlots * kTileCols;
+  const int32_t max_col_tiles = cmd::kColTiles;
+  const int32_t min_col_tiles = (max_col_tiles == 1) ? 1 : 2;
+  const int64_t chunk_capacity =
+      static_cast<int64_t>(cmd::kGroups) * group_unit_cols * max_col_tiles;
 
   for (int32_t node_index = 0; node_index < graph.n_nodes; ++node_index) {
     const ggml_tensor* node = graph.nodes[node_index];
@@ -40,17 +44,15 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     const int64_t rows = weight->ne[0];
     const int64_t cols = weight->ne[1];
     if (rows <= 0 || cols <= 0 || rows % kTileRows != 0) continue;
-    if (cols % columns_per_group != 0) continue;
+    if (cols % (static_cast<int64_t>(group_unit_cols) * min_col_tiles) != 0) {
+      continue;
+    }
     if (weight->nb[1] <= 0 || weight->data == nullptr) continue;
 
-    const int64_t chunk_capacity =
-        static_cast<int64_t>(cmd::kGroups) * columns_per_group;
     const size_t waves = static_cast<size_t>(rows / kTileRows);
-    const size_t group_weight_bytes =
-        waves * cmd::kRingSlots * cmd::kComputes * cmd::kSpW * 4;
+    const size_t input_bytes = waves * kInputBytes;
     const size_t group_output_bytes =
         cmd::kRingSlots * cmd::kComputes * kOutputBytes;
-    const size_t input_bytes = waves * kInputBytes;
     const size_t output_bytes =
         waves * static_cast<size_t>(cmd::kGroups) * group_output_bytes;
 
@@ -58,14 +60,43 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
          column_offset += chunk_capacity) {
       const int64_t chunk_cols =
           std::min(chunk_capacity, cols - column_offset);
-      const int64_t active_groups = chunk_cols / columns_per_group;
+      const int64_t max_group_cols =
+          static_cast<int64_t>(group_unit_cols) * max_col_tiles;
+      int64_t active_groups = (chunk_cols + max_group_cols - 1) / max_group_cols;
       if (active_groups < 1 || active_groups > cmd::kGroups) continue;
+
+      std::vector<int32_t> active_col_tiles;
+      active_col_tiles.reserve(static_cast<size_t>(active_groups));
+      int64_t remaining = chunk_cols;
+      bool valid = true;
+      for (int64_t g = 0; g < active_groups; ++g) {
+        const int64_t width = std::min(remaining, max_group_cols);
+        if (width % (static_cast<int64_t>(group_unit_cols) * min_col_tiles) !=
+            0) {
+          valid = false;
+          break;
+        }
+        const int32_t col_tiles =
+            static_cast<int32_t>(width / group_unit_cols);
+        if (col_tiles < min_col_tiles || col_tiles > max_col_tiles ||
+            col_tiles % min_col_tiles != 0) {
+          valid = false;
+          break;
+        }
+        active_col_tiles.push_back(col_tiles);
+        remaining -= width;
+      }
+      if (!valid || remaining != 0) continue;
 
       PlannedTrain train;
       train.node_index = node_index;
       train.column_offset = column_offset;
+      train.active_col_tiles = active_col_tiles;
       train.train.weights.resize(cmd::kGroups);
-      for (size_t g = 0; g < static_cast<size_t>(active_groups); ++g) {
+      for (size_t g = 0; g < active_col_tiles.size(); ++g) {
+        const size_t group_weight_bytes =
+            waves * cmd::kRingSlots * active_col_tiles[g] *
+            cmd::kComputes * cmd::kSpW * 4;
         train.train.weights[g] = {g * group_weight_bytes, group_weight_bytes};
       }
 
@@ -75,7 +106,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
       for (size_t wave = 0; wave < waves; ++wave) {
         Wave& out_wave = train.train.waves[wave];
         out_wave.groups.resize(cmd::kGroups);
-        for (size_t g = 0; g < static_cast<size_t>(active_groups); ++g) {
+        for (size_t g = 0; g < active_col_tiles.size(); ++g) {
           const size_t object = wave * cmd::kGroups + g;
           Group& group = out_wave.groups[g];
           group.config = {object * kConfigBytes, kConfigBytes};
@@ -87,30 +118,42 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
           train.config_words[object * cmd::kBcW] =
               static_cast<uint32_t>(kFormatQ4_0);
           train.config_words[object * cmd::kBcW + 1] = (wave == 0) ? 1 : 0;
+          train.config_words[object * cmd::kBcW + 2] =
+              static_cast<uint32_t>(active_col_tiles[g]);
         }
       }
 
-      for (size_t g = 0; g < static_cast<size_t>(active_groups); ++g) {
-        for (size_t band = 0; band < cmd::kRingSlots; ++band) {
-          for (size_t compute = 0; compute < cmd::kComputes; ++compute) {
-            const int64_t column =
-                column_offset +
-                static_cast<int64_t>(
-                    ((g * cmd::kRingSlots + band) * cmd::kComputes + compute) *
-                    kTileCols);
-            WeightSource source;
-            source.data = static_cast<const uint8_t*>(weight->data) +
-                          column * static_cast<size_t>(weight->nb[1]);
-            source.stride = weight->nb[1];
-            source.format = kFormatQ4_0;
-            source.rows = static_cast<int32_t>(rows);
-            source.cols = kTileCols;
-            source.group = static_cast<int32_t>(g);
-            source.slot = static_cast<int32_t>(band);
-            source.compute = static_cast<int32_t>(compute);
-            train.weights.push_back(source);
+      int64_t group_column = column_offset;
+      for (size_t g = 0; g < active_col_tiles.size(); ++g) {
+        const int32_t col_tiles = active_col_tiles[g];
+        for (size_t band = 0; band < static_cast<size_t>(cmd::kRingSlots);
+             ++band) {
+          for (size_t compute = 0;
+               compute < static_cast<size_t>(cmd::kComputes); ++compute) {
+            for (int32_t col_tile = 0; col_tile < col_tiles; ++col_tile) {
+              const int64_t column =
+                  group_column +
+                  static_cast<int64_t>(
+                      (band * cmd::kComputes + compute) * col_tiles +
+                      col_tile) *
+                      kTileCols;
+              WeightSource source;
+              source.data = static_cast<const uint8_t*>(weight->data) +
+                            column * static_cast<size_t>(weight->nb[1]);
+              source.stride = weight->nb[1];
+              source.format = kFormatQ4_0;
+              source.rows = static_cast<int32_t>(rows);
+              source.cols = kTileCols;
+              source.group = static_cast<int32_t>(g);
+              source.slot = static_cast<int32_t>(band);
+              source.compute = static_cast<int32_t>(compute);
+              source.col_tile = col_tile;
+              train.weights.push_back(source);
+            }
           }
         }
+        group_column +=
+            static_cast<int64_t>(group_unit_cols) * col_tiles;
       }
       train.io_bytes = input_bytes + output_bytes;
       planned.trains.push_back(std::move(train));

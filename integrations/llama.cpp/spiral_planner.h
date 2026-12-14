@@ -37,6 +37,7 @@ struct PlannerOptions {
 struct PlannedTrain {
   int32_t node_index = -1;
   int64_t column_offset = 0;
+  std::vector<int32_t> active_col_tiles;
   Train train;
   std::vector<WeightSource> weights;
   std::vector<uint32_t> config_words;

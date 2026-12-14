@@ -128,9 +128,10 @@ bool supports_mul_mat(const ggml_tensor* op) {
   const int64_t rows = weight->ne[0];
   const int64_t cols = weight->ne[1];
   if (rows <= 0 || cols <= 0 || rows % 64 != 0) return false;
-  const int64_t columns_per_group =
+  const int64_t group_unit =
       spiral::next::cmd::kComputes * spiral::next::cmd::kRingSlots * 16;
-  return cols % columns_per_group == 0;
+  const int64_t min_col_tiles = (spiral::next::cmd::kColTiles == 1) ? 1 : 2;
+  return cols % (group_unit * min_col_tiles) == 0;
 }
 
 std::shared_ptr<Cache> create(const char* xclbin) {
@@ -307,9 +308,11 @@ bool execute_entry(Cache& cache, Entry& entry, const ggml_tensor* node) {
 
   constexpr size_t kVecs = 4;
   constexpr size_t kBandCols = 16;
-  constexpr size_t kOutBytes = spiral::next::cmd::kOutW * 4;
+  constexpr size_t kWideOutBytes = spiral::next::cmd::kOutW * 4;
+  constexpr size_t kTileOutBytes = 128;
   const int32_t bands = spiral::next::cmd::kRingSlots;
   const int32_t computes = spiral::next::cmd::kComputes;
+  const int32_t max_col_tiles = spiral::next::cmd::kColTiles;
   std::vector<uint16_t> result(static_cast<size_t>(kVecs * cols), 0);
 
   for (Chunk& chunk : entry.chunks) {
@@ -344,30 +347,41 @@ bool execute_entry(Cache& cache, Entry& entry, const ggml_tensor* node) {
     cache.runner->wait(ticket);
 
     const Wave& final_wave = waves.back();
+    int64_t group_column = chunk.planned.column_offset;
     for (size_t g = 0; g < final_wave.groups.size(); ++g) {
       const Span output = final_wave.groups[g].output;
       if (output.bytes == 0) continue;
+      if (g >= chunk.planned.active_col_tiles.size()) return false;
+      const int32_t col_tiles = chunk.planned.active_col_tiles[g];
+      if (col_tiles < 1 || col_tiles > max_col_tiles) return false;
       for (int32_t band = 0; band < bands; ++band) {
         for (int32_t compute = 0; compute < computes; ++compute) {
-          const int64_t column =
-              chunk.planned.column_offset +
-              static_cast<int64_t>((g * bands + band) * computes + compute) *
-                  kBandCols;
-          if (column + static_cast<int64_t>(kBandCols) >
-              static_cast<int64_t>(cols)) {
-            return false;
-          }
-          const size_t tile_offset =
+          const size_t wide_offset =
               output.offset +
-              static_cast<size_t>(band * computes + compute) * kOutBytes;
-          if (tile_offset + kOutBytes > chunk.io.size()) return false;
-          const auto* tile =
-              reinterpret_cast<const uint16_t*>(chunk.io.data() + tile_offset);
-          unpack_band_tile(tile, kVecs, kBandCols, result.data(),
-                           static_cast<size_t>(cols),
-                           static_cast<size_t>(column));
+              static_cast<size_t>(band * computes + compute) * kWideOutBytes;
+          for (int32_t col_tile = 0; col_tile < col_tiles; ++col_tile) {
+            const int64_t column =
+                group_column +
+                static_cast<int64_t>((band * computes + compute) * col_tiles +
+                                     col_tile) *
+                    kBandCols;
+            if (column + static_cast<int64_t>(kBandCols) >
+                static_cast<int64_t>(cols)) {
+              return false;
+            }
+            const size_t tile_offset =
+                wide_offset + static_cast<size_t>(col_tile) * kTileOutBytes;
+            if (tile_offset + kTileOutBytes > chunk.io.size()) return false;
+            const auto* tile = reinterpret_cast<const uint16_t*>(
+                chunk.io.data() + tile_offset);
+            unpack_band_tile(tile, kVecs, kBandCols, result.data(),
+                             static_cast<size_t>(cols),
+                             static_cast<size_t>(column));
+          }
         }
       }
+      group_column +=
+          static_cast<int64_t>(bands * computes * col_tiles) * kBandCols;
     }
   }
 
