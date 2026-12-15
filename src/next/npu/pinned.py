@@ -286,26 +286,14 @@ def _shim_switchbox(g, last_col, local_data, local_ctrl, global_data, global_ctr
         masterset(WireBundle.North, 0, [ctrl_v, ctrl_g])
         if g != last_col:
             masterset(WireBundle.East, 3, [data_g, ctrl_g])
+        south = [
+            (0x1F, local_data, data_v),
+            (0x1F, local_ctrl, ctrl_v),
+        ]
         if g == 0:
-            _emit_rules(
-                WireBundle.South,
-                3,
-                [
-                    (0x1F, local_data, data_v),
-                    (0x1F, global_data, data_g),
-                    (0x1F, local_ctrl, ctrl_v),
-                    (0x1F, global_ctrl, ctrl_g),
-                ],
-            )
+            south.insert(1, (0x1F, global_data, data_g))
+            south.append((0x1F, global_ctrl, ctrl_g))
         else:
-            _emit_rules(
-                WireBundle.South,
-                3,
-                [
-                    (0x1F, local_data, data_v),
-                    (0x1F, local_ctrl, ctrl_v),
-                ],
-            )
             _emit_rules(
                 WireBundle.West,
                 3,
@@ -314,6 +302,7 @@ def _shim_switchbox(g, last_col, local_data, local_ctrl, global_data, global_ctr
                     (0x1F, global_ctrl, ctrl_g),
                 ],
             )
+        _emit_rules(WireBundle.South, 3, south)
 
     return build
 
