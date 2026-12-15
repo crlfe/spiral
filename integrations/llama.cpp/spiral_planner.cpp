@@ -17,9 +17,11 @@ constexpr int32_t kFormatCode = spiral::next::cmd::kFormatCode;
 constexpr size_t kInputBytes = cmd::kBcW * 4;
 constexpr size_t kConfigBytes = cmd::kBcW * 4;
 constexpr size_t kOutputBytes = cmd::kOutW * 4;
+constexpr size_t kOutputColTiles = cmd::kOutputColTiles;
+constexpr size_t kOutputChunks = cmd::kColTiles / kOutputColTiles;
 
 // Per-group config arrays in the broadcast config object.
-constexpr size_t kGroupFieldBases[] = {16, 24, 32, 40, 48, 56, 64, 72};
+constexpr size_t kGroupFieldBases[] = {16, 24, 32, 40, 48, 56, 64, 72, 80};
 
 void clear_group_fields(uint32_t* config, size_t groups) {
   for (size_t base : kGroupFieldBases) {
@@ -486,10 +488,8 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
         k_objects_per_phase + (k_objects_per_phase % 2);
     const size_t input_stream_bytes = (padded_blocks + 1) * kInputBytes;
     const size_t input_bytes = total_waves * input_stream_bytes;
-    const size_t group_output_bytes =
+    const size_t group_output_chunk_bytes =
         cmd::kRingSlots * cmd::kComputes * kOutputBytes;
-    const size_t output_bytes =
-        total_phases * static_cast<size_t>(cmd::kGroups) * group_output_bytes;
 
     const size_t block_pairs = padded_blocks / 2;
     const uint32_t last_block_k = static_cast<uint32_t>(
@@ -503,6 +503,19 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
                             bool merged) -> PlannedTrain {
       const size_t pcount = phase_indices.size();
       const std::vector<int32_t>& active = specs[phase_indices[0]].active_col_tiles;
+      std::vector<size_t> active_chunks(active.size(), 0);
+      std::vector<size_t> output_prefix(active.size() + 1, 0);
+      for (size_t g = 0; g < active.size(); ++g) {
+        if (active[g] > 0) {
+          active_chunks[g] =
+              (static_cast<size_t>(active[g]) + kOutputColTiles - 1) /
+              kOutputColTiles;
+        }
+        output_prefix[g + 1] =
+            output_prefix[g] + active_chunks[g] * group_output_chunk_bytes;
+      }
+      const size_t phase_output_bytes = output_prefix.back();
+      const size_t output_bytes = total_phases * phase_output_bytes;
       PlannedTrain train;
       train.node_index = node_index;
       train.node_indices.push_back(node_index);
@@ -579,12 +592,15 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
         for (size_t g = 0; g < active.size(); ++g) {
           if (active[g] == 0) continue;
           const size_t object = wave * cmd::kGroups + g;
-          const size_t output_object = phase_index * cmd::kGroups + g;
           Group& group = out_wave.groups[g];
           group.config = {object * kConfigBytes, kConfigBytes};
           group.input = {wave * input_stream_bytes, input_stream_bytes};
-          group.output = {input_bytes + output_object * group_output_bytes,
-                          group_output_bytes};
+          const size_t group_output_base =
+              input_bytes + phase_index * phase_output_bytes +
+              output_prefix[g];
+          group.output = {
+              group_output_base,
+              active_chunks[g] * group_output_chunk_bytes};
           const size_t base = object * cmd::kBcW;
           train.config_words[base] =
               static_cast<uint32_t>(node_format);
@@ -611,6 +627,8 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
                   static_cast<uint32_t>(active[j]);
               train.config_words[base + 24 + j] =
                   group_tail_words[j];
+              train.config_words[base + 80 + j] =
+                  static_cast<uint32_t>(active_chunks[j]);
               set_group_schedule(base, j, active[j]);
             }
           } else {
@@ -618,6 +636,8 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
                 static_cast<uint32_t>(active[g]);
             train.config_words[base + 24 + g] =
                 group_tail_words[g];
+            train.config_words[base + 80 + g] =
+                static_cast<uint32_t>(active_chunks[g]);
             set_group_schedule(base, g, active[g]);
           }
           (void)spec;
@@ -672,16 +692,17 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
           const size_t phase_index =
               (merged ? pi : 0) * static_cast<size_t>(row_band_phases) +
               static_cast<size_t>(row_phase);
-          const size_t output_object = phase_index * cmd::kGroups;
           int64_t out_column = spec.column_offset;
           for (size_t g = 0; g < active.size(); ++g) {
             const int32_t col_tiles = active[g];
             if (col_tiles == 0) continue;
-            const size_t object = output_object + g;
             const size_t group_io_base =
-                input_bytes + object * group_output_bytes;
+                input_bytes + phase_index * phase_output_bytes +
+                output_prefix[g];
+            const size_t group_output_size =
+                active_chunks[g] * group_output_chunk_bytes;
             train.train.output_spans.push_back(
-                Span{group_io_base, group_output_bytes});
+                Span{group_io_base, group_output_size});
             for (int32_t band = 0; band < cmd::kRingSlots; ++band) {
               for (int32_t compute = 0; compute < cmd::kComputes; ++compute) {
                 const size_t wide_base =
@@ -700,8 +721,13 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
                   out.band = band;
                   out.compute = compute;
                   out.col_tile = col_tile;
-                  out.io_offset = group_io_base + wide_base +
-                                  static_cast<size_t>(col_tile) * kTileOutBytes;
+                  const size_t chunk =
+                      static_cast<size_t>(col_tile) / kOutputColTiles;
+                  const size_t chunk_tile =
+                      static_cast<size_t>(col_tile) % kOutputColTiles;
+                  out.io_offset =
+                      group_io_base + chunk * group_output_chunk_bytes +
+                      wide_base + chunk_tile * kTileOutBytes;
                   out.column_offset = column;
                   out.row_band = row_phase;
                   train.outputs.push_back(out);

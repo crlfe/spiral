@@ -217,6 +217,7 @@ int main(int argc, char** argv) {
       cfg[56 + group] = 0;  // tail object first tile
       cfg[64 + group] = 1;  // tail object tiles
       cfg[72 + group] = static_cast<uint32_t>(tile_words);
+      cfg[80 + group] = 1;  // active output chunks
     }
   }
 

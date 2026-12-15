@@ -29,6 +29,7 @@ LAYOUT_FIELDS = (
     ("kComputes", "computes", 1),
     ("kRingSlots", "ring_slots", 2),
     ("kColTiles", "col_tiles", 1),
+    ("kOutputColTiles", "output_col_tiles", None),
     ("kObjectTiles", "tiles_per_object", 1),
     ("kFormatCode", "format_code", 2),
     ("kTileRows", "tile_rows", 64),
@@ -193,6 +194,8 @@ def layout_lines(layout: dict) -> list[str]:
     for name, key, default in LAYOUT_FIELDS:
         if key == "wave_rows" and key not in layout:
             value = layout.get("tile_rows", 64)
+        elif key == "output_col_tiles" and key not in layout:
+            value = layout.get("col_tiles", 1)
         elif default is None:
             value = layout[key]
         else:

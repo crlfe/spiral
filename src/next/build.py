@@ -78,6 +78,7 @@ SRC_GROUP_OBJECT_ODD = 48
 SRC_GROUP_TAIL_OBJECT_FIRST = 56
 SRC_GROUP_TAIL_OBJECT_TILES = 64
 SRC_GROUP_TAIL_OBJECT_WORDS = 72
+SRC_GROUP_ACTIVE_CHUNKS = 80
 
 # Per-compute config words after next_config_copy has selected this group's
 # schedule and split tail words. Words 0..15 are the copied common block.
@@ -100,6 +101,7 @@ CFG_TAIL_OBJECT_TILES = 20
 CFG_TAIL_OBJECT_WORDS = 21
 CFG_SPLIT_WORDS = 22
 CFG_COL_TILES = 23
+CFG_ACTIVE_CHUNKS = 24
 
 Q4_0_TILE_SOURCE = NPU_DIR / "q4_0_tile.aie.cc"
 Q6_K_TILE_SOURCE = NPU_DIR / "q6_k_tile.aie.cc"
@@ -190,23 +192,30 @@ def make_layout(
     max_col_tiles: int,
     format: str,
     wave_rows: int,
+    output_col_tiles: int = 0,
 ):
-    """Return the format spec, design config, and resolved wave rows."""
+    """Return the resolved layout and design config."""
     spec = FORMATS[format]
     wave_rows = wave_rows or spec["wave_rows"]
     if wave_rows % spec["wave_rows"] != 0:
         raise ValueError(
             f"{format} wave_rows must be a multiple of {spec['wave_rows']}"
         )
+    if output_col_tiles <= 0:
+        output_col_tiles = max_col_tiles
+    if max_col_tiles % output_col_tiles != 0:
+        raise ValueError(
+            "max_col_tiles must be divisible by output_col_tiles"
+        )
     config = DesignConfig(
         groups=groups,
         computes_per_group=computes,
         input_bcast_bytes=wave_rows * 8,
-        output_bytes=max_col_tiles * 128,
+        output_bytes=output_col_tiles * 128,
         accum_bytes=RING_SLOTS * max_col_tiles * 256,
         config_bytes=CONFIG_LEN * 4,
     )
-    return spec, config, wave_rows
+    return spec, config, wave_rows, output_col_tiles
 
 
 def build(
@@ -217,15 +226,21 @@ def build(
     broadcast_all: bool = False,
     wave_rows: int = 0,
     early_return: bool = False,
+    output_col_tiles: int = 0,
 ):
-    spec, config, _ = make_layout(
-        groups, computes, max_col_tiles, format, wave_rows
+    spec, config, _, output_col_tiles = make_layout(
+        groups, computes, max_col_tiles, format, wave_rows, output_col_tiles
     )
+    output_chunks = max_col_tiles // output_col_tiles
+    if broadcast_all and output_chunks != 1:
+        raise ValueError("broadcast_all requires output_col_tiles == max_col_tiles")
     bc_w = config.input_bcast_words
     sp_w = config.input_split_words
     out_w = config.output_words
     split_words = groups * MAX_WAVES * RING_SLOTS * max_col_tiles * computes * sp_w
-    buf_words = groups * MAX_WAVES * RING_SLOTS * computes * out_w
+    buf_words = (
+        groups * MAX_WAVES * RING_SLOTS * computes * out_w * output_chunks
+    )
     config_words = groups * MAX_WAVES * bc_w
 
     design = Design(config)
@@ -288,6 +303,7 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
   dst[{CFG_TAIL_OBJECT_WORDS}] = src[{SRC_GROUP_TAIL_OBJECT_WORDS} + group];
   dst[{CFG_SPLIT_WORDS}] = src[{SRC_GROUP_TAIL_WORDS} + group];
   dst[{CFG_COL_TILES}] = src[{SRC_GROUP_COL_TILES} + group];
+  dst[{CFG_ACTIVE_CHUNKS}] = src[{SRC_GROUP_ACTIVE_CHUNKS} + group];
 }}
 """,
     )
@@ -355,6 +371,7 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
         last_block = arith.subi(block_count, one_i32)
         last_obj = arith.subi(object_count, one_i32)
 
+
         def object_params(object_index):
             first_col_tile = arith.muli(object_index, full_obj_tiles)
             is_tail = arith.cmpi(CmpIPredicate.eq, object_index, last_obj)
@@ -384,14 +401,7 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                             clear_base,
                             zero_i32,
                         )
-                        write = arith.select(
-                            arith.cmpi(CmpIPredicate.eq, global_k,
-                                       last_k_total),
-                            write_base,
-                            zero_i32,
-                        )
                         for band in range(RING_SLOTS):
-                            out_buf = ctx.output[band].buf
                             for pair in iron_range_(object_pairs):
                                 p2 = arith.muli(
                                     arith.index_cast(i32, pair), two_i32
@@ -420,16 +430,6 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                                            tail_obj_first, tail_obj_tiles,
                                            k_i, clear)
                                 split_receive.release(0)
-                            with if_(
-                                arith.cmpi(CmpIPredicate.ne, write, zero_i32)
-                            ):
-                                store_kernel(
-                                    ctx.accum,
-                                    band * max_col_tiles,
-                                    col_tiles,
-                                    out_buf,
-                                    zero_i32,
-                                )
 
         def consume_activation_blocks():
             for pair in iron_range_(block_pairs):
@@ -448,9 +448,6 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
             pad_slot.prod.release(1)
 
         active = arith.cmpi(CmpIPredicate.sgt, object_count, zero_i32)
-        with if_(active):
-            for band in range(RING_SLOTS):
-                ctx.output[band].prod.acquire(1)
         consume_activation_blocks()
         with if_(active):
             with if_(
@@ -465,8 +462,34 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                     split_receive.start(0, tail_words)
                     tail_packed = split_receive.take(0)
                     split_receive.release(0)
-            for band in range(RING_SLOTS):
-                ctx.output[band].cons.release(1)
+            active_chunks = ctx.config[CFG_ACTIVE_CHUNKS]
+            for chunk in iron_range_(active_chunks):
+                chunk_i = arith.index_cast(i32, chunk)
+                chunk_first = arith.muli(
+                    chunk_i, arith.constant(i32, output_col_tiles)
+                )
+                remaining = arith.subi(col_tiles, chunk_first)
+                tiles_this_chunk = arith.select(
+                    arith.cmpi(CmpIPredicate.slt, remaining,
+                               arith.constant(i32, output_col_tiles)),
+                    remaining,
+                    arith.constant(i32, output_col_tiles),
+                )
+                for band in range(RING_SLOTS):
+                    out_slot = ctx.output[band]
+                    out_slot.prod.acquire(1)
+                    with if_(arith.cmpi(CmpIPredicate.ne, write_base, zero_i32)):
+                        store_kernel(
+                            ctx.accum,
+                            arith.addi(
+                                arith.constant(i32, band * max_col_tiles),
+                                chunk_first,
+                            ),
+                            tiles_this_chunk,
+                            out_slot.buf,
+                            zero_i32,
+                        )
+                    out_slot.cons.release(1)
 
     def control(ctx: ControlContext, buf, split, config):
         def tap(total: int, offset: int, length: int) -> TensorAccessPattern:
@@ -528,8 +551,8 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                 ctx.groups[g].output,
                 buf,
                 buf_words,
-                g * out_stride,
-                out_stride,
+                g * output_chunks * out_stride,
+                output_chunks * out_stride,
                 task,
             )
         task.finish()
@@ -560,10 +583,12 @@ def train_tile(
     broadcast_all: iron.CompileTime[int] = 0,
     wave_rows: iron.CompileTime[int] = 0,
     early_return: iron.CompileTime[int] = 0,
+    output_col_tiles: iron.CompileTime[int] = 0,
 ):
     return build(
         groups, computes, max_col_tiles, format,
-        bool(broadcast_all), wave_rows, bool(early_return)
+        bool(broadcast_all), wave_rows, bool(early_return),
+        output_col_tiles,
     )
 
 
@@ -576,22 +601,26 @@ def emit(
     broadcast_all: bool = False,
     wave_rows: int = 0,
     early_return: bool = False,
+    output_col_tiles: int = 0,
 ) -> None:
-    spec, config, wave_rows = make_layout(
-        groups, computes, max_col_tiles, format, wave_rows
+    spec, config, wave_rows, output_col_tiles = make_layout(
+        groups, computes, max_col_tiles, format, wave_rows, output_col_tiles
     )
+    output_chunks = max_col_tiles // output_col_tiles
     spec_obj = train_tile.specialize(
         groups=groups, computes=computes,
         max_col_tiles=max_col_tiles,
         format=format, broadcast_all=int(broadcast_all),
-        wave_rows=wave_rows, early_return=int(early_return)
+        wave_rows=wave_rows, early_return=int(early_return),
+        output_col_tiles=output_col_tiles,
     )
     xclbin, _ = spec_obj.compile()
     words = train_tile.instructions(
         groups=groups, computes=computes,
         max_col_tiles=max_col_tiles,
         format=format, broadcast_all=int(broadcast_all),
-        wave_rows=wave_rows, early_return=int(early_return)
+        wave_rows=wave_rows, early_return=int(early_return),
+        output_col_tiles=output_col_tiles,
     )
 
     gh, gp, gw, ge = split_stream(words)
@@ -613,6 +642,7 @@ def emit(
             "computes": computes,
             "ring_slots": RING_SLOTS,
             "col_tiles": max_col_tiles,
+            "output_col_tiles": output_col_tiles,
             "format_code": spec["code"],
             "tile_rows": spec["tile_rows"],
             "wave_rows": wave_rows,
@@ -670,10 +700,12 @@ def main(argv=None) -> int:
     parser.add_argument("--broadcast-all", action="store_true")
     parser.add_argument("--wave-rows", type=int, default=0)
     parser.add_argument("--early-return", action="store_true")
+    parser.add_argument("--output-col-tiles", type=int, default=0)
     parser.add_argument("--format", choices=sorted(FORMATS), default="q4_0")
     args = parser.parse_args(argv)
     emit(args.out, args.groups, args.computes, args.max_col_tiles,
-         args.format, args.broadcast_all, args.wave_rows, args.early_return)
+         args.format, args.broadcast_all, args.wave_rows, args.early_return,
+         args.output_col_tiles)
     return 0
 
 
