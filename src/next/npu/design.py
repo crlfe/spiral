@@ -1,6 +1,5 @@
 """A fixed NPU design for streaming compute workloads."""
 
-from collections.abc import Iterator
 from dataclasses import dataclass
 from functools import partial
 from typing import NamedTuple
@@ -254,12 +253,7 @@ class Design:
         ]
 
     def build(self, control_fn, control_args, compute_fn, compute_args) -> Module:
-        """Build the fixed design.
-
-        ``compute_fn`` is either one callable shared by every group or a
-        sequence of one callable per group, so chain writers and forwarders can
-        run different bodies.
-        """
+        """Build the fixed design with ``compute_fn`` shared by every group."""
         group_streams, global_streams = _make_pinned_streams(self.config)
         routing = make_pinned_routing(self._tiles, group_streams, global_streams)
         control_ctx = ControlContext(
@@ -278,8 +272,13 @@ class Design:
 
         rt = Runtime(control_fn, [control_ctx, *control_args])
 
-        for flow in _iter_flows(self._flows):
-            rt.add_flow(flow)
+        for group_flows in self._flows.groups:
+            rt.add_flow(group_flows.input_split_st_mt)
+            for flow in group_flows.input_split_mt_cts:
+                rt.add_flow(flow)
+            for flow in group_flows.output_cts_mt:
+                rt.add_flow(flow)
+            rt.add_flow(group_flows.output_mt_st)
 
         for g in range(self.config.groups):
             rt.add_tile_dma(
@@ -301,16 +300,6 @@ class Design:
                     )
                 )
 
-        if callable(compute_fn):
-            compute_fns = (compute_fn,) * self.config.groups
-        else:
-            compute_fns = tuple(compute_fn)
-            if len(compute_fns) != self.config.groups:
-                raise ValueError(
-                    f"expected {self.config.groups} group compute functions, "
-                    f"got {len(compute_fns)}"
-                )
-
         def compute_body(*args, _compute, _receive, _nargs):
             # The routing object and the receive's device args ride after the
             # compute args so IRON resolves them at device scope; the body
@@ -321,7 +310,7 @@ class Design:
             Worker(
                 partial(
                     compute_body,
-                    _compute=compute_fns[g],
+                    _compute=compute_fn,
                     _receive=self._ct_receives[g][c],
                     _nargs=len(compute_args),
                 ),
@@ -352,15 +341,6 @@ class Design:
                 )
 
         return Program(self._device, rt, workers).resolve_program()
-
-
-def _iter_flows(obj: object) -> Iterator[Flow]:
-    if isinstance(obj, (tuple, list)):
-        for item in obj:
-            yield from _iter_flows(item)
-    else:
-        assert isinstance(obj, Flow)
-        yield obj
 
 
 def _make_tiles(device: Device, config: DesignConfig) -> _Tiles:
