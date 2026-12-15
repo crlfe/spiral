@@ -204,7 +204,6 @@ def build(
                 np.ndarray[(sp_w,), np.dtype[np.int32]],
                 np.ndarray[(bc_w,), np.dtype[np.int32]],
                 np.ndarray[(CONFIG_LEN,), np.dtype[np.int32]],
-                np.ndarray[(CONFIG_LEN,), np.dtype[np.int32]],
                 np.ndarray[(bands * max_col_tiles * 64,), np.dtype[np.float32]],
                 np.int32,
                 np.int32,
@@ -274,7 +273,6 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
             kernel(
                 packed,
                 act_buf,
-                ctx.config,
                 ctx.config,
                 ctx.accum,
                 band * max_col_tiles + first,

@@ -14,7 +14,6 @@
 namespace {
 
 constexpr int32_t kFormatQ6K = 14;
-constexpr int32_t kConfigWords = 32;
 constexpr int kTileRows = 256;
 constexpr int kTileCols = 16;
 constexpr int kOutputsElems = 4 * kTileCols;
@@ -27,7 +26,6 @@ static_assert(kTileRows == spiral::quants::q6_k::kTransportTileRows);
 extern "C" void q6_k_tile(const uint8_t* packed,
                           const uint16_t* inputs,
                           const int32_t* config,
-                          int32_t* config_out,
                           float* accum,
                           int32_t accum_tile_base,
                           int32_t out_tile_base,
@@ -36,7 +34,6 @@ extern "C" void q6_k_tile(const uint8_t* packed,
                           int32_t clear_accum,
                           int32_t write_output,
                           bfloat16* out) {
-  (void)config_out;
   if (config[0] != kFormatQ6K) return;
 #ifndef NEXT_EARLY_RETURN
 #define NEXT_EARLY_RETURN 0
