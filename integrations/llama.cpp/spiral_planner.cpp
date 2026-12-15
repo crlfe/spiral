@@ -18,6 +18,120 @@ constexpr size_t kInputBytes = cmd::kBcW * 4;
 constexpr size_t kConfigBytes = cmd::kBcW * 4;
 constexpr size_t kOutputBytes = cmd::kOutW * 4;
 
+bool can_merge_sequential(const PlannedTrain& a, const PlannedTrain& b,
+                          const std::vector<int>& node_counts) {
+  if (a.node_indices.size() != 1 || b.node_indices.size() != 1) return false;
+  if (a.node_index == b.node_index) return false;
+  if (node_counts[a.node_index] != 1 || node_counts[b.node_index] != 1) {
+    return false;
+  }
+  if (a.train.waves.empty() || b.train.waves.empty()) return false;
+  if (a.input_data == nullptr || a.input_data != b.input_data) return false;
+  if (a.row_band_phases != 1 || b.row_band_phases != 1) return false;
+  if (a.active_col_tiles != b.active_col_tiles) return false;
+  if (a.train.wave_k_tiles != b.train.wave_k_tiles) return false;
+  if (a.train.wave_row_bands != b.train.wave_row_bands) return false;
+  if (a.weights.empty() || b.weights.empty()) return false;
+  if (a.weights[0].rows != b.weights[0].rows ||
+      a.weights[0].format != b.weights[0].format) {
+    return false;
+  }
+  return true;
+}
+
+void merge_sequential(PlannedTrain& a, PlannedTrain& b) {
+  const size_t waves_a = a.train.waves.size();
+  const size_t waves_b = b.train.waves.size();
+  const size_t total_waves = waves_a + waves_b;
+  const size_t io_shift = a.io_bytes;
+  const int32_t tile_rows = a.weights[0].format == 2 ? 64 : 256;
+  const size_t row_tiles =
+      static_cast<size_t>(a.weights[0].rows / tile_rows);
+  size_t sum_a_k = 0;
+  for (int32_t k : a.train.wave_k_tiles) sum_a_k += static_cast<size_t>(k);
+  if (row_tiles == 0) return;
+  const size_t a_chunks = sum_a_k / row_tiles;
+
+  size_t weight_cursor = 0;
+  std::vector<Span> weights(cmd::kGroups);
+  for (size_t g = 0; g < cmd::kGroups; ++g) {
+    const size_t bytes_a = a.train.weights[g].bytes;
+    const size_t bytes_b = b.train.weights[g].bytes;
+    if (bytes_a + bytes_b == 0) continue;
+    weights[g] = {weight_cursor, bytes_a + bytes_b};
+    weight_cursor += bytes_a + bytes_b;
+  }
+
+  std::vector<uint32_t> config_words(
+      total_waves * static_cast<size_t>(cmd::kGroups) * cmd::kBcW, 0);
+  for (size_t wave = 0; wave < waves_a; ++wave) {
+    for (size_t g = 0; g < cmd::kGroups; ++g) {
+      const size_t src = (wave * cmd::kGroups + g) * cmd::kBcW;
+      std::copy_n(a.config_words.data() + src, cmd::kBcW,
+                  config_words.data() + src);
+    }
+  }
+  for (size_t wave = 0; wave < waves_b; ++wave) {
+    for (size_t g = 0; g < cmd::kGroups; ++g) {
+      const size_t src = (wave * cmd::kGroups + g) * cmd::kBcW;
+      const size_t dst = ((waves_a + wave) * cmd::kGroups + g) * cmd::kBcW;
+      std::copy_n(b.config_words.data() + src, cmd::kBcW,
+                  config_words.data() + dst);
+    }
+  }
+  a.config_words = std::move(config_words);
+
+  std::vector<Wave> combined_waves(total_waves);
+  for (size_t wave = 0; wave < waves_a; ++wave) {
+    combined_waves[wave] = a.train.waves[wave];
+  }
+  for (size_t wave = 0; wave < waves_b; ++wave) {
+    Wave w = b.train.waves[wave];
+    for (size_t g = 0; g < w.groups.size(); ++g) {
+      Group& group = w.groups[g];
+      const size_t object =
+          (waves_a + wave) * cmd::kGroups + g;
+      if (group.config.bytes != 0) {
+        group.config = {object * static_cast<size_t>(cmd::kBcW) * 4,
+                        static_cast<size_t>(cmd::kBcW) * 4};
+      }
+      if (group.input.bytes != 0) group.input.offset += io_shift;
+      if (group.output.bytes != 0) group.output.offset += io_shift;
+    }
+    combined_waves[waves_a + wave] = std::move(w);
+  }
+  a.train.waves = std::move(combined_waves);
+  a.train.weights = std::move(weights);
+
+  for (WeightSource& source : a.weights) {
+    if (source.chunk < 0) source.chunk = 0;
+  }
+  for (WeightSource& source : b.weights) {
+    if (source.chunk < 0) {
+      source.chunk = static_cast<int32_t>(a_chunks);
+    } else {
+      source.chunk += static_cast<int32_t>(a_chunks);
+    }
+    a.weights.push_back(source);
+  }
+  for (PlannedOutput& out : b.outputs) {
+    out.io_offset += io_shift;
+    a.outputs.push_back(out);
+  }
+  for (Span span : b.train.output_spans) {
+    span.offset += io_shift;
+    a.train.output_spans.push_back(span);
+  }
+  for (int32_t k : b.train.wave_k_tiles) {
+    a.train.wave_k_tiles.push_back(k);
+  }
+  for (int32_t rb : b.train.wave_row_bands) {
+    a.train.wave_row_bands.push_back(rb);
+  }
+  for (int32_t node : b.node_indices) a.node_indices.push_back(node);
+  a.io_bytes += b.io_bytes;
+}
+
 }  // namespace
 
 Planner::Planner(PlannerOptions options) : options_(options) {}
@@ -468,6 +582,9 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     if (!packed.empty() &&
         can_merge_trains(packed.back(), train, node_counts)) {
       merge_train(packed.back(), train);
+    } else if (!packed.empty() &&
+               can_merge_sequential(packed.back(), train, node_counts)) {
+      merge_sequential(packed.back(), train);
     } else {
       packed.push_back(std::move(train));
     }
