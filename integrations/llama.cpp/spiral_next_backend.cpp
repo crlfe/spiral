@@ -788,10 +788,10 @@ ComputeStatus compute(Cache& cache, ggml_cgraph* cgraph, ggml_backend* cpu) {
           const uint32_t* cw = first_chunk->planned.config_words.data();
           std::fprintf(
               stderr,
-              " cfg0=%u cfg1=%u cfg2=%u cfg3=%u cfg4=%u cfg5=%u cfg6=%u cfg7=%u cfg8=%u cfg12=%u cfg13=%u cfg14=%u cfg16=%u sched=%u,%u,%u,%u,%u,%u,%u,%u",
+              " cfg0=%u cfg1=%u cfg2=%u cfg3=%u cfg4=%u cfg5=%u cfg6=%u cfg7=%u cfg8=%u cfg9=%u cfg10=%u cfg11=%u cfg12=%u sched=%u,%u,%u,%u,%u,%u,%u,%u",
               cw[0], cw[1], cw[2], cw[3], cw[4], cw[5], cw[6], cw[7], cw[8],
-              cw[12], cw[13], cw[14], cw[16], cw[18], cw[19], cw[20], cw[21],
-              cw[22], cw[23], cw[24], cw[25]);
+              cw[9], cw[10], cw[11], cw[12], cw[16], cw[17], cw[18], cw[19],
+              cw[20], cw[21], cw[22], cw[23]);
         }
         std::fprintf(stderr, "\n");
       }

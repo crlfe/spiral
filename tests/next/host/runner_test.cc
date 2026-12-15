@@ -196,25 +196,25 @@ int main(int argc, char** argv) {
       uint32_t* cfg = configs.data() + seed * kBcW;
       cfg[0] = format;
       cfg[1] = (wave == 0) ? 1 : 0;
-      cfg[2] = 0;  // block pairs
-      cfg[3] = static_cast<uint32_t>(object_tiles);
-      cfg[4] = static_cast<uint32_t>(object_tiles * tile_words);
-      cfg[5] = 1;  // block odd
-      cfg[6] = (wave + 1 == waves) ? 1 : 0;
-      cfg[7] = 1;  // last block k
-      cfg[8] = 0;  // last k total
+      cfg[2] = (wave + 1 == waves) ? 1 : 0;
+      cfg[3] = 1;
+      cfg[4] = static_cast<uint32_t>(object_tiles);
+      cfg[5] = static_cast<uint32_t>(object_tiles * tile_words);
+      cfg[6] = 1;
+      cfg[7] = 1;
+      cfg[8] = 0;
+      cfg[9] = 1;
+      cfg[10] = 1;
+      cfg[11] = 0;
       cfg[12] = 1;
-      cfg[13] = 1;
-      cfg[14] = 1;
-      cfg[16] = 1;
-      cfg[18 + group] = 1;
-      cfg[26 + group] = tail_words;
-      cfg[34 + group] = 1;  // object count
-      cfg[42 + group] = 0;  // object pairs
-      cfg[50 + group] = 1;  // object odd
-      cfg[58 + group] = 0;  // tail object first tile
-      cfg[66 + group] = 1;  // tail object tiles
-      cfg[74 + group] = static_cast<uint32_t>(tile_words);
+      cfg[16 + group] = 1;
+      cfg[24 + group] = tail_words;
+      cfg[32 + group] = 1;  // object count
+      cfg[40 + group] = 0;  // object pairs
+      cfg[48 + group] = 1;  // object odd
+      cfg[56 + group] = 0;  // tail object first tile
+      cfg[64 + group] = 1;  // tail object tiles
+      cfg[72 + group] = static_cast<uint32_t>(tile_words);
     }
   }
 

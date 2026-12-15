@@ -54,31 +54,34 @@ from design import (  # noqa: E402
 MAX_WAVES = 16
 CONFIG_LEN = 32
 
-# Broadcast config object layout. Common fields are filled per wave; per-group
-# fields are arrays indexed by group and selected by next_config_copy.
-SRC_BLOCK_PAIRS = 2
-SRC_FULL_OBJECT_TILES = 3
-SRC_FULL_OBJECT_WORDS = 4
-SRC_BLOCK_ODD = 5
-SRC_FINAL_WAVE = 6
-SRC_LAST_BLOCK_K = 7
-SRC_LAST_K_TOTAL = 8
+# Broadcast config object layout. The common fields occupy the first 16 words
+# in the same order as the per-compute config so next_config_copy can copy
+# them with one vector load/store. Per-group fields are arrays indexed by
+# group and selected by next_config_copy.
+SRC_FORMAT = 0
 SRC_CLEAR = 1
-SRC_WRITE = 12
-SRC_K_PER_OBJECT = 13
-SRC_BLOCK_COUNT = 14
-SRC_K_TOTAL = 16
-SRC_GROUP_COL_TILES = 18
-SRC_GROUP_TAIL_WORDS = 26
-SRC_GROUP_OBJECT_COUNT = 34
-SRC_GROUP_OBJECT_PAIRS = 42
-SRC_GROUP_OBJECT_ODD = 50
-SRC_GROUP_TAIL_OBJECT_FIRST = 58
-SRC_GROUP_TAIL_OBJECT_TILES = 66
-SRC_GROUP_TAIL_OBJECT_WORDS = 74
+SRC_FINAL_WAVE = 2
+SRC_WRITE = 3
+SRC_FULL_OBJECT_TILES = 4
+SRC_FULL_OBJECT_WORDS = 5
+SRC_K_PER_OBJECT = 6
+SRC_BLOCK_COUNT = 7
+SRC_BLOCK_PAIRS = 8
+SRC_BLOCK_ODD = 9
+SRC_LAST_BLOCK_K = 10
+SRC_LAST_K_TOTAL = 11
+SRC_K_TOTAL = 12
+SRC_GROUP_COL_TILES = 16
+SRC_GROUP_TAIL_WORDS = 24
+SRC_GROUP_OBJECT_COUNT = 32
+SRC_GROUP_OBJECT_PAIRS = 40
+SRC_GROUP_OBJECT_ODD = 48
+SRC_GROUP_TAIL_OBJECT_FIRST = 56
+SRC_GROUP_TAIL_OBJECT_TILES = 64
+SRC_GROUP_TAIL_OBJECT_WORDS = 72
 
 # Per-compute config words after next_config_copy has selected this group's
-# schedule and split tail words.
+# schedule and split tail words. Words 0..15 are the copied common block.
 CFG_FORMAT = 0
 CFG_CLEAR = 1
 CFG_FINAL_WAVE = 2
@@ -91,13 +94,13 @@ CFG_BLOCK_PAIRS = 8
 CFG_BLOCK_ODD = 9
 CFG_LAST_BLOCK_K = 10
 CFG_LAST_K_TOTAL = 11
-CFG_OBJECT_COUNT = 12
-CFG_OBJECT_PAIRS = 13
-CFG_OBJECT_ODD = 14
-CFG_TAIL_OBJECT_FIRST = 15
-CFG_TAIL_OBJECT_TILES = 16
-CFG_TAIL_OBJECT_WORDS = 17
-CFG_SPLIT_WORDS = 18
+CFG_OBJECT_COUNT = 16
+CFG_OBJECT_PAIRS = 17
+CFG_OBJECT_ODD = 18
+CFG_TAIL_OBJECT_FIRST = 19
+CFG_TAIL_OBJECT_TILES = 20
+CFG_TAIL_OBJECT_WORDS = 21
+CFG_SPLIT_WORDS = 22
 
 Q4_0_TILE_SOURCE = NPU_DIR / "q4_0_tile.aie.cc"
 Q6_K_TILE_SOURCE = NPU_DIR / "q6_k_tile.aie.cc"
@@ -258,18 +261,7 @@ def build(
 #include <stdint.h>
 extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
   const int32_t group = static_cast<int32_t>(aie::tile::current().id().col);
-  dst[{CFG_FORMAT}] = src[{CFG_FORMAT}];
-  dst[{CFG_CLEAR}] = src[{SRC_CLEAR}];
-  dst[{CFG_FINAL_WAVE}] = src[{SRC_FINAL_WAVE}];
-  dst[{CFG_WRITE}] = src[{SRC_WRITE}];
-  dst[{CFG_FULL_OBJECT_TILES}] = src[{SRC_FULL_OBJECT_TILES}];
-  dst[{CFG_FULL_OBJECT_WORDS}] = src[{SRC_FULL_OBJECT_WORDS}];
-  dst[{CFG_K_PER_OBJECT}] = src[{SRC_K_PER_OBJECT}];
-  dst[{CFG_BLOCK_COUNT}] = src[{SRC_BLOCK_COUNT}];
-  dst[{CFG_BLOCK_PAIRS}] = src[{SRC_BLOCK_PAIRS}];
-  dst[{CFG_BLOCK_ODD}] = src[{SRC_BLOCK_ODD}];
-  dst[{CFG_LAST_BLOCK_K}] = src[{SRC_LAST_BLOCK_K}];
-  dst[{CFG_LAST_K_TOTAL}] = src[{SRC_LAST_K_TOTAL}];
+  aie::store_v(dst, aie::load_v<16>(src));
   dst[{CFG_OBJECT_COUNT}] = src[{SRC_GROUP_OBJECT_COUNT} + group];
   dst[{CFG_OBJECT_PAIRS}] = src[{SRC_GROUP_OBJECT_PAIRS} + group];
   dst[{CFG_OBJECT_ODD}] = src[{SRC_GROUP_OBJECT_ODD} + group];
