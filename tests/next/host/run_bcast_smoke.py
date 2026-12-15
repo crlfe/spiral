@@ -29,8 +29,6 @@ def main() -> int:
             "2",
             "--max-col-tiles",
             "8",
-            "--tiles-per-object",
-            "2",
             "--broadcast-all",
             "--format",
             "q4_0",

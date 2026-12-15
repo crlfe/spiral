@@ -30,8 +30,6 @@ def main() -> int:
             "2",
             "--max-col-tiles",
             "8",
-            "--tiles-per-object",
-            "4",
             "--wave-rows",
             "1024",
             "--format",

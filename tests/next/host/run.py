@@ -57,6 +57,8 @@ def main() -> int:
                 str(bands),
                 "--computes",
                 str(computes),
+                "--max-col-tiles",
+                "8",
                 "--format",
                 name,
             ],

@@ -129,8 +129,17 @@ int main(int argc, char** argv) {
     }
   }
 
-  const size_t group_weight_words = waves * kRingSlots * kComputes * kSpW;
-  const size_t group_weight_bytes = group_weight_words * 4;
+  const size_t tile_bytes = (format == 2) ? 576 : 3392;
+  const size_t tile_words = tile_bytes / 4;
+  const size_t slot_bytes = kSpW * 4;
+  const size_t object_tiles = slot_bytes / tile_bytes;
+  const size_t stream_words = waves * kRingSlots * tile_words;
+  const size_t slots =
+      (stream_words * 4 + slot_bytes - 1) / slot_bytes;
+  const size_t usable_words = slots * kSpW;
+  const uint32_t tail_words =
+      static_cast<uint32_t>(usable_words - stream_words);
+  const size_t group_weight_bytes = kComputes * slots * slot_bytes;
 
   std::vector<WeightSource> sources(kGroups * kRingSlots * kComputes);
   for (size_t group = 0; group < kGroups; ++group) {
@@ -182,10 +191,21 @@ int main(int argc, char** argv) {
 
   std::vector<uint32_t> configs(waves * kGroups * kBcW, 0);
   for (size_t wave = 0; wave < waves; ++wave) {
-    for (size_t group = 0; group < kGroups - idle_groups; ++group) {
+    for (size_t group = 0; group < kGroups; ++group) {
       const size_t seed = wave * kGroups + group;
-      configs[seed * kBcW] = format;
-      configs[seed * kBcW + 1] = (wave == 0) ? 1 : 0;
+      uint32_t* cfg = configs.data() + seed * kBcW;
+      cfg[0] = format;
+      cfg[1] = (wave == 0) ? 1 : 0;
+      cfg[3] = static_cast<uint32_t>(object_tiles);
+      cfg[4] = static_cast<uint32_t>(tile_words);
+      cfg[6] = (wave + 1 == waves) ? 1 : 0;
+      cfg[12] = 1;
+      cfg[13] = 1;
+      cfg[14] = 1;
+      cfg[16] = 1;
+      cfg[17] = 0;
+      cfg[18 + group] = 1;
+      cfg[26 + group] = tail_words;
     }
   }
 

@@ -53,14 +53,46 @@ void merge_sequential(PlannedTrain& a, PlannedTrain& b) {
   if (row_tiles == 0) return;
   const size_t a_chunks = sum_a_k / row_tiles;
 
+  const int32_t node_format = a.weights.empty() ? 2 : a.weights[0].format;
+  const size_t node_tile_bytes = node_format == 2 ? 576 : 3392;
+  const size_t slot_bytes = static_cast<size_t>(cmd::kSpW) * 4;
+  std::vector<size_t> combined_tail_words(cmd::kGroups, 0);
   size_t weight_cursor = 0;
   std::vector<Span> weights(cmd::kGroups);
   for (size_t g = 0; g < cmd::kGroups; ++g) {
-    const size_t bytes_a = a.train.weights[g].bytes;
-    const size_t bytes_b = b.train.weights[g].bytes;
-    if (bytes_a + bytes_b == 0) continue;
-    weights[g] = {weight_cursor, bytes_a + bytes_b};
-    weight_cursor += bytes_a + bytes_b;
+    if (a.active_col_tiles.size() <= g ||
+        a.active_col_tiles[g] == 0 ||
+        a.train.weights[g].bytes == 0) {
+      continue;
+    }
+    const size_t col_tiles = static_cast<size_t>(a.active_col_tiles[g]);
+    // Each wave carries a full K reduction; phases are the waves of that
+    // train with the same tile geometry.
+    size_t used_a = 0;
+    for (size_t w = 0; w < waves_a; ++w) {
+      const int32_t kt = a.train.wave_k_tiles.empty()
+                             ? 1
+                             : a.train.wave_k_tiles[w];
+      used_a += static_cast<size_t>(kt) * cmd::kRingSlots *
+                col_tiles * node_tile_bytes;
+    }
+    size_t used_b = 0;
+    for (size_t w = 0; w < waves_b; ++w) {
+      const int32_t kt = b.train.wave_k_tiles.empty()
+                             ? 1
+                             : b.train.wave_k_tiles[w];
+      used_b += static_cast<size_t>(kt) * cmd::kRingSlots *
+                col_tiles * node_tile_bytes;
+    }
+    const size_t used_bytes = used_a + used_b;
+    const size_t slots = (used_bytes + slot_bytes - 1) / slot_bytes;
+    const size_t group_bytes =
+        static_cast<size_t>(cmd::kComputes) * slots * slot_bytes;
+    weights[g] = {weight_cursor, group_bytes};
+    combined_tail_words[g] =
+        static_cast<uint32_t>(slots * static_cast<size_t>(cmd::kSpW) -
+                              used_bytes / 4);
+    weight_cursor += group_bytes;
   }
 
   std::vector<uint32_t> config_words(
@@ -78,6 +110,16 @@ void merge_sequential(PlannedTrain& a, PlannedTrain& b) {
       const size_t dst = ((waves_a + wave) * cmd::kGroups + g) * cmd::kBcW;
       std::copy_n(b.config_words.data() + src, cmd::kBcW,
                   config_words.data() + dst);
+    }
+  }
+  for (size_t wave = 0; wave < total_waves; ++wave) {
+    const bool is_last = (wave + 1 == total_waves);
+    for (size_t g = 0; g < cmd::kGroups; ++g) {
+      const size_t base = (wave * cmd::kGroups + g) * cmd::kBcW;
+      config_words[base + 6] = is_last ? 1 : 0;
+      if (weights[g].bytes != 0) {
+        config_words[base + 26 + g] = combined_tail_words[g];
+      }
     }
   }
   a.config_words = std::move(config_words);

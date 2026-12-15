@@ -102,7 +102,6 @@ def build(
     computes: int,
     bands: int,
     max_col_tiles: int,
-    tiles_per_object: int,
     format: str,
     broadcast_all: bool = False,
     wave_rows: int = 0,
@@ -111,12 +110,6 @@ def build(
     spec = FORMATS[format]
     if bands < 2 or bands % 2 != 0:
         raise ValueError("bands must be an even number >= 2")
-    if max_col_tiles == 1 and tiles_per_object != 1:
-        raise ValueError("max_col_tiles=1 requires tiles_per_object=1")
-    if tiles_per_object < 1 or tiles_per_object > max_col_tiles:
-        raise ValueError("tiles_per_object must be in 1..max_col_tiles")
-    if max_col_tiles % tiles_per_object != 0:
-        raise ValueError("max_col_tiles must be a multiple of tiles_per_object")
     if format == "mixed" and max_col_tiles == 1:
         raise ValueError("mixed format requires max_col_tiles > 1")
     if wave_rows <= 0:
@@ -134,7 +127,6 @@ def build(
         computes_per_group=computes,
         ring_slots=bands,
         input_bcast_bytes=wave_rows * 8,
-        input_split_bytes=spec["split_bytes"] * tiles_per_object,
         output_bytes=max_col_tiles * 128,
         accum_bytes=bands * max_col_tiles * 256,
         config_bytes=CONFIG_LEN * 4,
@@ -576,14 +568,13 @@ def train_tile(
     computes: iron.CompileTime[int] = 4,
     bands: iron.CompileTime[int] = 2,
     max_col_tiles: iron.CompileTime[int] = 1,
-    tiles_per_object: iron.CompileTime[int] = 1,
     format: iron.CompileTime[str] = "q4_0",
     broadcast_all: iron.CompileTime[int] = 0,
     wave_rows: iron.CompileTime[int] = 0,
     early_return: iron.CompileTime[int] = 0,
 ):
     return build(
-        groups, computes, bands, max_col_tiles, tiles_per_object, format,
+        groups, computes, bands, max_col_tiles, format,
         bool(broadcast_all), wave_rows, bool(early_return)
     )
 
@@ -594,7 +585,6 @@ def emit(
     computes: int,
     bands: int,
     max_col_tiles: int,
-    tiles_per_object: int,
     format: str,
     broadcast_all: bool = False,
     wave_rows: int = 0,
@@ -602,14 +592,14 @@ def emit(
 ) -> None:
     spec = train_tile.specialize(
         groups=groups, computes=computes, bands=bands,
-        max_col_tiles=max_col_tiles, tiles_per_object=tiles_per_object,
+        max_col_tiles=max_col_tiles,
         format=format, broadcast_all=int(broadcast_all),
         wave_rows=wave_rows, early_return=int(early_return)
     )
     xclbin, _ = spec.compile()
     words = train_tile.instructions(
         groups=groups, computes=computes, bands=bands,
-        max_col_tiles=max_col_tiles, tiles_per_object=tiles_per_object,
+        max_col_tiles=max_col_tiles,
         format=format, broadcast_all=int(broadcast_all), wave_rows=wave_rows,
         early_return=int(early_return)
     )
@@ -635,7 +625,6 @@ def emit(
         computes_per_group=computes,
         ring_slots=bands,
         input_bcast_bytes=effective_wave_rows * 8,
-        input_split_bytes=FORMATS[format]["split_bytes"] * tiles_per_object,
         output_bytes=max_col_tiles * 128,
         accum_bytes=bands * max_col_tiles * 256,
         config_bytes=CONFIG_LEN * 4,
@@ -648,7 +637,6 @@ def emit(
             "computes": computes,
             "ring_slots": bands,
             "col_tiles": max_col_tiles,
-            "tiles_per_object": tiles_per_object,
             "format_code": FORMATS[format]["code"],
             "tile_rows": FORMATS[format]["tile_rows"],
             "wave_rows": effective_wave_rows,
@@ -704,14 +692,13 @@ def main(argv=None) -> int:
     parser.add_argument("--computes", type=int, default=4)
     parser.add_argument("--bands", type=int, default=2)
     parser.add_argument("--max-col-tiles", type=int, default=1)
-    parser.add_argument("--tiles-per-object", type=int, default=1)
     parser.add_argument("--broadcast-all", action="store_true")
     parser.add_argument("--wave-rows", type=int, default=0)
     parser.add_argument("--early-return", action="store_true")
     parser.add_argument("--format", choices=sorted(FORMATS), default="q4_0")
     args = parser.parse_args(argv)
     emit(args.out, args.groups, args.computes, args.bands,
-         args.max_col_tiles, args.tiles_per_object, args.format,
+         args.max_col_tiles, args.format,
          args.broadcast_all, args.wave_rows, args.early_return)
     return 0
 

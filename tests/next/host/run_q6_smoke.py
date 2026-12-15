@@ -29,8 +29,6 @@ def main() -> int:
             "2",
             "--max-col-tiles",
             "8",
-            "--tiles-per-object",
-            "1",
             "--format",
             "q6_k",
         ],
