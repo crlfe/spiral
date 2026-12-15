@@ -2,8 +2,8 @@
 //
 // A split slot carries one 256-row x 16-column Q6_K tile for one output band.
 // The band's f32 accumulator persists across waves; config word 1 clears it on
-// the first K step. The band is written as bf16 on every step so the output
-// ring stays balanced; only the final step's output is meaningful.
+// the first K step. The compute worker materializes the final band as bf16
+// through the common next_store_tile kernel.
 
 #include <stdint.h>
 
@@ -30,12 +30,9 @@ extern "C" void q6_k_tile(const uint8_t* packed,
                           const int32_t* config,
                           float* accum,
                           int32_t accum_tile_base,
-                          int32_t out_tile_base,
                           int32_t tile_count,
                           int32_t k_tile_index,
-                          int32_t clear_accum,
-                          int32_t write_output,
-                          bfloat16* out) {
+                          int32_t clear_accum) {
   if (config[0] != kFormatQ6K) return;
   NEXT_TILE_EARLY_RETURN();
 
@@ -49,9 +46,5 @@ extern "C" void q6_k_tile(const uint8_t* packed,
     spiral::quants::q6_k::unpack_mmul<kTileRows, kTileCols>(
         packed + t * kPackedTileBytes,
         tile_inputs, band_accum);
-    if (write_output) {
-      bfloat16* tile_out = out + (out_tile_base + t) * kOutputsElems;
-      spiral::next::tile::write_outputs(band_accum, tile_out);
-    }
   }
 }

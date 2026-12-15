@@ -99,9 +99,11 @@ CFG_TAIL_OBJECT_FIRST = 19
 CFG_TAIL_OBJECT_TILES = 20
 CFG_TAIL_OBJECT_WORDS = 21
 CFG_SPLIT_WORDS = 22
+CFG_COL_TILES = 23
 
 Q4_0_TILE_SOURCE = NPU_DIR / "q4_0_tile.aie.cc"
 Q6_K_TILE_SOURCE = NPU_DIR / "q6_k_tile.aie.cc"
+STORE_TILE_SOURCE = NPU_DIR / "store_tile.aie.cc"
 TILE_COMMON_HEADER = NPU_DIR / "tile_common.aie.h"
 Q4_0_HEADERS = (
     TILE_COMMON_HEADER,
@@ -134,6 +136,7 @@ class KernelSpec:
 
 Q4_0_KERNEL = KernelSpec("q4_0_tile", Q4_0_TILE_SOURCE, Q4_0_HEADERS)
 Q6_K_KERNEL = KernelSpec("q6_k_tile", Q6_K_TILE_SOURCE, Q6_K_HEADERS)
+STORE_TILE_HEADERS = (TILE_COMMON_HEADER,)
 
 FORMATS = {
     "q4_0": {
@@ -167,10 +170,16 @@ FORMATS = {
 # Unique source/header files needed by the JIT cache key.
 JIT_FILES = tuple(
     dict.fromkeys(
-        path
-        for spec in FORMATS.values()
-        for kernel in spec["kernels"]
-        for path in (kernel.source, *kernel.headers)
+        [
+            STORE_TILE_SOURCE,
+            *STORE_TILE_HEADERS,
+            *(
+                path
+                for spec in FORMATS.values()
+                for kernel in spec["kernels"]
+                for path in (kernel.source, *kernel.headers)
+            ),
+        ]
     )
 )
 
@@ -236,9 +245,6 @@ def build(
                 np.int32,
                 np.int32,
                 np.int32,
-                np.int32,
-                np.int32,
-                np.ndarray[(out_w,), np.dtype[np.int32]],
             ],
             include_dirs=[str(SRC_ROOT)],
             source_file=str(kernel.source),
@@ -246,6 +252,20 @@ def build(
         )
 
     kernels = [make_kernel(kernel) for kernel in spec["kernels"]]
+    store_flags = ["-DNEXT_EARLY_RETURN=1"] if early_return else None
+    store_kernel = iron.ExternalFunction(
+        "next_store_tile",
+        arg_types=[
+            np.ndarray[(RING_SLOTS * max_col_tiles * 64,), np.dtype[np.float32]],
+            np.int32,
+            np.int32,
+            np.ndarray[(out_w,), np.dtype[np.int32]],
+            np.int32,
+        ],
+        include_dirs=[str(SRC_ROOT)],
+        source_file=str(STORE_TILE_SOURCE),
+        compile_flags=store_flags,
+    )
 
     config_kernel = iron.ExternalFunction(
         "next_config_copy",
@@ -267,12 +287,13 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
   dst[{CFG_TAIL_OBJECT_TILES}] = src[{SRC_GROUP_TAIL_OBJECT_TILES} + group];
   dst[{CFG_TAIL_OBJECT_WORDS}] = src[{SRC_GROUP_TAIL_OBJECT_WORDS} + group];
   dst[{CFG_SPLIT_WORDS}] = src[{SRC_GROUP_TAIL_WORDS} + group];
+  dst[{CFG_COL_TILES}] = src[{SRC_GROUP_COL_TILES} + group];
 }}
 """,
     )
 
     def compute(ctx: ComputeContext, split_receive, config_copy,
-                kernel0, kernel1=None):
+                store_kernel, kernel0, kernel1=None):
         config_obj = ctx.input_bcast[0]
         config_obj.cons.acquire(1)
         config_copy(config_obj.buf, ctx.config)
@@ -283,40 +304,37 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
         one_i32 = arith.constant(i32, 1)
         two_i32 = arith.constant(i32, 2)
 
-        def invoke(kernel, packed, act_buf, band, first, tiles, out,
-                   k_index, clear, write):
+        def invoke(kernel, packed, act_buf, band, first, tiles,
+                   k_index, clear):
             kernel(
                 packed,
                 act_buf,
                 ctx.config,
                 ctx.accum,
                 band * max_col_tiles + first,
-                first,
                 tiles,
                 k_index,
                 clear,
-                write,
-                out,
             )
 
         fmt_value = (
             ctx.config[CFG_FORMAT] if format == "mixed" else None
         )
 
-        def invoke_any(packed, act_buf, band, first, tiles, out,
-                       k_index, clear, write):
+        def invoke_any(packed, act_buf, band, first, tiles,
+                       k_index, clear):
             if format == "mixed":
                 with if_(
                     arith.cmpi(CmpIPredicate.eq, fmt_value, two_i32)
                 ) as branch:
-                    invoke(kernel0, packed, act_buf, band, first, tiles, out,
-                           k_index, clear, write)
+                    invoke(kernel0, packed, act_buf, band, first, tiles,
+                           k_index, clear)
                 with else_(branch):
-                    invoke(kernel1, packed, act_buf, band, first, tiles, out,
-                           k_index, clear, write)
+                    invoke(kernel1, packed, act_buf, band, first, tiles,
+                           k_index, clear)
             else:
-                invoke(kernel0, packed, act_buf, band, first, tiles, out,
-                       k_index, clear, write)
+                invoke(kernel0, packed, act_buf, band, first, tiles,
+                       k_index, clear)
 
         full_obj_tiles = ctx.config[CFG_FULL_OBJECT_TILES]
         full_obj_words = ctx.config[CFG_FULL_OBJECT_WORDS]
@@ -331,6 +349,7 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
         tail_obj_first = ctx.config[CFG_TAIL_OBJECT_FIRST]
         tail_obj_tiles = ctx.config[CFG_TAIL_OBJECT_TILES]
         tail_obj_words = ctx.config[CFG_TAIL_OBJECT_WORDS]
+        col_tiles = ctx.config[CFG_COL_TILES]
         clear_base = ctx.config[CFG_CLEAR]
         write_base = ctx.config[CFG_WRITE]
         last_block = arith.subi(block_count, one_i32)
@@ -384,13 +403,11 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                                 split_receive.start(1, words3)
                                 packed0 = split_receive.take(0)
                                 invoke_any(packed0, act_buf, band,
-                                           first2, live2, out_buf,
-                                           k_i, clear, write)
+                                           first2, live2, k_i, clear)
                                 split_receive.release(0)
                                 packed1 = split_receive.take(1)
                                 invoke_any(packed1, act_buf, band,
-                                           first3, live3, out_buf,
-                                           k_i, clear, write)
+                                           first3, live3, k_i, clear)
                                 split_receive.release(1)
                             with if_(
                                 arith.cmpi(
@@ -401,8 +418,18 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                                 packed = split_receive.take(0)
                                 invoke_any(packed, act_buf, band,
                                            tail_obj_first, tail_obj_tiles,
-                                           out_buf, k_i, clear, write)
+                                           k_i, clear)
                                 split_receive.release(0)
+                            with if_(
+                                arith.cmpi(CmpIPredicate.ne, write, zero_i32)
+                            ):
+                                store_kernel(
+                                    ctx.accum,
+                                    band * max_col_tiles,
+                                    col_tiles,
+                                    out_buf,
+                                    zero_i32,
+                                )
 
         def consume_activation_blocks():
             for pair in iron_range_(block_pairs):
@@ -516,7 +543,7 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
             np.ndarray[(config_words,), np.dtype[np.int32]],
         ],
         compute,
-        [config_kernel, *kernels],
+        [config_kernel, store_kernel, *kernels],
     )
 
 
