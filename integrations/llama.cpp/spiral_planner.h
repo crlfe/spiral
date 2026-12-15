@@ -19,6 +19,7 @@
 #include "runner.h"
 
 struct ggml_cgraph;
+struct ggml_tensor;
 
 namespace spiral::next {
 
@@ -48,7 +49,7 @@ struct PlannedOutput {
 struct PlannedTrain {
   int32_t node_index = -1;
   std::vector<int32_t> node_indices;
-  const uint8_t* input_data = nullptr;
+  const ggml_tensor* input_tensor = nullptr;
   int32_t row_band_phases = 1;
   int64_t column_offset = 0;
   std::vector<int32_t> active_col_tiles;

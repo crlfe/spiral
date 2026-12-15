@@ -43,8 +43,12 @@ bool can_merge_sequential(const PlannedTrain& a, const PlannedTrain& b,
     return false;
   }
   if (a.train.waves.empty() || b.train.waves.empty()) return false;
-  if (a.input_data == nullptr || a.input_data != b.input_data) return false;
+  if (b.node_index != a.node_index + 1) return false;
+  if (a.input_tensor == nullptr || a.input_tensor != b.input_tensor) {
+    return false;
+  }
   if (a.row_band_phases != 1 || b.row_band_phases != 1) return false;
+  if (a.train.waves.size() != b.train.waves.size()) return false;
   if (a.active_col_tiles != b.active_col_tiles) return false;
   if (a.train.wave_k_tiles != b.train.wave_k_tiles) return false;
   if (a.train.wave_row_bands != b.train.wave_row_bands) return false;
@@ -140,6 +144,40 @@ void merge_sequential(PlannedTrain& a, PlannedTrain& b) {
   }
   a.config_words = std::move(config_words);
 
+  auto input_end = [](const std::vector<Wave>& waves) {
+    size_t end = 0;
+    for (const Wave& wave : waves) {
+      for (const Group& group : wave.groups) {
+        if (group.input.bytes) {
+          end = std::max(end, group.input.offset + group.input.bytes);
+        }
+      }
+    }
+    return end;
+  };
+  const size_t a_input_end = input_end(a.train.waves);
+  const size_t b_input_end = input_end(b.train.waves);
+  bool share_input = a_input_end != 0 && b_input_end == a_input_end &&
+                     waves_a == waves_b;
+  if (share_input) {
+    for (size_t wave = 0; wave < waves_b && share_input; ++wave) {
+      const Wave& wa = a.train.waves[wave];
+      const Wave& wb = b.train.waves[wave];
+      if (wa.groups.size() != wb.groups.size()) {
+        share_input = false;
+        break;
+      }
+      for (size_t g = 0; g < wb.groups.size(); ++g) {
+        const Span& ina = wa.groups[g].input;
+        const Span& inb = wb.groups[g].input;
+        if (ina.offset != inb.offset || ina.bytes != inb.bytes) {
+          share_input = false;
+          break;
+        }
+      }
+    }
+  }
+  const size_t output_shift = share_input ? io_shift - b_input_end : io_shift;
   std::vector<Wave> combined_waves(total_waves);
   for (size_t wave = 0; wave < waves_a; ++wave) {
     combined_waves[wave] = a.train.waves[wave];
@@ -154,8 +192,10 @@ void merge_sequential(PlannedTrain& a, PlannedTrain& b) {
         group.config = {object * static_cast<size_t>(cmd::kBcW) * 4,
                         static_cast<size_t>(cmd::kBcW) * 4};
       }
-      if (group.input.bytes != 0) group.input.offset += io_shift;
-      if (group.output.bytes != 0) group.output.offset += io_shift;
+      if (!share_input && group.input.bytes != 0) {
+        group.input.offset += io_shift;
+      }
+      if (group.output.bytes != 0) group.output.offset += output_shift;
     }
     combined_waves[waves_a + wave] = std::move(w);
   }
@@ -174,11 +214,11 @@ void merge_sequential(PlannedTrain& a, PlannedTrain& b) {
     a.weights.push_back(source);
   }
   for (PlannedOutput& out : b.outputs) {
-    out.io_offset += io_shift;
+    out.io_offset += output_shift;
     a.outputs.push_back(out);
   }
   for (Span span : b.train.output_spans) {
-    span.offset += io_shift;
+    span.offset += output_shift;
     a.train.output_spans.push_back(span);
   }
   for (int32_t k : b.train.wave_k_tiles) {
@@ -188,7 +228,7 @@ void merge_sequential(PlannedTrain& a, PlannedTrain& b) {
     a.train.wave_row_bands.push_back(rb);
   }
   for (int32_t node : b.node_indices) a.node_indices.push_back(node);
-  a.io_bytes += b.io_bytes;
+  a.io_bytes += share_input ? b.io_bytes - b_input_end : b.io_bytes;
 }
 
 }  // namespace
@@ -208,7 +248,17 @@ bool can_merge_trains(const PlannedTrain& a, const PlannedTrain& b,
       a.train.waves.empty()) {
     return false;
   }
-  if (a.input_data == nullptr || a.input_data != b.input_data) return false;
+  if (b.node_index != a.node_index + 1) return false;
+  if (a.input_tensor == nullptr || a.input_tensor != b.input_tensor) {
+    return false;
+  }
+  if (a.row_band_phases != b.row_band_phases) return false;
+  if (a.train.wave_row_bands != b.train.wave_row_bands) return false;
+  if (a.weights.empty() || b.weights.empty() ||
+      a.weights[0].rows != b.weights[0].rows ||
+      a.weights[0].format != b.weights[0].format) {
+    return false;
+  }
   if (a.active_col_tiles.size() + b.active_col_tiles.size() >
       static_cast<size_t>(cmd::kGroups)) {
     return false;
@@ -456,7 +506,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
       PlannedTrain train;
       train.node_index = node_index;
       train.node_indices.push_back(node_index);
-      train.input_data = static_cast<const uint8_t*>(input->data);
+      train.input_tensor = input;
       train.row_band_phases = row_band_phases;
       train.column_offset = specs[phase_indices[0]].column_offset;
       train.active_col_tiles = active;
