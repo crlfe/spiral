@@ -184,10 +184,22 @@ def build(
             np.ndarray[(bc_w,), np.dtype[np.int32]],
             np.ndarray[(CONFIG_LEN,), np.dtype[np.int32]],
         ],
+        include_dirs=[str(SRC_ROOT)],
         source_string=f"""
+#include <aie_api/aie.hpp>
 #include <stdint.h>
 extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
-  for (int i = 0; i < {CONFIG_LEN}; ++i) dst[i] = src[i];
+  const int32_t group = static_cast<int32_t>(aie::tile::current().id().col);
+  dst[0] = src[0];
+  dst[1] = src[1];
+  dst[2] = src[18 + group];
+  dst[3] = src[3];
+  dst[12] = src[12];
+  dst[13] = src[13];
+  dst[14] = src[14];
+  dst[15] = src[15];
+  dst[16] = src[16];
+  dst[17] = src[17];
 }}
 """,
     )
@@ -262,7 +274,8 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                 split_receive.release(0)
             act.prod.release(1)
         else:
-            object_count = ctx.config[3]
+            col_tiles = ctx.config[2]
+            raw_max_obj = ctx.config[3]
             raw_k_per_obj = ctx.config[13]
             raw_k_total = ctx.config[16]
             raw_n_blocks = ctx.config[14]
@@ -281,19 +294,34 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                 raw_n_blocks,
                 one_i32,
             )
+            max_obj_tiles = arith.select(
+                arith.cmpi(CmpIPredicate.sgt, raw_max_obj, zero_i32),
+                raw_max_obj,
+                one_i32,
+            )
+            object_count = arith.select(
+                arith.cmpi(CmpIPredicate.sgt, col_tiles, zero_i32),
+                arith.divui(
+                    arith.addi(col_tiles,
+                               arith.subi(max_obj_tiles, one_i32)),
+                    max_obj_tiles,
+                ),
+                zero_i32,
+            )
             clear_base = ctx.config[1]
             write_base = ctx.config[12]
             gate = ctx.config[15]
-            objects_base = arith.constant(index_ty, 4)
             last_k_total = arith.subi(k_total, one_i32)
 
             def process_object(packed, act_buf, band, object_index, out_buf,
                                k_index, clear, write):
-                obj_index = arith.index_cast(index_ty, object_index)
-                tile_count = ctx.config[
-                    arith.addi(objects_base, obj_index)
-                ]
-                first_col_tile = object_index * tiles_per_object
+                first_col_tile = arith.muli(object_index, max_obj_tiles)
+                remaining = arith.subi(col_tiles, first_col_tile)
+                tile_count = arith.select(
+                    arith.cmpi(CmpIPredicate.slt, remaining, max_obj_tiles),
+                    remaining,
+                    max_obj_tiles,
+                )
                 invoke_any(packed, act_buf, band, first_col_tile, tile_count,
                            out_buf, k_index, clear, write)
 

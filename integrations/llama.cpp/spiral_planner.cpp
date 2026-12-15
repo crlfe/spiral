@@ -20,6 +20,7 @@ constexpr size_t kOutputBytes = cmd::kOutW * 4;
 
 bool can_merge_sequential(const PlannedTrain& a, const PlannedTrain& b,
                           const std::vector<int>& node_counts) {
+  if (cmd::kBroadcastAll) return false;
   if (a.node_indices.size() != 1 || b.node_indices.size() != 1) return false;
   if (a.node_index == b.node_index) return false;
   if (node_counts[a.node_index] != 1 || node_counts[b.node_index] != 1) {
@@ -139,6 +140,7 @@ namespace {
 
 bool can_merge_trains(const PlannedTrain& a, const PlannedTrain& b,
                       const std::vector<int>& node_counts) {
+  if (cmd::kBroadcastAll) return false;
   if (a.node_indices.size() != 1 || b.node_indices.size() != 1) return false;
   if (a.node_index == b.node_index) return false;
   if (node_counts[a.node_index] != 1 || node_counts[b.node_index] != 1) {
@@ -185,12 +187,22 @@ void merge_train(PlannedTrain& a, PlannedTrain& b) {
       const size_t dst = (wave * cmd::kGroups + g) * cmd::kBcW;
       std::copy_n(a.config_words.data() + src, cmd::kBcW,
                   config_words.data() + dst);
+      const uint32_t value = a.config_words[src + 18 + g];
+      for (size_t j = 0; j < cmd::kGroups; ++j) {
+        config_words[dst + 18 + j] = 0;
+      }
+      config_words[dst + 18 + g] = value;
     }
     for (size_t g = 0; g < n_b; ++g) {
       const size_t src = (wave * cmd::kGroups + g) * cmd::kBcW;
       const size_t dst = (wave * cmd::kGroups + n_a + g) * cmd::kBcW;
       std::copy_n(b.config_words.data() + src, cmd::kBcW,
                   config_words.data() + dst);
+      const uint32_t value = b.config_words[src + 18 + g];
+      for (size_t j = 0; j < cmd::kGroups; ++j) {
+        config_words[dst + 18 + j] = 0;
+      }
+      config_words[dst + 18 + n_a + g] = value;
     }
   }
   (void)config_bytes_per_wave;
@@ -320,13 +332,9 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
       int64_t active_groups = std::min<int64_t>(cmd::kGroups, total_units);
       if (cmd::kBroadcastAll) {
         active_groups = cmd::kGroups;
-        if (total_units % active_groups != 0) {
-          valid_chunks = false;
-          break;
-        }
       }
       if (active_groups < 1 || active_groups > cmd::kGroups ||
-          total_units < active_groups ||
+          (!cmd::kBroadcastAll && total_units < active_groups) ||
           total_units > active_groups * max_units_per_group) {
         valid_chunks = false;
         break;
@@ -396,6 +404,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
       train.train.weights.resize(cmd::kGroups);
       size_t weight_offset = 0;
       for (size_t g = 0; g < active.size(); ++g) {
+        if (active[g] == 0) continue;
         const int32_t objects_per_band =
             (active[g] + object_tiles - 1) / object_tiles;
         const size_t per_phase_bytes =
@@ -427,6 +436,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
         Wave& out_wave = train.train.waves[wave];
         out_wave.groups.resize(cmd::kGroups);
         for (size_t g = 0; g < active.size(); ++g) {
+          if (active[g] == 0) continue;
           const size_t object = wave * cmd::kGroups + g;
           const size_t output_object = phase_index * cmd::kGroups + g;
           Group& group = out_wave.groups[g];
@@ -447,19 +457,16 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
               static_cast<uint32_t>(k_tiles_total);
           train.config_words[object * cmd::kBcW + 17] =
               static_cast<uint32_t>(pad_objects_per_phase);
-          const int32_t col_tiles = active[g];
-          const int32_t objects_per_band =
-              (col_tiles + object_tiles - 1) / object_tiles;
-          train.config_words[object * cmd::kBcW + 2] =
-              static_cast<uint32_t>(col_tiles);
           train.config_words[object * cmd::kBcW + 3] =
-              static_cast<uint32_t>(objects_per_band);
-          for (int32_t obj = 0; obj < objects_per_band; ++obj) {
-            const int32_t remaining = col_tiles - obj * object_tiles;
-            const int32_t tiles =
-                std::min(object_tiles, remaining);
-            train.config_words[object * cmd::kBcW + 4 + obj] =
-                static_cast<uint32_t>(tiles);
+              static_cast<uint32_t>(object_tiles);
+          if (cmd::kBroadcastAll) {
+            for (size_t j = 0; j < active.size(); ++j) {
+              train.config_words[object * cmd::kBcW + 18 + j] =
+                  static_cast<uint32_t>(active[j]);
+            }
+          } else {
+            train.config_words[object * cmd::kBcW + 18 + g] =
+                static_cast<uint32_t>(active[g]);
           }
           (void)spec;
         }
@@ -470,6 +477,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
         int64_t group_column = spec.column_offset;
         for (size_t g = 0; g < active.size(); ++g) {
           const int32_t col_tiles = active[g];
+          if (col_tiles == 0) continue;
           for (size_t band = 0; band < static_cast<size_t>(cmd::kRingSlots);
                ++band) {
             for (size_t compute = 0;
@@ -516,6 +524,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
           int64_t out_column = spec.column_offset;
           for (size_t g = 0; g < active.size(); ++g) {
             const int32_t col_tiles = active[g];
+            if (col_tiles == 0) continue;
             const size_t object = output_object + g;
             const size_t group_io_base =
                 input_bytes + object * group_output_bytes;

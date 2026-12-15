@@ -182,10 +182,6 @@ bool supports_mul_mat(const ggml_tensor* op) {
   const int64_t group_unit =
       spiral::next::cmd::kComputes * spiral::next::cmd::kRingSlots * 16;
   const int64_t min_col_tiles = 1;
-  if (spiral::next::cmd::kBroadcastAll) {
-    return cols % (group_unit * min_col_tiles *
-                   spiral::next::cmd::kGroups) == 0;
-  }
   return cols % (group_unit * min_col_tiles) == 0;
 }
 
