@@ -12,8 +12,35 @@ from pathlib import Path
 import numpy as np
 from aie.utils import txn_trace
 
-KINDS = {"split": 0, "bcast": 1, "out": 2, "all": 3, "config": 4,
-         "input": 5, "all_config": 6, "all_input": 7}
+PATCH_KINDS = (
+    ("split", "kSplit"),
+    ("bcast", "kBcast"),
+    ("out", "kOut"),
+    ("all", "kGlobal"),
+    ("config", "kConfig"),
+    ("input", "kInput"),
+    ("all_config", "kAllConfig"),
+    ("all_input", "kAllInput"),
+)
+KINDS = {name: index for index, (name, _) in enumerate(PATCH_KINDS)}
+
+LAYOUT_FIELDS = (
+    ("kGroups", "groups", None),
+    ("kComputes", "computes", 1),
+    ("kRingSlots", "ring_slots", 2),
+    ("kColTiles", "col_tiles", 1),
+    ("kObjectTiles", "tiles_per_object", 1),
+    ("kFormatCode", "format_code", 2),
+    ("kTileRows", "tile_rows", 64),
+    ("kWaveRows", "wave_rows", None),
+    ("kBroadcastAll", "broadcast_all", 0),
+    ("kMaxWaves", "max_waves", None),
+    ("kBcW", "bc_w", None),
+    ("kSpW", "sp_w", None),
+    ("kOutW", "out_w", None),
+    ("kBufWords", "buf_words", None),
+    ("kSplitWords", "split_words", None),
+)
 
 
 def op_words(ops) -> list[int]:
@@ -153,6 +180,27 @@ def emit_patches(name: str, entries) -> str:
     return "\n".join(lines)
 
 
+def emit_patch_kinds() -> str:
+    lines = ["enum PatchKind {"]
+    for index, (_, name) in enumerate(PATCH_KINDS):
+        lines.append(f"  {name} = {index},")
+    lines.append("};")
+    return "\n".join(lines)
+
+
+def layout_lines(layout: dict) -> list[str]:
+    lines = []
+    for name, key, default in LAYOUT_FIELDS:
+        if key == "wave_rows" and key not in layout:
+            value = layout.get("tile_rows", 64)
+        elif default is None:
+            value = layout[key]
+        else:
+            value = layout.get(key, default)
+        lines.append(f"inline constexpr int {name} = {value};")
+    return lines
+
+
 def write_header(path: Path, namespace: str, table, chunks, prelude_entries,
                  group_entries, all_entries) -> None:
     parts = [
@@ -162,10 +210,8 @@ def write_header(path: Path, namespace: str, table, chunks, prelude_entries,
         "",
         f"namespace {namespace} {{",
         "",
-        "enum PatchKind {",
-        "  kSplit = 0, kBcast = 1, kOut = 2, kGlobal = 3,",
-        "  kConfig = 4, kInput = 5, kAllConfig = 6, kAllInput = 7,",
-        "};",
+        emit_patch_kinds(),
+        "",
         "struct Patch {",
         "  int kind;",
         "  int group;",
@@ -175,30 +221,7 @@ def write_header(path: Path, namespace: str, table, chunks, prelude_entries,
         "  uint64_t canonical_offset;",
         "};",
         "",
-        "inline constexpr int kGroups = %d;" % table["layout"]["groups"],
-        "inline constexpr int kComputes = %d;"
-        % table["layout"].get("computes", 1),
-        "inline constexpr int kRingSlots = %d;"
-        % table["layout"].get("ring_slots", 2),
-        "inline constexpr int kColTiles = %d;"
-        % table["layout"].get("col_tiles", 1),
-        "inline constexpr int kObjectTiles = %d;"
-        % table["layout"].get("tiles_per_object", 1),
-        "inline constexpr int kFormatCode = %d;"
-        % table["layout"].get("format_code", 2),
-        "inline constexpr int kTileRows = %d;"
-        % table["layout"].get("tile_rows", 64),
-        "inline constexpr int kWaveRows = %d;"
-        % table["layout"].get("wave_rows", table["layout"].get("tile_rows", 64)),
-        "inline constexpr int kBroadcastAll = %d;"
-        % table["layout"].get("broadcast_all", 0),
-        "inline constexpr int kMaxWaves = %d;" % table["layout"]["max_waves"],
-        "inline constexpr int kBcW = %d;" % table["layout"]["bc_w"],
-        "inline constexpr int kSpW = %d;" % table["layout"]["sp_w"],
-        "inline constexpr int kOutW = %d;" % table["layout"]["out_w"],
-        "inline constexpr int kBufWords = %d;" % table["layout"]["buf_words"],
-        "inline constexpr int kSplitWords = %d;"
-        % table["layout"]["split_words"],
+        *layout_lines(table["layout"]),
         "",
         emit_words("kHeader", table["header"]),
         "",
