@@ -54,23 +54,50 @@ from design import (  # noqa: E402
 MAX_WAVES = 16
 CONFIG_LEN = 32
 
+# Broadcast config object layout. Common fields are filled per wave; per-group
+# fields are arrays indexed by group and selected by next_config_copy.
+SRC_BLOCK_PAIRS = 2
+SRC_FULL_OBJECT_TILES = 3
+SRC_FULL_OBJECT_WORDS = 4
+SRC_BLOCK_ODD = 5
+SRC_FINAL_WAVE = 6
+SRC_LAST_BLOCK_K = 7
+SRC_LAST_K_TOTAL = 8
+SRC_CLEAR = 1
+SRC_WRITE = 12
+SRC_K_PER_OBJECT = 13
+SRC_BLOCK_COUNT = 14
+SRC_K_TOTAL = 16
+SRC_GROUP_COL_TILES = 18
+SRC_GROUP_TAIL_WORDS = 26
+SRC_GROUP_OBJECT_COUNT = 34
+SRC_GROUP_OBJECT_PAIRS = 42
+SRC_GROUP_OBJECT_ODD = 50
+SRC_GROUP_TAIL_OBJECT_FIRST = 58
+SRC_GROUP_TAIL_OBJECT_TILES = 66
+SRC_GROUP_TAIL_OBJECT_WORDS = 74
+
 # Per-compute config words after next_config_copy has selected this group's
-# col_tiles and tail_words from the broadcast config object.
+# schedule and split tail words.
 CFG_FORMAT = 0
 CFG_CLEAR = 1
-CFG_COL_TILES = 2
-CFG_MAX_OBJECT_TILES = 3
-CFG_TILE_WORDS = 4
-CFG_SPLIT_WORDS = 5
-CFG_FINAL_WAVE = 6
-CFG_WRITE = 12
-CFG_K_PER_OBJECT = 13
-CFG_OBJECT_COUNT = 14
-CFG_WRITE_GATE = 15
-CFG_K_TOTAL = 16
-CFG_PAD_OBJECTS = 17
-CFG_GROUP_COL_TILES = 18
-CFG_GROUP_TAIL_WORDS = 26
+CFG_FINAL_WAVE = 2
+CFG_WRITE = 3
+CFG_FULL_OBJECT_TILES = 4
+CFG_FULL_OBJECT_WORDS = 5
+CFG_K_PER_OBJECT = 6
+CFG_BLOCK_COUNT = 7
+CFG_BLOCK_PAIRS = 8
+CFG_BLOCK_ODD = 9
+CFG_LAST_BLOCK_K = 10
+CFG_LAST_K_TOTAL = 11
+CFG_OBJECT_COUNT = 12
+CFG_OBJECT_PAIRS = 13
+CFG_OBJECT_ODD = 14
+CFG_TAIL_OBJECT_FIRST = 15
+CFG_TAIL_OBJECT_TILES = 16
+CFG_TAIL_OBJECT_WORDS = 17
+CFG_SPLIT_WORDS = 18
 
 Q4_0_TILE_SOURCE = NPU_DIR / "q4_0_tile.aie.cc"
 Q6_K_TILE_SOURCE = NPU_DIR / "q6_k_tile.aie.cc"
@@ -232,18 +259,24 @@ def build(
 extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
   const int32_t group = static_cast<int32_t>(aie::tile::current().id().col);
   dst[{CFG_FORMAT}] = src[{CFG_FORMAT}];
-  dst[{CFG_CLEAR}] = src[{CFG_CLEAR}];
-  dst[{CFG_COL_TILES}] = src[{CFG_GROUP_COL_TILES} + group];
-  dst[{CFG_MAX_OBJECT_TILES}] = src[{CFG_MAX_OBJECT_TILES}];
-  dst[{CFG_TILE_WORDS}] = src[{CFG_TILE_WORDS}];
-  dst[{CFG_SPLIT_WORDS}] = src[{CFG_GROUP_TAIL_WORDS} + group];
-  dst[{CFG_FINAL_WAVE}] = src[{CFG_FINAL_WAVE}];
-  dst[{CFG_WRITE}] = src[{CFG_WRITE}];
-  dst[{CFG_K_PER_OBJECT}] = src[{CFG_K_PER_OBJECT}];
-  dst[{CFG_OBJECT_COUNT}] = src[{CFG_OBJECT_COUNT}];
-  dst[{CFG_WRITE_GATE}] = src[{CFG_WRITE_GATE}];
-  dst[{CFG_K_TOTAL}] = src[{CFG_K_TOTAL}];
-  dst[{CFG_PAD_OBJECTS}] = src[{CFG_PAD_OBJECTS}];
+  dst[{CFG_CLEAR}] = src[{SRC_CLEAR}];
+  dst[{CFG_FINAL_WAVE}] = src[{SRC_FINAL_WAVE}];
+  dst[{CFG_WRITE}] = src[{SRC_WRITE}];
+  dst[{CFG_FULL_OBJECT_TILES}] = src[{SRC_FULL_OBJECT_TILES}];
+  dst[{CFG_FULL_OBJECT_WORDS}] = src[{SRC_FULL_OBJECT_WORDS}];
+  dst[{CFG_K_PER_OBJECT}] = src[{SRC_K_PER_OBJECT}];
+  dst[{CFG_BLOCK_COUNT}] = src[{SRC_BLOCK_COUNT}];
+  dst[{CFG_BLOCK_PAIRS}] = src[{SRC_BLOCK_PAIRS}];
+  dst[{CFG_BLOCK_ODD}] = src[{SRC_BLOCK_ODD}];
+  dst[{CFG_LAST_BLOCK_K}] = src[{SRC_LAST_BLOCK_K}];
+  dst[{CFG_LAST_K_TOTAL}] = src[{SRC_LAST_K_TOTAL}];
+  dst[{CFG_OBJECT_COUNT}] = src[{SRC_GROUP_OBJECT_COUNT} + group];
+  dst[{CFG_OBJECT_PAIRS}] = src[{SRC_GROUP_OBJECT_PAIRS} + group];
+  dst[{CFG_OBJECT_ODD}] = src[{SRC_GROUP_OBJECT_ODD} + group];
+  dst[{CFG_TAIL_OBJECT_FIRST}] = src[{SRC_GROUP_TAIL_OBJECT_FIRST} + group];
+  dst[{CFG_TAIL_OBJECT_TILES}] = src[{SRC_GROUP_TAIL_OBJECT_TILES} + group];
+  dst[{CFG_TAIL_OBJECT_WORDS}] = src[{SRC_GROUP_TAIL_OBJECT_WORDS} + group];
+  dst[{CFG_SPLIT_WORDS}] = src[{SRC_GROUP_TAIL_WORDS} + group];
 }}
 """,
     )
@@ -259,13 +292,6 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
         zero_i32 = arith.constant(i32, 0)
         one_i32 = arith.constant(i32, 1)
         two_i32 = arith.constant(i32, 2)
-
-        def positive_or_one(raw):
-            return arith.select(
-                arith.cmpi(CmpIPredicate.sgt, raw, zero_i32),
-                raw,
-                one_i32,
-            )
 
         def invoke(kernel, packed, act_buf, band, first, tiles, out,
                    k_index, clear, write):
@@ -283,10 +309,13 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                 out,
             )
 
+        fmt_value = (
+            ctx.config[CFG_FORMAT] if format == "mixed" else None
+        )
+
         def invoke_any(packed, act_buf, band, first, tiles, out,
                        k_index, clear, write):
             if format == "mixed":
-                fmt_value = ctx.config[CFG_FORMAT]
                 with if_(
                     arith.cmpi(CmpIPredicate.eq, fmt_value, two_i32)
                 ) as branch:
@@ -299,45 +328,37 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                 invoke(kernel0, packed, act_buf, band, first, tiles, out,
                        k_index, clear, write)
 
-        col_tiles = ctx.config[CFG_COL_TILES]
-        k_per_obj = positive_or_one(ctx.config[CFG_K_PER_OBJECT])
-        k_total = positive_or_one(ctx.config[CFG_K_TOTAL])
-        n_blocks = positive_or_one(ctx.config[CFG_OBJECT_COUNT])
-        max_obj_tiles = positive_or_one(ctx.config[CFG_MAX_OBJECT_TILES])
-        tile_words = positive_or_one(ctx.config[CFG_TILE_WORDS])
-        object_count = arith.select(
-            arith.cmpi(CmpIPredicate.sgt, col_tiles, zero_i32),
-            arith.divui(
-                arith.addi(
-                    col_tiles,
-                    arith.subi(max_obj_tiles, one_i32),
-                ),
-                max_obj_tiles,
-            ),
-            zero_i32,
-        )
+        full_obj_tiles = ctx.config[CFG_FULL_OBJECT_TILES]
+        full_obj_words = ctx.config[CFG_FULL_OBJECT_WORDS]
+        k_per_obj = ctx.config[CFG_K_PER_OBJECT]
+        block_count = ctx.config[CFG_BLOCK_COUNT]
+        block_pairs = ctx.config[CFG_BLOCK_PAIRS]
+        block_odd = ctx.config[CFG_BLOCK_ODD]
+        last_block_k = ctx.config[CFG_LAST_BLOCK_K]
+        last_k_total = ctx.config[CFG_LAST_K_TOTAL]
+        object_count = ctx.config[CFG_OBJECT_COUNT]
+        object_pairs = ctx.config[CFG_OBJECT_PAIRS]
+        object_odd = ctx.config[CFG_OBJECT_ODD]
+        tail_obj_first = ctx.config[CFG_TAIL_OBJECT_FIRST]
+        tail_obj_tiles = ctx.config[CFG_TAIL_OBJECT_TILES]
+        tail_obj_words = ctx.config[CFG_TAIL_OBJECT_WORDS]
         clear_base = ctx.config[CFG_CLEAR]
         write_base = ctx.config[CFG_WRITE]
-        gate = ctx.config[CFG_WRITE_GATE]
-        last_k_total = arith.subi(k_total, one_i32)
+        last_block = arith.subi(block_count, one_i32)
+        last_obj = arith.subi(object_count, one_i32)
 
         def object_params(object_index):
-            first_col_tile = arith.muli(object_index, max_obj_tiles)
-            remaining = arith.subi(col_tiles, first_col_tile)
-            live = arith.select(
-                arith.cmpi(CmpIPredicate.slt, remaining, max_obj_tiles),
-                remaining,
-                max_obj_tiles,
-            )
-            words = arith.muli(live, tile_words)
+            first_col_tile = arith.muli(object_index, full_obj_tiles)
+            is_tail = arith.cmpi(CmpIPredicate.eq, object_index, last_obj)
+            live = arith.select(is_tail, tail_obj_tiles, full_obj_tiles)
+            words = arith.select(is_tail, tail_obj_words, full_obj_words)
             return first_col_tile, live, words
 
         def process_block(block_i, act_buf):
             k_start = arith.muli(block_i, k_per_obj)
-            remaining = arith.subi(k_total, k_start)
             k_this = arith.select(
-                arith.cmpi(CmpIPredicate.slt, remaining, k_per_obj),
-                remaining,
+                arith.cmpi(CmpIPredicate.eq, block_i, last_block),
+                last_block_k,
                 k_per_obj,
             )
             with if_(arith.cmpi(CmpIPredicate.sgt, k_this, zero_i32)):
@@ -350,20 +371,15 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                             clear_base,
                             zero_i32,
                         )
-                        write_gated = arith.select(
+                        write = arith.select(
                             arith.cmpi(CmpIPredicate.eq, global_k,
                                        last_k_total),
                             write_base,
                             zero_i32,
                         )
-                        write = arith.select(
-                            arith.cmpi(CmpIPredicate.eq, gate, zero_i32),
-                            one_i32,
-                            write_gated,
-                        )
                         for band in range(RING_SLOTS):
                             out_buf = ctx.output[band].buf
-                            for pair in iron_range_(object_count // 2):
+                            for pair in iron_range_(object_pairs):
                                 p2 = arith.muli(
                                     arith.index_cast(i32, pair), two_i32
                                 )
@@ -384,24 +400,18 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                                 split_receive.release(1)
                             with if_(
                                 arith.cmpi(
-                                    CmpIPredicate.eq,
-                                    arith.remui(object_count, two_i32),
-                                    one_i32,
+                                    CmpIPredicate.ne, object_odd, zero_i32
                                 )
                             ):
-                                last_obj = arith.subi(object_count, one_i32)
-                                first_last, live_last, words_last = (
-                                    object_params(last_obj)
-                                )
-                                split_receive.start(0, words_last)
+                                split_receive.start(0, tail_obj_words)
                                 packed = split_receive.take(0)
                                 invoke_any(packed, act_buf, band,
-                                           first_last, live_last, out_buf,
-                                           k_i, clear, write)
+                                           tail_obj_first, tail_obj_tiles,
+                                           out_buf, k_i, clear, write)
                                 split_receive.release(0)
 
         def consume_activation_blocks():
-            for pair in iron_range_(n_blocks // 2):
+            for pair in iron_range_(block_pairs):
                 b0 = arith.muli(arith.index_cast(i32, pair), two_i32)
                 slot1 = ctx.input_bcast[1]
                 slot1.cons.acquire(1)
@@ -412,29 +422,18 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                 process_block(arith.addi(b0, one_i32), slot0.buf)
                 slot0.prod.release(1)
             with if_(
-                arith.cmpi(
-                    CmpIPredicate.eq,
-                    arith.remui(n_blocks, two_i32),
-                    one_i32,
-                )
-            ):
-                last_block = arith.subi(n_blocks, one_i32)
+                arith.cmpi(CmpIPredicate.ne, block_odd, zero_i32)
+            ) as branch:
                 slot1 = ctx.input_bcast[1]
                 slot1.cons.acquire(1)
                 process_block(last_block, slot1.buf)
                 slot1.prod.release(1)
-            with if_(
-                arith.cmpi(
-                    CmpIPredicate.ne,
-                    ctx.config[CFG_PAD_OBJECTS],
-                    zero_i32,
-                )
-            ):
+            with else_(branch):
                 pad_slot = ctx.input_bcast[1]
                 pad_slot.cons.acquire(1)
                 pad_slot.prod.release(1)
 
-        active = arith.cmpi(CmpIPredicate.sgt, col_tiles, zero_i32)
+        active = arith.cmpi(CmpIPredicate.sgt, object_count, zero_i32)
         with if_(active):
             for band in range(RING_SLOTS):
                 ctx.output[band].prod.acquire(1)

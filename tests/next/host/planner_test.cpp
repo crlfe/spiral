@@ -87,8 +87,19 @@ int main() {
   check(train.config_words[object * spiral::next::cmd::kBcW + 1] == 1,
         "first wave must clear the accumulator");
   check(train.config_words[13] == 1, "wrong k tiles per object");
-  check(train.config_words[14] == waves, "wrong k object count");
+  check(train.config_words[14] == waves, "wrong block count");
   check(train.config_words[16] == waves, "wrong total k tile count");
+  check(train.config_words[2] == waves / 2, "wrong block pairs");
+  check(train.config_words[5] == waves % 2, "wrong block odd flag");
+  check(train.config_words[7] == 1, "wrong last block k");
+  check(train.config_words[8] == waves - 1, "wrong last k total");
+  check(train.config_words[4] == 7 * 144, "wrong full object words");
+  check(train.config_words[34] == 1, "wrong object count");
+  check(train.config_words[42] == 0, "wrong object pairs");
+  check(train.config_words[50] == 1, "wrong object odd flag");
+  check(train.config_words[58] == 0, "wrong tail object first tile");
+  check(train.config_words[66] == 1, "wrong tail object tiles");
+  check(train.config_words[74] == 144, "wrong tail object words");
 
   for (const auto& source : train.weights) {
     check(source.data >= weight_data.data(), "source data before tensor");

@@ -18,6 +18,22 @@ constexpr size_t kInputBytes = cmd::kBcW * 4;
 constexpr size_t kConfigBytes = cmd::kBcW * 4;
 constexpr size_t kOutputBytes = cmd::kOutW * 4;
 
+// Per-group config arrays in the broadcast config object.
+constexpr size_t kGroupFieldBases[] = {18, 26, 34, 42, 50, 58, 66, 74};
+
+void clear_group_fields(uint32_t* config, size_t groups) {
+  for (size_t base : kGroupFieldBases) {
+    for (size_t g = 0; g < groups; ++g) config[base + g] = 0;
+  }
+}
+
+void copy_group_fields(uint32_t* dst, const uint32_t* src, size_t src_group,
+                       size_t dst_group) {
+  for (size_t base : kGroupFieldBases) {
+    dst[base + dst_group] = src[base + src_group];
+  }
+}
+
 bool can_merge_sequential(const PlannedTrain& a, const PlannedTrain& b,
                           const std::vector<int>& node_counts) {
   if (cmd::kBroadcastAll) return false;
@@ -229,28 +245,18 @@ void merge_train(PlannedTrain& a, PlannedTrain& b) {
       const size_t dst = (wave * cmd::kGroups + g) * cmd::kBcW;
       std::copy_n(a.config_words.data() + src, cmd::kBcW,
                   config_words.data() + dst);
-      const uint32_t value = a.config_words[src + 18 + g];
-      const uint32_t tail = a.config_words[src + 26 + g];
-      for (size_t j = 0; j < cmd::kGroups; ++j) {
-        config_words[dst + 18 + j] = 0;
-        config_words[dst + 26 + j] = 0;
-      }
-      config_words[dst + 18 + g] = value;
-      config_words[dst + 26 + g] = tail;
+      clear_group_fields(config_words.data() + dst, cmd::kGroups);
+      copy_group_fields(config_words.data() + dst,
+                        a.config_words.data() + src, g, g);
     }
     for (size_t g = 0; g < n_b; ++g) {
       const size_t src = (wave * cmd::kGroups + g) * cmd::kBcW;
       const size_t dst = (wave * cmd::kGroups + n_a + g) * cmd::kBcW;
       std::copy_n(b.config_words.data() + src, cmd::kBcW,
                   config_words.data() + dst);
-      const uint32_t value = b.config_words[src + 18 + g];
-      const uint32_t tail = b.config_words[src + 26 + g];
-      for (size_t j = 0; j < cmd::kGroups; ++j) {
-        config_words[dst + 18 + j] = 0;
-        config_words[dst + 26 + j] = 0;
-      }
-      config_words[dst + 18 + n_a + g] = value;
-      config_words[dst + 26 + n_a + g] = tail;
+      clear_group_fields(config_words.data() + dst, cmd::kGroups);
+      copy_group_fields(config_words.data() + dst,
+                        b.config_words.data() + src, g, n_a + g);
     }
   }
   (void)config_bytes_per_wave;
@@ -436,6 +442,16 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     const size_t output_bytes =
         total_phases * static_cast<size_t>(cmd::kGroups) * group_output_bytes;
 
+    const size_t block_pairs = k_objects_per_phase / 2;
+    const uint32_t block_odd =
+        static_cast<uint32_t>(k_objects_per_phase % 2);
+    const uint32_t last_block_k = static_cast<uint32_t>(
+        k_tiles_total - (k_objects_per_phase - 1) * wave_k_tiles);
+    const uint32_t last_k_total =
+        static_cast<uint32_t>(k_tiles_total - 1);
+    const uint32_t full_object_words = static_cast<uint32_t>(
+        static_cast<size_t>(object_tiles) * node_tile_words);
+
     auto build_phases = [&](const std::vector<size_t>& phase_indices,
                             bool merged) -> PlannedTrain {
       const size_t pcount = phase_indices.size();
@@ -478,6 +494,28 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
       train.train.waves.resize(local_waves_total);
       train.train.wave_k_tiles.resize(local_waves_total);
       train.train.wave_row_bands.resize(local_waves_total);
+      auto set_group_schedule = [&](size_t base, size_t index,
+                                    int32_t col_tiles) {
+        uint32_t object_count = 0;
+        uint32_t tail_first = 0;
+        uint32_t tail_tiles = 0;
+        uint32_t tail_words = 0;
+        if (col_tiles > 0) {
+          const uint32_t ct = static_cast<uint32_t>(col_tiles);
+          const uint32_t ot = static_cast<uint32_t>(object_tiles);
+          const uint32_t tw = static_cast<uint32_t>(node_tile_words);
+          object_count = (ct + ot - 1) / ot;
+          tail_first = (object_count - 1) * ot;
+          tail_tiles = ct - tail_first;
+          tail_words = tail_tiles * tw;
+        }
+        train.config_words[base + 34 + index] = object_count;
+        train.config_words[base + 42 + index] = object_count / 2;
+        train.config_words[base + 50 + index] = object_count % 2;
+        train.config_words[base + 58 + index] = tail_first;
+        train.config_words[base + 66 + index] = tail_tiles;
+        train.config_words[base + 74 + index] = tail_words;
+      };
       for (size_t wave = 0; wave < local_waves_total; ++wave) {
         const size_t phase_index = wave;
         const size_t spec_index =
@@ -500,37 +538,41 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
           group.input = {wave * input_stream_bytes, input_stream_bytes};
           group.output = {input_bytes + output_object * group_output_bytes,
                           group_output_bytes};
-          train.config_words[object * cmd::kBcW] =
+          const size_t base = object * cmd::kBcW;
+          train.config_words[base] =
               static_cast<uint32_t>(node_format);
-          train.config_words[object * cmd::kBcW + 1] = 1;
-          train.config_words[object * cmd::kBcW + 12] = 1;
-          train.config_words[object * cmd::kBcW + 13] =
-              static_cast<uint32_t>(wave_k_tiles);
-          train.config_words[object * cmd::kBcW + 14] =
-              static_cast<uint32_t>(k_objects_per_phase);
-          train.config_words[object * cmd::kBcW + 15] = 1;
-          train.config_words[object * cmd::kBcW + 16] =
-              static_cast<uint32_t>(k_tiles_total);
-          train.config_words[object * cmd::kBcW + 17] =
-              static_cast<uint32_t>(pad_objects_per_phase);
-          train.config_words[object * cmd::kBcW + 3] =
+          train.config_words[base + 1] = 1;
+          train.config_words[base + 2] =
+              static_cast<uint32_t>(block_pairs);
+          train.config_words[base + 3] =
               static_cast<uint32_t>(object_tiles);
-          train.config_words[object * cmd::kBcW + 4] =
-              static_cast<uint32_t>(node_tile_words);
-          train.config_words[object * cmd::kBcW + 6] =
+          train.config_words[base + 4] = full_object_words;
+          train.config_words[base + 5] = block_odd;
+          train.config_words[base + 6] =
               (wave + 1 == local_waves_total) ? 1 : 0;
+          train.config_words[base + 7] = last_block_k;
+          train.config_words[base + 8] = last_k_total;
+          train.config_words[base + 12] = 1;
+          train.config_words[base + 13] =
+              static_cast<uint32_t>(wave_k_tiles);
+          train.config_words[base + 14] =
+              static_cast<uint32_t>(k_objects_per_phase);
+          train.config_words[base + 16] =
+              static_cast<uint32_t>(k_tiles_total);
           if (cmd::kBroadcastAll) {
             for (size_t j = 0; j < active.size(); ++j) {
-              train.config_words[object * cmd::kBcW + 18 + j] =
+              train.config_words[base + 18 + j] =
                   static_cast<uint32_t>(active[j]);
-              train.config_words[object * cmd::kBcW + 26 + j] =
+              train.config_words[base + 26 + j] =
                   group_tail_words[j];
+              set_group_schedule(base, j, active[j]);
             }
           } else {
-            train.config_words[object * cmd::kBcW + 18 + g] =
+            train.config_words[base + 18 + g] =
                 static_cast<uint32_t>(active[g]);
-            train.config_words[object * cmd::kBcW + 26 + g] =
+            train.config_words[base + 26 + g] =
                 group_tail_words[g];
+            set_group_schedule(base, g, active[g]);
           }
           (void)spec;
         }
