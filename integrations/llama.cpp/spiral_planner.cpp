@@ -188,10 +188,13 @@ void merge_train(PlannedTrain& a, PlannedTrain& b) {
       std::copy_n(a.config_words.data() + src, cmd::kBcW,
                   config_words.data() + dst);
       const uint32_t value = a.config_words[src + 18 + g];
+      const uint32_t tail = a.config_words[src + 26 + g];
       for (size_t j = 0; j < cmd::kGroups; ++j) {
         config_words[dst + 18 + j] = 0;
+        config_words[dst + 26 + j] = 0;
       }
       config_words[dst + 18 + g] = value;
+      config_words[dst + 26 + g] = tail;
     }
     for (size_t g = 0; g < n_b; ++g) {
       const size_t src = (wave * cmd::kGroups + g) * cmd::kBcW;
@@ -199,10 +202,13 @@ void merge_train(PlannedTrain& a, PlannedTrain& b) {
       std::copy_n(b.config_words.data() + src, cmd::kBcW,
                   config_words.data() + dst);
       const uint32_t value = b.config_words[src + 18 + g];
+      const uint32_t tail = b.config_words[src + 26 + g];
       for (size_t j = 0; j < cmd::kGroups; ++j) {
         config_words[dst + 18 + j] = 0;
+        config_words[dst + 26 + j] = 0;
       }
       config_words[dst + 18 + n_a + g] = value;
+      config_words[dst + 26 + n_a + g] = tail;
     }
   }
   (void)config_bytes_per_wave;
@@ -403,6 +409,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
           pcount * static_cast<size_t>(row_band_phases);
       const size_t local_waves_total = local_phases;
       train.train.weights.resize(cmd::kGroups);
+      std::vector<uint32_t> group_tail_words(active.size(), 0);
       size_t weight_offset = 0;
       for (size_t g = 0; g < active.size(); ++g) {
         if (active[g] == 0) continue;
@@ -416,6 +423,11 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
             (bytes_per_compute + slot_bytes - 1) / slot_bytes;
         const size_t group_bytes =
             static_cast<size_t>(cmd::kComputes) * slots * slot_bytes;
+        const size_t total_words =
+            slots * static_cast<size_t>(cmd::kSpW);
+        const size_t used_words = bytes_per_compute / 4;
+        group_tail_words[g] =
+            static_cast<uint32_t>(total_words - used_words);
         train.train.weights[g] = {weight_offset, group_bytes};
         weight_offset += group_bytes;
       }
@@ -463,14 +475,20 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
               static_cast<uint32_t>(object_tiles);
           train.config_words[object * cmd::kBcW + 4] =
               static_cast<uint32_t>(node_tile_words);
+          train.config_words[object * cmd::kBcW + 6] =
+              (wave + 1 == local_waves_total) ? 1 : 0;
           if (cmd::kBroadcastAll) {
             for (size_t j = 0; j < active.size(); ++j) {
               train.config_words[object * cmd::kBcW + 18 + j] =
                   static_cast<uint32_t>(active[j]);
+              train.config_words[object * cmd::kBcW + 26 + j] =
+                  group_tail_words[j];
             }
           } else {
             train.config_words[object * cmd::kBcW + 18 + g] =
                 static_cast<uint32_t>(active[g]);
+            train.config_words[object * cmd::kBcW + 26 + g] =
+                group_tail_words[g];
           }
           (void)spec;
         }

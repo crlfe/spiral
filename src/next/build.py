@@ -202,6 +202,8 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
   dst[2] = src[18 + group];
   dst[3] = src[3];
   dst[4] = src[4];
+  dst[5] = src[26 + group];
+  dst[6] = src[6];
   dst[12] = src[12];
   dst[13] = src[13];
   dst[14] = src[14];
@@ -446,6 +448,12 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                     ctx.output[band].prod.acquire(1)
             consume_activation_blocks()
             with if_(active):
+                with if_(arith.cmpi(CmpIPredicate.ne, ctx.config[6], zero_i32)):
+                    tail_words = ctx.config[5]
+                    with if_(arith.cmpi(CmpIPredicate.sgt, tail_words, zero_i32)):
+                        split_receive.start(0, tail_words)
+                        tail_packed = split_receive.take(0)
+                        split_receive.release(0)
                 for band in range(bands):
                     ctx.output[band].cons.release(1)
 
