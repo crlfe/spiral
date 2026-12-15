@@ -16,7 +16,7 @@ def main() -> int:
     subprocess.run([
         sys.executable, str(ROOT / "src" / "next" / "build.py"),
         "--out", str(template), "--groups", "8", "--computes", "4",
-        "--bands", "2", "--max-col-tiles", "2", "--format", "q4_0",
+        "--max-col-tiles", "2", "--format", "q4_0",
     ], check=True)
     xclbin = (template / "xclbin.txt").read_text().strip()
     exe = BUILD / "spiral_next_smoke"

@@ -25,8 +25,6 @@ def main() -> int:
             "8",
             "--computes",
             "4",
-            "--bands",
-            "2",
             "--max-col-tiles",
             "8",
             "--broadcast-all",

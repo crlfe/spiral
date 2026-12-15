@@ -10,12 +10,16 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
+NPU_NEXT = ROOT / "src" / "next" / "npu"
 QUANTS_TESTS = ROOT / "src" / "quants" / "tests"
+if str(NPU_NEXT) not in sys.path:
+    sys.path.insert(0, str(NPU_NEXT))
 if str(QUANTS_TESTS) not in sys.path:
     sys.path.insert(0, str(QUANTS_TESTS))
 
 import common  # noqa: E402
 import mmul  # noqa: E402
+from design import RING_SLOTS  # noqa: E402
 
 
 def main(argv=None) -> int:
@@ -25,7 +29,6 @@ def main(argv=None) -> int:
     parser.add_argument("--waves", type=int, default=1)
     parser.add_argument("--groups", type=int, default=1)
     parser.add_argument("--computes", type=int, default=1)
-    parser.add_argument("--bands", type=int, default=2)
     args = parser.parse_args(argv)
 
     args.out.mkdir(parents=True, exist_ok=True)
@@ -43,9 +46,9 @@ def main(argv=None) -> int:
     (args.out / "inputs.bin").write_bytes(inputs_bits.tobytes())
     cols_tiles = 16 // 8
     for group in range(args.groups):
-        for band in range(args.bands):
+        for band in range(RING_SLOTS):
             for compute in range(args.computes):
-                seed = 1 + ((group * args.bands + band) * args.computes + compute)
+                seed = 1 + ((group * RING_SLOTS + band) * args.computes + compute)
                 case = common.prepare_case(fmt, args.format, seed, source_rows, 16)
                 weights = (
                     case.expected_weights.reshape(cols_tiles, source_rows, 8)

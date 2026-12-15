@@ -27,10 +27,7 @@ from pinned import PinnedShimStream, make_pinned_routing
 
 WORD_BYTES = 4
 
-# Double buffer (or ping-pong buffer, if you prefer) all the transfers. This
-# lets the DMA transfers easily overlap with processing. Experiments with
-# deeper rings have not shown meaningful performance improvements, and tend to
-# hit hardware limits on the number of DMA buffer descriptors.
+# Fixed two-slot rings so DMA transfers overlap with processing.
 RING_SLOTS = 2
 
 # Packet IDs for the pinned broadcast routes.
@@ -84,7 +81,6 @@ class _ComputeTileRings(NamedTuple):
 class DesignConfig:
     groups: int = 8
     computes_per_group: int = 4
-    ring_slots: int = RING_SLOTS
 
     input_bcast_bytes: int = 1 * 1024
     input_split_bytes: int = 4 * 1024
@@ -100,9 +96,6 @@ class DesignConfig:
             raise ValueError(
                 f"computes_per_group={self.computes_per_group} must be positive"
             )
-        if self.ring_slots < 1:
-            raise ValueError(f"ring_slots={self.ring_slots} must be positive")
-
         for name in (
             "input_bcast_bytes",
             "input_split_bytes",
@@ -416,13 +409,13 @@ def _make_mt_rings(name: str, tile: Tile, config: DesignConfig) -> _MemTileRings
         input_split=_make_ring(
             f"{name}_input_split",
             tile,
-            config.ring_slots * config.computes_per_group,
+            RING_SLOTS * config.computes_per_group,
             config.input_split_words,
         ),
         output=_make_ring(
             f"{name}_output",
             tile,
-            config.ring_slots * config.computes_per_group,
+            RING_SLOTS * config.computes_per_group,
             config.output_words,
         ),
     )
@@ -434,7 +427,7 @@ def _make_ct_rings(name: str, tile: Tile, config: DesignConfig) -> _ComputeTileR
             f"{name}_input_bcast", tile, RING_SLOTS, config.input_bcast_words
         ),
         output=_make_ring(
-            f"{name}_output", tile, config.ring_slots, config.output_words
+            f"{name}_output", tile, RING_SLOTS, config.output_words
         ),
     )
 

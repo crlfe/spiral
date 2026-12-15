@@ -44,6 +44,7 @@ from command import (  # noqa: E402
     write_header,
 )
 from design import (  # noqa: E402
+    RING_SLOTS,
     ComputeContext,
     ControlContext,
     Design,
@@ -149,15 +150,12 @@ JIT_FILES = tuple(
 def make_layout(
     groups: int,
     computes: int,
-    bands: int,
     max_col_tiles: int,
     format: str,
     wave_rows: int,
 ):
     """Return the format spec, design config, and resolved wave rows."""
     spec = FORMATS[format]
-    if bands < 2 or bands % 2 != 0:
-        raise ValueError("bands must be an even number >= 2")
     wave_rows = wave_rows or spec["wave_rows"]
     if wave_rows % spec["wave_rows"] != 0:
         raise ValueError(
@@ -166,10 +164,9 @@ def make_layout(
     config = DesignConfig(
         groups=groups,
         computes_per_group=computes,
-        ring_slots=bands,
         input_bcast_bytes=wave_rows * 8,
         output_bytes=max_col_tiles * 128,
-        accum_bytes=bands * max_col_tiles * 256,
+        accum_bytes=RING_SLOTS * max_col_tiles * 256,
         config_bytes=CONFIG_LEN * 4,
     )
     return spec, config, wave_rows
@@ -178,7 +175,6 @@ def make_layout(
 def build(
     groups: int,
     computes: int,
-    bands: int,
     max_col_tiles: int,
     format: str,
     broadcast_all: bool = False,
@@ -186,13 +182,13 @@ def build(
     early_return: bool = False,
 ):
     spec, config, _ = make_layout(
-        groups, computes, bands, max_col_tiles, format, wave_rows
+        groups, computes, max_col_tiles, format, wave_rows
     )
     bc_w = config.input_bcast_words
     sp_w = config.input_split_words
     out_w = config.output_words
-    split_words = groups * MAX_WAVES * bands * max_col_tiles * computes * sp_w
-    buf_words = groups * MAX_WAVES * bands * computes * out_w
+    split_words = groups * MAX_WAVES * RING_SLOTS * max_col_tiles * computes * sp_w
+    buf_words = groups * MAX_WAVES * RING_SLOTS * computes * out_w
     config_words = groups * MAX_WAVES * bc_w
 
     design = Design(config)
@@ -207,7 +203,7 @@ def build(
                 np.ndarray[(sp_w,), np.dtype[np.int32]],
                 np.ndarray[(bc_w,), np.dtype[np.int32]],
                 np.ndarray[(CONFIG_LEN,), np.dtype[np.int32]],
-                np.ndarray[(bands * max_col_tiles * 64,), np.dtype[np.float32]],
+                np.ndarray[(RING_SLOTS * max_col_tiles * 64,), np.dtype[np.float32]],
                 np.int32,
                 np.int32,
                 np.int32,
@@ -365,7 +361,7 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                             one_i32,
                             write_gated,
                         )
-                        for band in range(bands):
+                        for band in range(RING_SLOTS):
                             out_buf = ctx.output[band].buf
                             for pair in iron_range_(object_count // 2):
                                 p2 = arith.muli(
@@ -440,7 +436,7 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
 
         active = arith.cmpi(CmpIPredicate.sgt, col_tiles, zero_i32)
         with if_(active):
-            for band in range(bands):
+            for band in range(RING_SLOTS):
                 ctx.output[band].prod.acquire(1)
         consume_activation_blocks()
         with if_(active):
@@ -456,7 +452,7 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                     split_receive.start(0, tail_words)
                     tail_packed = split_receive.take(0)
                     split_receive.release(0)
-            for band in range(bands):
+            for band in range(RING_SLOTS):
                 ctx.output[band].cons.release(1)
 
     def control(ctx: ControlContext, buf, split, config):
@@ -479,7 +475,7 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                 wait=True,
             )
 
-        split_stride = bands * max_col_tiles * computes * sp_w
+        split_stride = RING_SLOTS * max_col_tiles * computes * sp_w
         split_task = iron.TaskGroup()
         for g in range(groups):
             fill(
@@ -496,7 +492,7 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
             fill(ctx.broadcast_all, config, config_words, 0, bc_w, task)
             fill(ctx.broadcast_all, buf, buf_words, 0, bc_w, task)
 
-        out_stride = bands * computes * out_w
+        out_stride = RING_SLOTS * computes * out_w
         for g in range(groups):
             if not broadcast_all:
                 fill(
@@ -546,7 +542,6 @@ def train_tile(
     *,
     groups: iron.CompileTime[int] = 8,
     computes: iron.CompileTime[int] = 4,
-    bands: iron.CompileTime[int] = 2,
     max_col_tiles: iron.CompileTime[int] = 1,
     format: iron.CompileTime[str] = "q4_0",
     broadcast_all: iron.CompileTime[int] = 0,
@@ -554,7 +549,7 @@ def train_tile(
     early_return: iron.CompileTime[int] = 0,
 ):
     return build(
-        groups, computes, bands, max_col_tiles, format,
+        groups, computes, max_col_tiles, format,
         bool(broadcast_all), wave_rows, bool(early_return)
     )
 
@@ -563,7 +558,6 @@ def emit(
     out: Path,
     groups: int,
     computes: int,
-    bands: int,
     max_col_tiles: int,
     format: str,
     broadcast_all: bool = False,
@@ -571,17 +565,17 @@ def emit(
     early_return: bool = False,
 ) -> None:
     spec, config, wave_rows = make_layout(
-        groups, computes, bands, max_col_tiles, format, wave_rows
+        groups, computes, max_col_tiles, format, wave_rows
     )
     spec_obj = train_tile.specialize(
-        groups=groups, computes=computes, bands=bands,
+        groups=groups, computes=computes,
         max_col_tiles=max_col_tiles,
         format=format, broadcast_all=int(broadcast_all),
         wave_rows=wave_rows, early_return=int(early_return)
     )
     xclbin, _ = spec_obj.compile()
     words = train_tile.instructions(
-        groups=groups, computes=computes, bands=bands,
+        groups=groups, computes=computes,
         max_col_tiles=max_col_tiles,
         format=format, broadcast_all=int(broadcast_all),
         wave_rows=wave_rows, early_return=int(early_return)
@@ -604,7 +598,7 @@ def emit(
         "layout": {
             "groups": groups,
             "computes": computes,
-            "ring_slots": bands,
+            "ring_slots": RING_SLOTS,
             "col_tiles": max_col_tiles,
             "format_code": spec["code"],
             "tile_rows": spec["tile_rows"],
@@ -617,14 +611,14 @@ def emit(
             "buf_words": (
                 groups
                 * MAX_WAVES
-                * bands
+                * RING_SLOTS
                 * computes
                 * config.output_words
             ),
             "split_words": (
                 groups
                 * MAX_WAVES
-                * bands
+                * RING_SLOTS
                 * max_col_tiles
                 * computes
                 * config.input_split_words
@@ -659,16 +653,14 @@ def main(argv=None) -> int:
     )
     parser.add_argument("--groups", type=int, default=8)
     parser.add_argument("--computes", type=int, default=4)
-    parser.add_argument("--bands", type=int, default=2)
     parser.add_argument("--max-col-tiles", type=int, default=1)
     parser.add_argument("--broadcast-all", action="store_true")
     parser.add_argument("--wave-rows", type=int, default=0)
     parser.add_argument("--early-return", action="store_true")
     parser.add_argument("--format", choices=sorted(FORMATS), default="q4_0")
     args = parser.parse_args(argv)
-    emit(args.out, args.groups, args.computes, args.bands,
-         args.max_col_tiles, args.format,
-         args.broadcast_all, args.wave_rows, args.early_return)
+    emit(args.out, args.groups, args.computes, args.max_col_tiles,
+         args.format, args.broadcast_all, args.wave_rows, args.early_return)
     return 0
 
 

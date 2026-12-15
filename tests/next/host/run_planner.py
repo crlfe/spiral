@@ -24,8 +24,6 @@ def main() -> int:
             "8",
             "--computes",
             "4",
-            "--bands",
-            "2",
             "--format",
             "q4_0",
         ],

@@ -13,16 +13,16 @@ BUILD = HERE / "build"
 
 
 CASES = (
-    ("q4_0", 2, 1, 1, 1, 0, 4),
-    ("q4_0", 2, 8, 4, 3, 1, 2),
-    ("q4_0", 2, 8, 4, 24, 4, 2),
-    ("q6_k", 14, 1, 1, 1, 0, 4),
-    ("q6_k", 14, 8, 4, 3, 1, 2),
+    ("q4_0", 2, 1, 1, 1, 0),
+    ("q4_0", 2, 8, 4, 3, 1),
+    ("q4_0", 2, 8, 4, 24, 4),
+    ("q6_k", 14, 1, 1, 1, 0),
+    ("q6_k", 14, 8, 4, 3, 1),
 )
 
 
 def main() -> int:
-    for name, format_code, groups, computes, waves, idle, bands in CASES:
+    for name, format_code, groups, computes, waves, idle in CASES:
         case = BUILD / f"case_{name}"
         subprocess.run(
             [
@@ -37,12 +37,10 @@ def main() -> int:
                 str(groups),
                 "--computes",
                 str(computes),
-                "--bands",
-                str(bands),
             ],
             check=True,
         )
-        build = BUILD / f"{name}_{groups}x{computes}_w{waves}_b{bands}"
+        build = BUILD / f"{name}_{groups}x{computes}_w{waves}"
         subprocess.run(
             [
                 sys.executable,
@@ -53,8 +51,6 @@ def main() -> int:
                 str(groups),
                 "--computes",
                 str(computes),
-                "--bands",
-                str(bands),
                 "--computes",
                 str(computes),
                 "--max-col-tiles",
