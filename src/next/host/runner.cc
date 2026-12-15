@@ -51,6 +51,26 @@ void check_bytes_for_bd(const Span& span, const char* what) {
   }
 }
 
+std::vector<Span> merge_ranges(std::vector<Span> spans) {
+  spans.erase(std::remove_if(spans.begin(), spans.end(),
+                             [](const Span& span) { return span.bytes == 0; }),
+              spans.end());
+  std::sort(spans.begin(), spans.end(),
+            [](const Span& a, const Span& b) { return a.offset < b.offset; });
+  std::vector<Span> merged;
+  for (const Span& span : spans) {
+    if (!merged.empty() &&
+        span.offset <= merged.back().offset + merged.back().bytes) {
+      const size_t end = std::max(merged.back().offset + merged.back().bytes,
+                                  span.offset + span.bytes);
+      merged.back().bytes = end - merged.back().offset;
+    } else {
+      merged.push_back(span);
+    }
+  }
+  return merged;
+}
+
 const Group& group_at(const Wave& wave, int g) {
   if (g < 0 || static_cast<size_t>(g) >= wave.groups.size()) {
     throw std::runtime_error("group index outside wave");
@@ -73,6 +93,7 @@ struct TrainTicket::Impl {
   std::function<void()> release;
   void* io_data = nullptr;
   std::vector<Span> outputs;
+  std::vector<Span> output_ranges;
   TrainTimings timings;
   Clock::time_point start;
   bool done = false;
@@ -505,6 +526,7 @@ TrainTicket Runner::submit(const Train& train, const TrainWeights& weights,
 
   size_t io_end = 0;
   size_t config_end = 0;
+  std::vector<Span> input_spans;
   for (size_t g = 0; g < train.weights.size(); ++g) {
     const Span& span = train.weights[g];
     if (span.offset + span.bytes > weights.impl_->bytes) {
@@ -529,6 +551,7 @@ TrainTicket Runner::submit(const Train& train, const TrainWeights& weights,
       config_end = std::max(config_end, config_end_g);
       io_end = std::max(io_end, input_end);
       io_end = std::max(io_end, output_end);
+      if (group.input.bytes) input_spans.push_back(group.input);
     }
   }
   if (config_end == 0) {
@@ -542,11 +565,21 @@ TrainTicket Runner::submit(const Train& train, const TrainWeights& weights,
   const size_t slot_index = impl_->acquire_slot(
       io_end, config_end, command.size() * 4);
   Runner::Impl::BufferSlot& slot = impl_->slot(slot_index);
+  const std::vector<Span> input_ranges = merge_ranges(input_spans);
   const auto upload_start = Clock::now();
-  std::memset(slot.io->map<void*>(), 0, io_end);
-  std::memcpy(slot.io->map<void*>(), buffers.io,
-              std::min(buffers.io_bytes, io_end));
-  slot.io->sync(XCL_BO_SYNC_BO_TO_DEVICE);
+  auto* io_mapped = slot.io->map<uint8_t*>();
+  for (const Span& range : input_ranges) {
+    const size_t end = std::min(range.offset + range.bytes, buffers.io_bytes);
+    if (end > range.offset) {
+      std::memcpy(io_mapped + range.offset,
+                  static_cast<const uint8_t*>(buffers.io) + range.offset,
+                  end - range.offset);
+    }
+    if (end < range.offset + range.bytes) {
+      std::memset(io_mapped + end, 0, range.offset + range.bytes - end);
+    }
+    slot.io->sync(XCL_BO_SYNC_BO_TO_DEVICE, range.bytes, range.offset);
+  }
 
   std::memset(slot.config->map<void*>(), 0, config_end);
   std::memcpy(slot.config->map<void*>(), buffers.configs,
@@ -586,6 +619,7 @@ TrainTicket Runner::submit(const Train& train, const TrainWeights& weights,
       }
     }
   }
+  ticket_impl->output_ranges = merge_ranges(ticket_impl->outputs);
   TrainTicket ticket;
   ticket.impl_ = std::move(ticket_impl);
   return ticket;
@@ -601,7 +635,10 @@ void Runner::wait(TrainTicket& ticket) {
   ticket.impl_->timings.wait_us = elapsed_us(wait_start);
 
   const auto sync_start = Clock::now();
-  ticket.impl_->io_bo->sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+  for (const Span& range : ticket.impl_->output_ranges) {
+    ticket.impl_->io_bo->sync(XCL_BO_SYNC_BO_FROM_DEVICE,
+                              range.bytes, range.offset);
+  }
   auto* mapped = ticket.impl_->io_bo->map<const uint8_t*>();
   if (ticket.impl_->io_data) {
     for (const Span& span : ticket.impl_->outputs) {
