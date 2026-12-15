@@ -90,7 +90,6 @@ int main() {
   check(train.config_words[7] == waves, "wrong block count");
   check(train.config_words[12] == waves, "wrong total k tile count");
   check(train.config_words[8] == waves / 2, "wrong block pairs");
-  check(train.config_words[9] == waves % 2, "wrong block odd flag");
   check(train.config_words[10] == 1, "wrong last block k");
   check(train.config_words[11] == waves - 1, "wrong last k total");
   check(train.config_words[5] == 7 * 144, "wrong full object words");

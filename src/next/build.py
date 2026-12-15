@@ -67,7 +67,6 @@ SRC_FULL_OBJECT_WORDS = 5
 SRC_K_PER_OBJECT = 6
 SRC_BLOCK_COUNT = 7
 SRC_BLOCK_PAIRS = 8
-SRC_BLOCK_ODD = 9
 SRC_LAST_BLOCK_K = 10
 SRC_LAST_K_TOTAL = 11
 SRC_K_TOTAL = 12
@@ -91,7 +90,6 @@ CFG_FULL_OBJECT_WORDS = 5
 CFG_K_PER_OBJECT = 6
 CFG_BLOCK_COUNT = 7
 CFG_BLOCK_PAIRS = 8
-CFG_BLOCK_ODD = 9
 CFG_LAST_BLOCK_K = 10
 CFG_LAST_K_TOTAL = 11
 CFG_OBJECT_COUNT = 16
@@ -325,7 +323,6 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
         k_per_obj = ctx.config[CFG_K_PER_OBJECT]
         block_count = ctx.config[CFG_BLOCK_COUNT]
         block_pairs = ctx.config[CFG_BLOCK_PAIRS]
-        block_odd = ctx.config[CFG_BLOCK_ODD]
         last_block_k = ctx.config[CFG_LAST_BLOCK_K]
         last_k_total = ctx.config[CFG_LAST_K_TOTAL]
         object_count = ctx.config[CFG_OBJECT_COUNT]
@@ -348,10 +345,15 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
 
         def process_block(block_i, act_buf):
             k_start = arith.muli(block_i, k_per_obj)
-            k_this = arith.select(
+            last_this = arith.select(
                 arith.cmpi(CmpIPredicate.eq, block_i, last_block),
                 last_block_k,
                 k_per_obj,
+            )
+            k_this = arith.select(
+                arith.cmpi(CmpIPredicate.slt, block_i, block_count),
+                last_this,
+                zero_i32,
             )
             with if_(arith.cmpi(CmpIPredicate.sgt, k_this, zero_i32)):
                 with if_(arith.cmpi(CmpIPredicate.sgt, object_count, zero_i32)):
@@ -413,17 +415,10 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                 slot0.cons.acquire(1)
                 process_block(arith.addi(b0, one_i32), slot0.buf)
                 slot0.prod.release(1)
-            with if_(
-                arith.cmpi(CmpIPredicate.ne, block_odd, zero_i32)
-            ) as branch:
-                slot1 = ctx.input_bcast[1]
-                slot1.cons.acquire(1)
-                process_block(last_block, slot1.buf)
-                slot1.prod.release(1)
-            with else_(branch):
-                pad_slot = ctx.input_bcast[1]
-                pad_slot.cons.acquire(1)
-                pad_slot.prod.release(1)
+            # The stream closes with one pad slot in slot 1.
+            pad_slot = ctx.input_bcast[1]
+            pad_slot.cons.acquire(1)
+            pad_slot.prod.release(1)
 
         active = arith.cmpi(CmpIPredicate.sgt, object_count, zero_i32)
         with if_(active):

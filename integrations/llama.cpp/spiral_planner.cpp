@@ -432,19 +432,16 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     const size_t k_objects_per_phase =
         (k_tiles_total + wave_k_tiles - 1) / wave_k_tiles;
     const size_t total_waves = total_phases;
-    const size_t pad_objects_per_phase =
-        (k_objects_per_phase % 2 == 0) ? 1 : 0;
-    const size_t input_stream_bytes =
-        (k_objects_per_phase + pad_objects_per_phase) * kInputBytes;
+    const size_t padded_blocks =
+        k_objects_per_phase + (k_objects_per_phase % 2);
+    const size_t input_stream_bytes = (padded_blocks + 1) * kInputBytes;
     const size_t input_bytes = total_waves * input_stream_bytes;
     const size_t group_output_bytes =
         cmd::kRingSlots * cmd::kComputes * kOutputBytes;
     const size_t output_bytes =
         total_phases * static_cast<size_t>(cmd::kGroups) * group_output_bytes;
 
-    const size_t block_pairs = k_objects_per_phase / 2;
-    const uint32_t block_odd =
-        static_cast<uint32_t>(k_objects_per_phase % 2);
+    const size_t block_pairs = padded_blocks / 2;
     const uint32_t last_block_k = static_cast<uint32_t>(
         k_tiles_total - (k_objects_per_phase - 1) * wave_k_tiles);
     const uint32_t last_k_total =
@@ -554,7 +551,6 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
               static_cast<uint32_t>(k_objects_per_phase);
           train.config_words[base + 8] =
               static_cast<uint32_t>(block_pairs);
-          train.config_words[base + 9] = block_odd;
           train.config_words[base + 10] = last_block_k;
           train.config_words[base + 11] = last_k_total;
           train.config_words[base + 12] =

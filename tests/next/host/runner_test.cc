@@ -53,7 +53,8 @@ int check_outputs(const std::vector<uint32_t>& io, size_t waves,
   constexpr size_t kRingSlots = spiral::next::cmd::kRingSlots;
   constexpr size_t kBcW = spiral::next::cmd::kBcW;
   constexpr size_t kOutW = spiral::next::cmd::kOutW;
-  const size_t input_words = waves * kGroups * kBcW;
+  constexpr size_t kInputObjects = 3;
+  const size_t input_words = waves * kGroups * kInputObjects * kBcW;
   const auto* bits = reinterpret_cast<const uint16_t*>(io.data());
   const size_t wave = waves - 1;
   const bool long_reduction = waves > 3;
@@ -171,17 +172,19 @@ int main(int argc, char** argv) {
             : spiral::next::Span{};
   }
   train.waves.resize(waves);
-  const size_t input_words = waves * kGroups * kBcW;
+  constexpr size_t kInputObjects = 3;
+  const size_t input_words = waves * kGroups * kInputObjects * kBcW;
   const size_t output_words =
       waves * kGroups * spiral::next::cmd::kRingSlots * kComputes * kOutW;
   for (size_t wave = 0; wave < waves; ++wave) {
     train.waves[wave].groups.resize(kGroups);
     for (size_t group = 0; group < kGroups; ++group) {
       const size_t seed = wave * kGroups + group;
+      const size_t input_seed = seed * kInputObjects;
       Group& dst = train.waves[wave].groups[group];
       if (group >= kGroups - idle_groups) continue;
       dst.config = {seed * kBcW * 4, kBcW * 4};
-      dst.input = {seed * kBcW * 4, kBcW * 4};
+      dst.input = {input_seed * kBcW * 4, kInputObjects * kBcW * 4};
       dst.output = {
           (input_words + seed * spiral::next::cmd::kRingSlots * kComputes *
                              kOutW) * 4,
@@ -202,8 +205,7 @@ int main(int argc, char** argv) {
       cfg[5] = static_cast<uint32_t>(object_tiles * tile_words);
       cfg[6] = 1;
       cfg[7] = 1;
-      cfg[8] = 0;
-      cfg[9] = 1;
+      cfg[8] = 1;
       cfg[10] = 1;
       cfg[11] = 0;
       cfg[12] = 1;
@@ -233,7 +235,7 @@ int main(int argc, char** argv) {
                               wave * k_step_rows, k_step_rows,
                               packed_step.data());
     for (size_t group = 0; group < kGroups - idle_groups; ++group) {
-      const size_t seed = wave * kGroups + group;
+      const size_t seed = (wave * kGroups + group) * kInputObjects;
       std::memcpy(io_bytes + seed * input_object_bytes, packed_step.data(),
                   input_object_bytes);
     }
