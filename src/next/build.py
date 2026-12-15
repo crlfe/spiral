@@ -73,7 +73,9 @@ CFG_GROUP_TAIL_WORDS = 26
 
 Q4_0_TILE_SOURCE = NPU_DIR / "q4_0_tile.aie.cc"
 Q6_K_TILE_SOURCE = NPU_DIR / "q6_k_tile.aie.cc"
+TILE_COMMON_HEADER = NPU_DIR / "tile_common.aie.h"
 Q4_0_HEADERS = (
+    TILE_COMMON_HEADER,
     SRC_ROOT / "quants/q4_0/layout.h",
     SRC_ROOT / "quants/q4_0/unpack.aie.h",
     SRC_ROOT / "quants/q4_0/mmul.aie.h",
@@ -82,6 +84,7 @@ Q4_0_HEADERS = (
     SRC_ROOT / "quants/common/tile.h",
 )
 Q6_K_HEADERS = (
+    TILE_COMMON_HEADER,
     SRC_ROOT / "quants/q6_k/layout.h",
     SRC_ROOT / "quants/q6_k/unpack.aie.h",
     SRC_ROOT / "quants/q6_k/mmul.aie.h",

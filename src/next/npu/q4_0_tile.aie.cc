@@ -9,14 +9,16 @@
 
 #include <aie_api/aie.hpp>
 
+#include "next/npu/tile_common.aie.h"
 #include "quants/q4_0/mmul.aie.h"
 
 namespace {
 
+using spiral::next::tile::kOutputsElems;
+using spiral::next::tile::kTileCols;
+
 constexpr int32_t kFormatQ4_0 = 2;
 constexpr int kTileRows = 64;
-constexpr int kTileCols = 16;
-constexpr int kOutputsElems = 4 * kTileCols;
 constexpr int kPackedTileBytes = 2 * spiral::quants::q4_0::kPackedRecordBytes;
 
 static_assert(kTileRows == spiral::quants::q4_0::kRecordRows);
@@ -35,28 +37,20 @@ extern "C" void q4_0_tile(const uint8_t* packed,
                           int32_t write_output,
                           bfloat16* out) {
   if (config[0] != kFormatQ4_0) return;
-#ifndef NEXT_EARLY_RETURN
-#define NEXT_EARLY_RETURN 0
-#endif
-#if NEXT_EARLY_RETURN
-  return;
-#endif
+  NEXT_TILE_EARLY_RETURN();
 
 #ifndef NEXT_GROUP_Q4
 #define NEXT_GROUP_Q4 1
 #endif
   aie::scoped_mode rounding{aie::rounding_mode::conv_even};
   const bfloat16* tile_inputs =
-      reinterpret_cast<const bfloat16*>(inputs) +
-      k_tile_index * kTileRows * 4;
+      spiral::next::tile::inputs_at(inputs, k_tile_index, kTileRows);
 #if NEXT_GROUP_Q4
   int32_t base = 0;
   while (base + 2 <= tile_count) {
     for (int32_t t = 0; t < 2; ++t) {
       float* band_accum = accum + (accum_tile_base + base + t) * kOutputsElems;
-      if (clear_accum != 0) {
-        for (int i = 0; i < kOutputsElems; ++i) band_accum[i] = 0.0f;
-      }
+      if (clear_accum != 0) spiral::next::tile::clear_outputs(band_accum);
     }
     spiral::quants::q4_0::unpack_mmul_64_grouped<2>(
         packed + base * kPackedTileBytes, kPackedTileBytes,
@@ -67,40 +61,30 @@ extern "C" void q4_0_tile(const uint8_t* packed,
         const float* band_accum =
             accum + (accum_tile_base + base + t) * kOutputsElems;
         bfloat16* tile_out = out + (out_tile_base + base + t) * kOutputsElems;
-        for (int i = 0; i < kOutputsElems; ++i) {
-          tile_out[i] = bfloat16(band_accum[i]);
-        }
+        spiral::next::tile::write_outputs(band_accum, tile_out);
       }
     }
     base += 2;
   }
   if (base < tile_count) {
     float* band_accum = accum + (accum_tile_base + base) * kOutputsElems;
-    if (clear_accum != 0) {
-      for (int i = 0; i < kOutputsElems; ++i) band_accum[i] = 0.0f;
-    }
+    if (clear_accum != 0) spiral::next::tile::clear_outputs(band_accum);
     spiral::quants::q4_0::unpack_mmul_64<kTileCols>(
         packed + base * kPackedTileBytes, tile_inputs, band_accum);
     if (write_output) {
       bfloat16* tile_out = out + (out_tile_base + base) * kOutputsElems;
-      for (int i = 0; i < kOutputsElems; ++i) {
-        tile_out[i] = bfloat16(band_accum[i]);
-      }
+      spiral::next::tile::write_outputs(band_accum, tile_out);
     }
   }
 #else
   for (int32_t t = 0; t < tile_count; ++t) {
     float* band_accum = accum + (accum_tile_base + t) * kOutputsElems;
-    if (clear_accum != 0) {
-      for (int i = 0; i < kOutputsElems; ++i) band_accum[i] = 0.0f;
-    }
+    if (clear_accum != 0) spiral::next::tile::clear_outputs(band_accum);
     spiral::quants::q4_0::unpack_mmul_64<kTileCols>(
         packed + t * kPackedTileBytes, tile_inputs, band_accum);
     if (write_output) {
       bfloat16* tile_out = out + (out_tile_base + t) * kOutputsElems;
-      for (int i = 0; i < kOutputsElems; ++i) {
-        tile_out[i] = bfloat16(band_accum[i]);
-      }
+      spiral::next::tile::write_outputs(band_accum, tile_out);
     }
   }
 #endif

@@ -9,14 +9,16 @@
 
 #include <aie_api/aie.hpp>
 
+#include "next/npu/tile_common.aie.h"
 #include "quants/q6_k/mmul.aie.h"
 
 namespace {
 
+using spiral::next::tile::kOutputsElems;
+using spiral::next::tile::kTileCols;
+
 constexpr int32_t kFormatQ6K = 14;
 constexpr int kTileRows = 256;
-constexpr int kTileCols = 16;
-constexpr int kOutputsElems = 4 * kTileCols;
 constexpr int kPackedTileBytes = spiral::quants::q6_k::kPackedTransportTileBytes;
 
 static_assert(kTileRows == spiral::quants::q6_k::kTransportTileRows);
@@ -35,31 +37,21 @@ extern "C" void q6_k_tile(const uint8_t* packed,
                           int32_t write_output,
                           bfloat16* out) {
   if (config[0] != kFormatQ6K) return;
-#ifndef NEXT_EARLY_RETURN
-#define NEXT_EARLY_RETURN 0
-#endif
-#if NEXT_EARLY_RETURN
-  return;
-#endif
+  NEXT_TILE_EARLY_RETURN();
 
   aie::scoped_mode rounding{aie::rounding_mode::conv_even};
   const bfloat16* tile_inputs =
-      reinterpret_cast<const bfloat16*>(inputs) +
-      k_tile_index * kTileRows * 4;
+      spiral::next::tile::inputs_at(inputs, k_tile_index, kTileRows);
   for (int32_t t = 0; t < tile_count; ++t) {
     float* band_accum =
         accum + (accum_tile_base + t) * kOutputsElems;
-    if (clear_accum != 0) {
-      for (int i = 0; i < kOutputsElems; ++i) band_accum[i] = 0.0f;
-    }
+    if (clear_accum != 0) spiral::next::tile::clear_outputs(band_accum);
     spiral::quants::q6_k::unpack_mmul<kTileRows, kTileCols>(
         packed + t * kPackedTileBytes,
         tile_inputs, band_accum);
     if (write_output) {
       bfloat16* tile_out = out + (out_tile_base + t) * kOutputsElems;
-      for (int i = 0; i < kOutputsElems; ++i) {
-        tile_out[i] = bfloat16(band_accum[i]);
-      }
+      spiral::next::tile::write_outputs(band_accum, tile_out);
     }
   }
 }
