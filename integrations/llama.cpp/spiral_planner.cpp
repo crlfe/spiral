@@ -132,7 +132,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
   const int32_t group_unit_cols =
       cmd::kComputes * cmd::kRingSlots * kTileCols;
   const int32_t max_col_tiles = cmd::kColTiles;
-  const int32_t min_col_tiles = (max_col_tiles == 1) ? 1 : 2;
+  const int32_t min_col_tiles = 1;
   const int64_t chunk_capacity =
       static_cast<int64_t>(cmd::kGroups) * group_unit_cols * max_col_tiles;
 
