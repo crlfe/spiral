@@ -149,6 +149,11 @@ def build(
     design = Design(config)
 
     def make_kernel(name: str, source: Path):
+        kernel_flags = []
+        if early_return:
+            kernel_flags.append("-DNEXT_EARLY_RETURN=1")
+        if name == "q4_0_tile" and format == "mixed":
+            kernel_flags.append("-DNEXT_GROUP_Q4=0")
         return iron.ExternalFunction(
             name,
             arg_types=[
@@ -167,9 +172,7 @@ def build(
             ],
             include_dirs=[str(SRC_ROOT)],
             source_file=str(source),
-            compile_flags=(
-                ["-DNEXT_EARLY_RETURN=1"] if early_return else None
-            ),
+            compile_flags=kernel_flags or None,
         )
 
     if format == "mixed":
@@ -198,6 +201,7 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
   dst[1] = src[1];
   dst[2] = src[18 + group];
   dst[3] = src[3];
+  dst[4] = src[4];
   dst[12] = src[12];
   dst[13] = src[13];
   dst[14] = src[14];
@@ -298,9 +302,15 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                 raw_n_blocks,
                 one_i32,
             )
+            raw_tile_words = ctx.config[4]
             max_obj_tiles = arith.select(
                 arith.cmpi(CmpIPredicate.sgt, raw_max_obj, zero_i32),
                 raw_max_obj,
+                one_i32,
+            )
+            tile_words = arith.select(
+                arith.cmpi(CmpIPredicate.sgt, raw_tile_words, zero_i32),
+                raw_tile_words,
                 one_i32,
             )
             object_count = arith.select(
@@ -317,16 +327,20 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
             gate = ctx.config[15]
             last_k_total = arith.subi(k_total, one_i32)
 
-            def process_object(packed, act_buf, band, object_index, out_buf,
-                               k_index, clear, write):
+            def object_params(object_index):
                 first_col_tile = arith.muli(object_index, max_obj_tiles)
                 remaining = arith.subi(col_tiles, first_col_tile)
-                tile_count = arith.select(
+                live = arith.select(
                     arith.cmpi(CmpIPredicate.slt, remaining, max_obj_tiles),
                     remaining,
                     max_obj_tiles,
                 )
-                invoke_any(packed, act_buf, band, first_col_tile, tile_count,
+                words = arith.muli(live, tile_words)
+                return first_col_tile, live, words
+
+            def process_object(packed, act_buf, band, first_col_tile, live,
+                               out_buf, k_index, clear, write):
+                invoke_any(packed, act_buf, band, first_col_tile, live,
                            out_buf, k_index, clear, write)
 
             def process_block(block_i, act_buf):
@@ -364,18 +378,20 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                                     p2 = arith.muli(
                                         arith.index_cast(i32, pair), two_i32
                                     )
-                                    split_receive.start(0, sp_w)
-                                    split_receive.start(1, sp_w)
+                                    first2, live2, words2 = object_params(p2)
+                                    p3 = arith.addi(p2, one_i32)
+                                    first3, live3, words3 = object_params(p3)
+                                    split_receive.start(0, words2)
+                                    split_receive.start(1, words3)
                                     packed0 = split_receive.take(0)
-                                    process_object(packed0, act_buf, band, p2,
-                                                   out_buf, k_i, clear, write)
+                                    process_object(packed0, act_buf, band,
+                                                   first2, live2, out_buf,
+                                                   k_i, clear, write)
                                     split_receive.release(0)
                                     packed1 = split_receive.take(1)
-                                    process_object(
-                                        packed1, act_buf, band,
-                                        arith.addi(p2, one_i32), out_buf,
-                                        k_i, clear, write,
-                                    )
+                                    process_object(packed1, act_buf, band,
+                                                   first3, live3, out_buf,
+                                                   k_i, clear, write)
                                     split_receive.release(1)
                                 with if_(
                                     arith.cmpi(
@@ -385,11 +401,14 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                                     )
                                 ):
                                     last_obj = arith.subi(object_count, one_i32)
-                                    split_receive.start(0, sp_w)
+                                    first_last, live_last, words_last = (
+                                        object_params(last_obj)
+                                    )
+                                    split_receive.start(0, words_last)
                                     packed = split_receive.take(0)
                                     process_object(packed, act_buf, band,
-                                                   last_obj, out_buf,
-                                                   k_i, clear, write)
+                                                   first_last, live_last,
+                                                   out_buf, k_i, clear, write)
                                     split_receive.release(0)
 
             def consume_activation_blocks():

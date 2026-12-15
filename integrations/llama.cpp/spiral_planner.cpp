@@ -282,6 +282,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     const int32_t node_tile_rows =
         (kFormatCode == 0) ? (node_format == 2 ? 64 : 256) : cmd::kTileRows;
     const size_t node_tile_bytes = node_format == 2 ? 576 : 3392;
+    const size_t node_tile_words = node_tile_bytes / 4;
     const int32_t object_tiles = static_cast<int32_t>(
         (static_cast<size_t>(cmd::kSpW) * 4) / node_tile_bytes);
 
@@ -405,15 +406,16 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
       size_t weight_offset = 0;
       for (size_t g = 0; g < active.size(); ++g) {
         if (active[g] == 0) continue;
-        const int32_t objects_per_band =
-            (active[g] + object_tiles - 1) / object_tiles;
-        const size_t per_phase_bytes =
+        const size_t tile_phases =
+            (merged || row_band_phases > 1) ? local_phases : 1;
+        const size_t bytes_per_compute =
             k_tiles_total * cmd::kRingSlots *
-            static_cast<size_t>(objects_per_band) *
-            cmd::kComputes * cmd::kSpW * 4;
+            static_cast<size_t>(active[g]) * node_tile_bytes * tile_phases;
+        const size_t slot_bytes = static_cast<size_t>(cmd::kSpW) * 4;
+        const size_t slots =
+            (bytes_per_compute + slot_bytes - 1) / slot_bytes;
         const size_t group_bytes =
-            per_phase_bytes *
-            ((merged || row_band_phases > 1) ? local_phases : 1);
+            static_cast<size_t>(cmd::kComputes) * slots * slot_bytes;
         train.train.weights[g] = {weight_offset, group_bytes};
         weight_offset += group_bytes;
       }
@@ -459,6 +461,8 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
               static_cast<uint32_t>(pad_objects_per_phase);
           train.config_words[object * cmd::kBcW + 3] =
               static_cast<uint32_t>(object_tiles);
+          train.config_words[object * cmd::kBcW + 4] =
+              static_cast<uint32_t>(node_tile_words);
           if (cmd::kBroadcastAll) {
             for (size_t j = 0; j < active.size(); ++j) {
               train.config_words[object * cmd::kBcW + 18 + j] =
