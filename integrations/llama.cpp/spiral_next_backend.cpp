@@ -754,6 +754,28 @@ ComputeStatus compute(Cache& cache, ggml_cgraph* cgraph, ggml_backend* cpu) {
         continue;
       }
       if (!flush_cpu(i)) return ComputeStatus::failed;
+      const bool verbose_profile =
+          std::getenv("SPIRAL_NEXT_PROFILE_VERBOSE") != nullptr;
+      if (verbose_profile) {
+        const Entry& entry = plan->entries[entry_at];
+        const Chunk* first_chunk =
+            entry.chunks.empty() ? nullptr : &entry.chunks[0];
+        std::fprintf(
+            stderr,
+            "SPIRAL_PROFILE START call=%d node=%d name=%s chunks=%zu waves=%zu",
+            call_id, i, node->name ? node->name : "", entry.chunks.size(),
+            first_chunk ? first_chunk->planned.train.waves.size() : 0);
+        if (first_chunk && !first_chunk->planned.config_words.empty()) {
+          const uint32_t* cw = first_chunk->planned.config_words.data();
+          std::fprintf(
+              stderr,
+              " cfg0=%u cfg1=%u cfg3=%u cfg12=%u cfg13=%u cfg14=%u cfg15=%u cfg16=%u cfg17=%u sched=%u,%u,%u,%u,%u,%u,%u,%u",
+              cw[0], cw[1], cw[3], cw[12], cw[13], cw[14], cw[15], cw[16],
+              cw[17], cw[18], cw[19], cw[20], cw[21], cw[22], cw[23], cw[24],
+              cw[25]);
+        }
+        std::fprintf(stderr, "\n");
+      }
       const double entry_start = profile ? profile_us() : 0.0;
       if (profile) profile_tickets = ProfileTicketAccum{};
       const bool entry_ok =

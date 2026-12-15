@@ -388,37 +388,43 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                                                    k_i, clear, write)
                                     split_receive.release(0)
 
-            for band in range(bands):
-                ctx.output[band].prod.acquire(1)
-            with if_(arith.cmpi(CmpIPredicate.sgt, n_blocks, zero_i32)):
-                for pair in iron_range_(n_blocks // 2):
-                    b0 = arith.muli(arith.index_cast(i32, pair), two_i32)
-                    slot1 = ctx.input_bcast[1]
-                    slot1.cons.acquire(1)
-                    process_block(b0, slot1.buf)
-                    slot1.prod.release(1)
-                    slot0 = ctx.input_bcast[0]
-                    slot0.cons.acquire(1)
-                    process_block(arith.addi(b0, one_i32), slot0.buf)
-                    slot0.prod.release(1)
-                with if_(
-                    arith.cmpi(
-                        CmpIPredicate.eq,
-                        arith.remui(n_blocks, two_i32),
-                        one_i32,
-                    )
-                ):
-                    last_block = arith.subi(n_blocks, one_i32)
-                    slot1 = ctx.input_bcast[1]
-                    slot1.cons.acquire(1)
-                    process_block(last_block, slot1.buf)
-                    slot1.prod.release(1)
-                with if_(arith.cmpi(CmpIPredicate.ne, ctx.config[17], zero_i32)):
-                    pad_slot = ctx.input_bcast[1]
-                    pad_slot.cons.acquire(1)
-                    pad_slot.prod.release(1)
-            for band in range(bands):
-                ctx.output[band].cons.release(1)
+            def consume_activation_blocks():
+                with if_(arith.cmpi(CmpIPredicate.sgt, n_blocks, zero_i32)):
+                    for pair in iron_range_(n_blocks // 2):
+                        b0 = arith.muli(arith.index_cast(i32, pair), two_i32)
+                        slot1 = ctx.input_bcast[1]
+                        slot1.cons.acquire(1)
+                        process_block(b0, slot1.buf)
+                        slot1.prod.release(1)
+                        slot0 = ctx.input_bcast[0]
+                        slot0.cons.acquire(1)
+                        process_block(arith.addi(b0, one_i32), slot0.buf)
+                        slot0.prod.release(1)
+                    with if_(
+                        arith.cmpi(
+                            CmpIPredicate.eq,
+                            arith.remui(n_blocks, two_i32),
+                            one_i32,
+                        )
+                    ):
+                        last_block = arith.subi(n_blocks, one_i32)
+                        slot1 = ctx.input_bcast[1]
+                        slot1.cons.acquire(1)
+                        process_block(last_block, slot1.buf)
+                        slot1.prod.release(1)
+                    with if_(arith.cmpi(CmpIPredicate.ne, ctx.config[17], zero_i32)):
+                        pad_slot = ctx.input_bcast[1]
+                        pad_slot.cons.acquire(1)
+                        pad_slot.prod.release(1)
+
+            active = arith.cmpi(CmpIPredicate.sgt, col_tiles, zero_i32)
+            with if_(active):
+                for band in range(bands):
+                    ctx.output[band].prod.acquire(1)
+            consume_activation_blocks()
+            with if_(active):
+                for band in range(bands):
+                    ctx.output[band].cons.release(1)
 
     def control(ctx: ControlContext, buf, split, config):
         split_task = iron.TaskGroup()
