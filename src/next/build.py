@@ -106,6 +106,7 @@ def build(
     format: str,
     broadcast_all: bool = False,
     wave_rows: int = 0,
+    early_return: bool = False,
 ):
     spec = FORMATS[format]
     if bands < 2 or bands % 2 != 0:
@@ -166,6 +167,9 @@ def build(
             ],
             include_dirs=[str(SRC_ROOT)],
             source_file=str(source),
+            compile_flags=(
+                ["-DNEXT_EARLY_RETURN=1"] if early_return else None
+            ),
         )
 
     if format == "mixed":
@@ -549,10 +553,11 @@ def train_tile(
     format: iron.CompileTime[str] = "q4_0",
     broadcast_all: iron.CompileTime[int] = 0,
     wave_rows: iron.CompileTime[int] = 0,
+    early_return: iron.CompileTime[int] = 0,
 ):
     return build(
         groups, computes, bands, max_col_tiles, tiles_per_object, format,
-        bool(broadcast_all), wave_rows
+        bool(broadcast_all), wave_rows, bool(early_return)
     )
 
 
@@ -566,18 +571,20 @@ def emit(
     format: str,
     broadcast_all: bool = False,
     wave_rows: int = 0,
+    early_return: bool = False,
 ) -> None:
     spec = train_tile.specialize(
         groups=groups, computes=computes, bands=bands,
         max_col_tiles=max_col_tiles, tiles_per_object=tiles_per_object,
         format=format, broadcast_all=int(broadcast_all),
-        wave_rows=wave_rows
+        wave_rows=wave_rows, early_return=int(early_return)
     )
     xclbin, _ = spec.compile()
     words = train_tile.instructions(
         groups=groups, computes=computes, bands=bands,
         max_col_tiles=max_col_tiles, tiles_per_object=tiles_per_object,
-        format=format, broadcast_all=int(broadcast_all), wave_rows=wave_rows
+        format=format, broadcast_all=int(broadcast_all), wave_rows=wave_rows,
+        early_return=int(early_return)
     )
 
     gh, gp, gw, ge = split_stream(words)
@@ -673,11 +680,12 @@ def main(argv=None) -> int:
     parser.add_argument("--tiles-per-object", type=int, default=1)
     parser.add_argument("--broadcast-all", action="store_true")
     parser.add_argument("--wave-rows", type=int, default=0)
+    parser.add_argument("--early-return", action="store_true")
     parser.add_argument("--format", choices=sorted(FORMATS), default="q4_0")
     args = parser.parse_args(argv)
     emit(args.out, args.groups, args.computes, args.bands,
          args.max_col_tiles, args.tiles_per_object, args.format,
-         args.broadcast_all, args.wave_rows)
+         args.broadcast_all, args.wave_rows, args.early_return)
     return 0
 
 

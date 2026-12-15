@@ -38,6 +38,12 @@ extern "C" void q4_0_tile(const uint8_t* packed,
                           bfloat16* out) {
   (void)config_out;
   if (config[0] != kFormatQ4_0) return;
+#ifndef NEXT_EARLY_RETURN
+#define NEXT_EARLY_RETURN 0
+#endif
+#if NEXT_EARLY_RETURN
+  return;
+#endif
 
   aie::scoped_mode rounding{aie::rounding_mode::conv_even};
   const bfloat16* tile_inputs =

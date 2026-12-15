@@ -705,6 +705,8 @@ ComputeStatus compute(Cache& cache, ggml_cgraph* cgraph, ggml_backend* cpu) {
   if (plan == nullptr) return ComputeStatus::none;
 
   const bool profile = std::getenv("SPIRAL_NEXT_PROFILE") != nullptr;
+  const bool profile_cpu_ops =
+      profile && std::getenv("SPIRAL_NEXT_PROFILE_CPU_OPS") != nullptr;
   static int profile_call = 0;
   const int call_id = ++profile_call;
   const double call_start = profile ? profile_us() : 0.0;
@@ -717,6 +719,23 @@ ComputeStatus compute(Cache& cache, ggml_cgraph* cgraph, ggml_backend* cpu) {
     if (cpu_run_start < 0) return true;
     const int32_t start = cpu_run_start;
     cpu_run_start = -1;
+    if (profile_cpu_ops) {
+      bool ok = true;
+      for (int32_t j = start; j < end; ++j) {
+        const double t0 = profile_us();
+        ok = run_cpu_range(cpu, cgraph, j, 1);
+        const double us = profile_us() - t0;
+        cpu_us += us;
+        ++cpu_nodes;
+        const ggml_tensor* n = cgraph->nodes[j];
+        std::fprintf(
+            stderr,
+            "SPIRAL_PROFILE CPU_NODE call=%d node=%d op=%s name=%s us=%.1f\n",
+            call_id, j, ggml_op_name(n->op), n->name, us);
+        if (!ok) break;
+      }
+      return ok;
+    }
     const double t0 = profile ? profile_us() : 0.0;
     const bool ok = run_cpu_range(cpu, cgraph, start, end - start);
     const double us = profile ? profile_us() - t0 : 0.0;
