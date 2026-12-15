@@ -2,7 +2,7 @@
 
 A [`ComputePushedChannel`][dynamic_dma.ComputePushedChannel] is a ``DmaChannel``
 whose buffer descriptors device configuration arms but does not submit; the
-the compute tile starts each transfer with ``aie.dma_push_queue``.
+compute tile starts each transfer with ``aie.dma_push_queue``.
 
 A [`DynamicReceive`][dynamic_dma.DynamicReceive] wraps two such buffers into a
 ping-pong: ``start(words)`` patches the selected BD's length and queues it,
@@ -164,8 +164,7 @@ class DynamicReceive:
             loop=False,
         )
 
-        self._in_flight = [False, False]
-        self._taken = [False, False]
+        self._state = ["idle", "idle"]
 
     def device_args(self) -> list:
         """Buffers, locks and patch kernel to append to a `Worker`'s fn_args."""
@@ -181,7 +180,7 @@ class DynamicReceive:
         limit = min(self.max_words, BD_LENGTH_MASK)
         if not 0 < words <= limit:
             raise ValueError(f"{self.name}: words={words} is outside 1..{limit}")
-        if self._in_flight[slot]:
+        if self._state[slot] != "idle":
             raise RuntimeError(f"{self.name}: slot {slot} is already in flight")
         self.patch(slot, words)
         dma_push_queue(
@@ -189,7 +188,7 @@ class DynamicReceive:
             self._channel_index,
             bd_id=slot,
         )
-        self._in_flight[slot] = True
+        self._state[slot] = "in_flight"
 
     def take(self, slot: int) -> Buffer:
         """Wait for ``slot``'s transfer and return its buffer.
@@ -197,21 +196,21 @@ class DynamicReceive:
         Call `release` for the same slot after processing it.
         """
         self._check_slot(slot)
-        if not self._in_flight[slot]:
+        state = self._state[slot]
+        if state == "idle":
             raise RuntimeError(f"{self.name}: slot {slot} is not in flight")
-        if self._taken[slot]:
+        if state == "taken":
             raise RuntimeError(
                 f"{self.name}: slot {slot} was taken; release() it first"
             )
         self.cons[slot].acquire(1)
-        self._taken[slot] = True
+        self._state[slot] = "taken"
         return self.buffers[slot]
 
     def release(self, slot: int) -> None:
         """Return ``slot``'s buffer after `take`."""
         self._check_slot(slot)
-        if not self._taken[slot]:
+        if self._state[slot] != "taken":
             raise RuntimeError(f"{self.name}: take({slot}) before release()")
         self.prods[slot].release(1)
-        self._taken[slot] = False
-        self._in_flight[slot] = False
+        self._state[slot] = "idle"
