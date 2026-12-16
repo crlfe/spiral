@@ -360,11 +360,370 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
   const int64_t chunk_capacity =
       static_cast<int64_t>(cmd::kGroups) * group_unit_cols * max_col_tiles;
 
+  auto build_ffn_chain = [&](int32_t node_index,
+                             PlannedTrain& train) -> bool {
+    if (node_index + 3 >= graph.n_nodes) return false;
+    const ggml_tensor* gate = graph.nodes[node_index];
+    const ggml_tensor* up = graph.nodes[node_index + 1];
+    const ggml_tensor* glu = graph.nodes[node_index + 2];
+    const ggml_tensor* down = graph.nodes[node_index + 3];
+    if (gate == nullptr || up == nullptr || glu == nullptr ||
+        down == nullptr || gate->op != GGML_OP_MUL_MAT ||
+        up->op != GGML_OP_MUL_MAT || down->op != GGML_OP_MUL_MAT ||
+        glu->op != GGML_OP_GLU || glu->op_params[0] != GGML_GLU_OP_GEGLU) {
+      return false;
+    }
+    const ggml_tensor* gate_w = gate->src[0];
+    const ggml_tensor* up_w = up->src[0];
+    const ggml_tensor* down_w = down->src[0];
+    const ggml_tensor* gate_in = gate->src[1];
+    const ggml_tensor* up_in = up->src[1];
+    if (gate_w == nullptr || up_w == nullptr || down_w == nullptr ||
+        gate_in == nullptr || up_in == nullptr ||
+        gate_in->data != up_in->data || glu->src[0] != gate ||
+        glu->src[1] != up || down->src[1] != glu) {
+      return false;
+    }
+    if (glu->type != GGML_TYPE_F32 || glu->nb[0] != 4 ||
+        gate->ne[0] != up->ne[0] || glu->ne[0] != gate->ne[0]) {
+      return false;
+    }
+    for (int32_t d = 1; d < GGML_MAX_DIMS; ++d) {
+      if (glu->ne[d] != gate->ne[d]) return false;
+    }
+    for (int32_t j = 0; j < graph.n_nodes; ++j) {
+      const ggml_tensor* n = graph.nodes[j];
+      if (n == nullptr) continue;
+      for (int32_t s = 0; s < GGML_MAX_SRC; ++s) {
+        const ggml_tensor* src = n->src[s];
+        if ((src == gate || src == up) && n != glu) return false;
+        if (src == glu && n != down) return false;
+      }
+    }
+    if (gate_w->type != GGML_TYPE_Q4_0 || up_w->type != GGML_TYPE_Q4_0 ||
+        down_w->type != GGML_TYPE_Q4_0 ||
+        gate_w->data == nullptr || up_w->data == nullptr ||
+        down_w->data == nullptr || gate_w->nb[1] <= 0 ||
+        up_w->nb[1] <= 0 || down_w->nb[1] <= 0) {
+      return false;
+    }
+    if ((gate_in->type != GGML_TYPE_BF16 &&
+         gate_in->type != GGML_TYPE_F32) ||
+        (gate_w->ne[0] <= 0) || (gate_w->ne[0] % 64 != 0) ||
+        gate_w->ne[0] != up_w->ne[0] ||
+        gate_w->ne[1] <= 0 || gate_w->ne[1] != up_w->ne[1] ||
+        down_w->ne[0] != gate_w->ne[1] ||
+        down_w->ne[1] <= 0) {
+      return false;
+    }
+    constexpr size_t kTileBytes = 576;
+    constexpr size_t kTileWords = kTileBytes / 4;
+    const int32_t tile_rows = 64;
+    const size_t computes = static_cast<size_t>(cmd::kComputes);
+    const size_t ring_slots = static_cast<size_t>(cmd::kRingSlots);
+    const size_t groups = static_cast<size_t>(cmd::kGroups);
+    const size_t unit_cols = computes * ring_slots * kTileCols;
+    if (cmd::kWaveRows <= 0 || cmd::kWaveRows % tile_rows != 0 ||
+        cmd::kOutputColTiles <= 0 ||
+        static_cast<size_t>(cmd::kOutputColTiles) >
+            static_cast<size_t>(cmd::kColTiles) ||
+        2 * static_cast<size_t>(cmd::kOutputColTiles) >
+            static_cast<size_t>(cmd::kColTiles)) {
+      return false;
+    }
+    const size_t output_col_tiles =
+        static_cast<size_t>(cmd::kOutputColTiles);
+    const size_t col_tiles_geglu = 2 * output_col_tiles;
+    const size_t object_tiles =
+        (static_cast<size_t>(cmd::kSpW) * 4) / kTileBytes;
+    if (object_tiles == 0) return false;
+    const size_t rows = static_cast<size_t>(gate_w->ne[0]);
+    const size_t cols = static_cast<size_t>(gate_w->ne[1]);
+    const size_t down_cols = static_cast<size_t>(down_w->ne[1]);
+    const size_t cols_per_group =
+        ring_slots * computes * output_col_tiles * kTileCols;
+    if (cols_per_group == 0 || cols % cols_per_group != 0) return false;
+    const size_t active_groups_geglu = cols / cols_per_group;
+    if (active_groups_geglu == 0 || active_groups_geglu > groups) return false;
+    if (down_w->ne[0] != gate_w->ne[1] || down_cols % unit_cols != 0) {
+      return false;
+    }
+    const size_t total_units_down = down_cols / unit_cols;
+    const size_t max_units_per_group = static_cast<size_t>(cmd::kColTiles);
+    if (total_units_down == 0 ||
+        total_units_down > groups * max_units_per_group) {
+      return false;
+    }
+    const size_t active_groups_down =
+        std::min(groups, total_units_down);
+    std::vector<int32_t> down_active(active_groups_down, 0);
+    const size_t base_units = total_units_down / active_groups_down;
+    const size_t extra_units = total_units_down % active_groups_down;
+    for (size_t g = 0; g < active_groups_down; ++g) {
+      down_active[g] =
+          static_cast<int32_t>(base_units + (g < extra_units ? 1 : 0));
+    }
+
+    const size_t wave_k = static_cast<size_t>(cmd::kWaveRows) / tile_rows;
+    const size_t k_tiles_geglu = rows / tile_rows;
+    const size_t k_objects_geglu =
+        (k_tiles_geglu + wave_k - 1) / wave_k;
+    const size_t padded_geglu =
+        k_objects_geglu + (k_objects_geglu % 2);
+    const size_t input_bytes_geglu = (padded_geglu + 1) * kInputBytes;
+    const size_t k_tiles_down = cols / tile_rows;
+    const size_t k_objects_down =
+        (k_tiles_down + wave_k - 1) / wave_k;
+    const size_t padded_down =
+        k_objects_down + (k_objects_down % 2);
+    const size_t down_input_bytes = (padded_down + 1) * kInputBytes;
+    const size_t group_output_bytes =
+        ring_slots * computes * kOutputBytes;
+    const size_t wave0_output_bytes = cols * 2;
+    if (wave0_output_bytes >
+        active_groups_geglu * group_output_bytes) {
+      return false;
+    }
+    if (down_input_bytes < wave0_output_bytes) return false;
+
+    std::vector<size_t> down_chunks(active_groups_down, 0);
+    std::vector<size_t> down_output_prefix(active_groups_down + 1, 0);
+    for (size_t g = 0; g < active_groups_down; ++g) {
+      down_chunks[g] =
+          (static_cast<size_t>(down_active[g]) + output_col_tiles - 1) /
+          output_col_tiles;
+      down_output_prefix[g + 1] =
+          down_output_prefix[g] + down_chunks[g] * group_output_bytes;
+    }
+    const size_t down_output_bytes = down_output_prefix.back();
+    const size_t chain_offset = input_bytes_geglu;
+    const size_t down_out_base = chain_offset + down_input_bytes;
+    const size_t io_bytes = down_out_base + down_output_bytes;
+
+    std::vector<uint32_t> config_words(
+        2 * groups * static_cast<size_t>(cmd::kBcW), 0);
+    auto write_config = [&](size_t wave, size_t g, size_t active_col_tiles,
+                            uint32_t epilogue, size_t active_chunks,
+                            uint32_t tail_words, size_t k_tiles,
+                            size_t k_objects, size_t padded_blocks) {
+      const size_t object = wave * groups + g;
+      const size_t base = object * static_cast<size_t>(cmd::kBcW);
+      config_words[base + 0] = 2;  // Q4_0
+      config_words[base + 1] = 1;  // clear on first K step
+      config_words[base + 2] = (wave + 1 == 2) ? 1 : 0;
+      config_words[base + 3] = 1;  // write output
+      config_words[base + 4] = static_cast<uint32_t>(object_tiles);
+      config_words[base + 5] =
+          static_cast<uint32_t>(object_tiles * kTileWords);
+      config_words[base + 6] = static_cast<uint32_t>(wave_k);
+      config_words[base + 7] = static_cast<uint32_t>(k_objects);
+      config_words[base + 8] = static_cast<uint32_t>(padded_blocks / 2);
+      config_words[base + 10] = static_cast<uint32_t>(
+          k_tiles - (k_objects - 1) * wave_k);
+      config_words[base + 11] = static_cast<uint32_t>(k_tiles - 1);
+      config_words[base + 12] = static_cast<uint32_t>(k_tiles);
+      config_words[base + 13] = epilogue;
+      const size_t obj_count =
+          (active_col_tiles + object_tiles - 1) / object_tiles;
+      const size_t tail_first = (obj_count - 1) * object_tiles;
+      const size_t tail_tiles = active_col_tiles - tail_first;
+      config_words[base + 16 + g] =
+          static_cast<uint32_t>(active_col_tiles);
+      config_words[base + 24 + g] = tail_words;
+      config_words[base + 32 + g] = static_cast<uint32_t>(obj_count);
+      config_words[base + 40 + g] = static_cast<uint32_t>(obj_count / 2);
+      config_words[base + 48 + g] = static_cast<uint32_t>(obj_count % 2);
+      config_words[base + 56 + g] = static_cast<uint32_t>(tail_first);
+      config_words[base + 64 + g] = static_cast<uint32_t>(tail_tiles);
+      config_words[base + 72 + g] =
+          static_cast<uint32_t>(tail_tiles * kTileWords);
+      config_words[base + 80 + g] = static_cast<uint32_t>(active_chunks);
+    };
+
+    const size_t slot_bytes = static_cast<size_t>(cmd::kSpW) * 4;
+    std::vector<uint32_t> group_tail_words(groups, 0);
+    train = PlannedTrain{};
+    train.node_index = node_index;
+    train.node_indices = {node_index, node_index + 1, node_index + 2,
+                          node_index + 3};
+    train.wave_chained_input = {0, 1};
+    train.input_tensor = gate_in;
+    train.active_col_tiles = down_active;
+    train.train.weights.resize(groups);
+    size_t weight_offset = 0;
+    for (size_t g = 0; g < groups; ++g) {
+      size_t used_bytes = 0;
+      if (g < active_groups_geglu) {
+        used_bytes += k_tiles_geglu * ring_slots * col_tiles_geglu *
+                      kTileBytes;
+      }
+      if (g < active_groups_down) {
+        used_bytes += k_tiles_down * ring_slots *
+                      static_cast<size_t>(down_active[g]) * kTileBytes;
+      }
+      const size_t slots =
+          (used_bytes + slot_bytes - 1) / slot_bytes;
+      const size_t group_bytes = computes * slots * slot_bytes;
+      group_tail_words[g] = static_cast<uint32_t>(
+          slots * static_cast<size_t>(cmd::kSpW) - used_bytes / 4);
+      train.train.weights[g] = {weight_offset, group_bytes};
+      weight_offset += group_bytes;
+    }
+
+    train.train.waves.resize(2);
+    train.train.wave_k_tiles = {
+        static_cast<int32_t>(k_tiles_geglu),
+        static_cast<int32_t>(k_tiles_down)};
+    for (size_t g = 0; g < groups; ++g) {
+      train.train.waves[0].groups.resize(groups);
+      train.train.waves[1].groups.resize(groups);
+    }
+    for (size_t g = 0; g < active_groups_geglu; ++g) {
+      Group& group = train.train.waves[0].groups[g];
+      group.config = {
+          g * kConfigBytes, static_cast<size_t>(kConfigBytes)};
+      group.input = {0, input_bytes_geglu};
+      group.output = {chain_offset + g * group_output_bytes,
+                      group_output_bytes};
+    }
+    for (size_t g = 0; g < active_groups_down; ++g) {
+      Group& group = train.train.waves[1].groups[g];
+      const size_t object = groups + g;
+      group.config = {object * kConfigBytes,
+                      static_cast<size_t>(kConfigBytes)};
+      group.input = {chain_offset, down_input_bytes};
+      group.output = {down_out_base + down_output_prefix[g],
+                      down_chunks[g] * group_output_bytes};
+      train.train.output_spans.push_back(group.output);
+    }
+    for (size_t g = 0; g < active_groups_geglu; ++g) {
+      write_config(0, g, col_tiles_geglu, 2, 1, group_tail_words[g],
+                   k_tiles_geglu, k_objects_geglu, padded_geglu);
+    }
+    for (size_t g = 0; g < active_groups_down; ++g) {
+      write_config(1, g, static_cast<size_t>(down_active[g]), 0,
+                   down_chunks[g], group_tail_words[g], k_tiles_down,
+                   k_objects_down, padded_down);
+    }
+
+    // Wave 0 weights: interleave gate/up columns inside each band so the
+    // GEGLU store pairs adjacent accumulator tiles.  Group output memory order
+    // (band-major, compute-minor) maps to contiguous hidden tiles.
+    const size_t hidden_tiles_per_group =
+        ring_slots * computes * output_col_tiles;
+    for (size_t g = 0; g < active_groups_geglu; ++g) {
+      for (size_t band = 0; band < ring_slots; ++band) {
+        for (size_t compute = 0; compute < computes; ++compute) {
+          for (size_t t = 0; t < col_tiles_geglu; ++t) {
+            const size_t q = band * computes + compute;
+            const size_t hidden_tile = g * hidden_tiles_per_group +
+                                       q * output_col_tiles + t / 2;
+            const ggml_tensor* owner =
+                (t % 2 == 0) ? gate_w : up_w;
+            WeightSource source;
+            source.data = static_cast<const uint8_t*>(owner->data) +
+                          (hidden_tile * kTileCols) *
+                              static_cast<size_t>(owner->nb[1]);
+            source.stride = owner->nb[1];
+            source.format = 2;
+            source.rows = static_cast<int32_t>(rows);
+            source.cols = kTileCols;
+            source.group = static_cast<int32_t>(g);
+            source.slot = static_cast<int32_t>(band);
+            source.compute = static_cast<int32_t>(compute);
+            source.col_tile = static_cast<int32_t>(t);
+            source.chunk = 0;
+            train.weights.push_back(source);
+          }
+        }
+      }
+    }
+    // Wave 1 weights: the down projection over the L2 activation produced by
+    // the GEGLU wave.
+    int64_t down_group_column = 0;
+    for (size_t g = 0; g < active_groups_down; ++g) {
+      const size_t active = static_cast<size_t>(down_active[g]);
+      for (size_t band = 0; band < ring_slots; ++band) {
+        for (size_t compute = 0; compute < computes; ++compute) {
+          for (size_t col_tile = 0; col_tile < active; ++col_tile) {
+            const int64_t column =
+                down_group_column +
+                static_cast<int64_t>(
+                    (band * computes + compute) * active + col_tile) *
+                    kTileCols;
+            WeightSource source;
+            source.data = static_cast<const uint8_t*>(down_w->data) +
+                          column * static_cast<size_t>(down_w->nb[1]);
+            source.stride = down_w->nb[1];
+            source.format = 2;
+            source.rows = static_cast<int32_t>(cols);
+            source.cols = kTileCols;
+            source.group = static_cast<int32_t>(g);
+            source.slot = static_cast<int32_t>(band);
+            source.compute = static_cast<int32_t>(compute);
+            source.col_tile = static_cast<int32_t>(col_tile);
+            source.chunk = 1;
+            train.weights.push_back(source);
+          }
+        }
+      }
+      down_group_column +=
+          static_cast<int64_t>(unit_cols * active);
+    }
+    const size_t wide_out_bytes = static_cast<size_t>(cmd::kOutW) * 4;
+    constexpr size_t kTileOutBytes = 32;
+    int64_t out_column = 0;
+    for (size_t g = 0; g < active_groups_down; ++g) {
+      const size_t active = static_cast<size_t>(down_active[g]);
+      const size_t group_output_base =
+          down_out_base + down_output_prefix[g];
+      for (size_t band = 0; band < ring_slots; ++band) {
+        for (size_t compute = 0; compute < computes; ++compute) {
+          for (size_t col_tile = 0; col_tile < active; ++col_tile) {
+            const int64_t column =
+                out_column +
+                static_cast<int64_t>(
+                    (band * computes + compute) * active + col_tile) *
+                    kTileCols;
+            PlannedOutput out;
+            out.node_index = node_index + 3;
+            out.group = static_cast<int32_t>(g);
+            out.band = static_cast<int32_t>(band);
+            out.compute = static_cast<int32_t>(compute);
+            out.col_tile = static_cast<int32_t>(col_tile);
+            const size_t chunk = col_tile / output_col_tiles;
+            const size_t chunk_tile = col_tile % output_col_tiles;
+            out.io_offset =
+                group_output_base + chunk * group_output_bytes +
+                (band * computes + compute) * wide_out_bytes +
+                chunk_tile * kTileOutBytes;
+            out.column_offset = column;
+            train.outputs.push_back(out);
+          }
+        }
+      }
+      out_column += static_cast<int64_t>(unit_cols * active);
+    }
+    train.config_words = std::move(config_words);
+    train.io_bytes = io_bytes;
+    return true;
+  };
+
   std::vector<bool> consumed(static_cast<size_t>(graph.n_nodes), false);
   for (int32_t node_index = 0; node_index < graph.n_nodes; ++node_index) {
     if (consumed[static_cast<size_t>(node_index)]) continue;
     const ggml_tensor* node = graph.nodes[node_index];
     if (node == nullptr || node->op != GGML_OP_MUL_MAT) continue;
+    if (!cmd::kBroadcastAll) {
+      PlannedTrain chain;
+      if (build_ffn_chain(node_index, chain)) {
+        planned.trains.push_back(std::move(chain));
+        for (int32_t j = 0; j < 4; ++j) {
+          consumed[static_cast<size_t>(node_index + j)] = true;
+        }
+        continue;
+      }
+    }
     const ggml_tensor* weight = node->src[0];
     const ggml_tensor* input = node->src[1];
     if (weight == nullptr || input == nullptr) continue;

@@ -422,19 +422,27 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
   const int64_t total_rows = primary_src1->ne[1];
   if (rows <= 0 || total_rows <= 0) return false;
 
+  std::vector<int32_t> output_ids;
   std::vector<const ggml_tensor*> output_nodes;
   std::vector<std::vector<uint16_t>> results;
-  output_nodes.reserve(entry.node_indices.size());
-  results.reserve(entry.node_indices.size());
-  for (int32_t node_index : entry.node_indices) {
+  for (const Chunk& chunk : entry.chunks) {
+    for (const PlannedOutput& out : chunk.planned.outputs) {
+      bool seen = false;
+      for (int32_t existing : output_ids) {
+        if (existing == out.node_index) { seen = true; break; }
+      }
+      if (!seen) output_ids.push_back(out.node_index);
+    }
+  }
+  if (output_ids.empty()) return false;
+  output_nodes.reserve(output_ids.size());
+  results.reserve(output_ids.size());
+  for (int32_t node_index : output_ids) {
     if (node_index < 0 || node_index >= cgraph->n_nodes) return false;
     const ggml_tensor* node = cgraph->nodes[node_index];
     if (node == nullptr || node->src[0] == nullptr ||
         node->src[1] == nullptr || node->data == nullptr ||
         node->type != GGML_TYPE_F32) {
-      return false;
-    }
-    if (node->src[0]->ne[0] != rows || node->src[1]->data != primary_src1->data) {
       return false;
     }
     output_nodes.push_back(node);
@@ -447,15 +455,17 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
   const int32_t computes = spiral::next::cmd::kComputes;
   const int32_t max_col_tiles = spiral::next::cmd::kColTiles;
 
-  const auto& first_waves = entry.chunks[0].planned.train.waves;
+  const auto& planned0 = entry.chunks[0].planned;
+  const auto& first_waves = planned0.train.waves;
   if (first_waves.empty()) return false;
-  std::vector<std::vector<Span>> wave_input_spans(first_waves.size());
-  size_t wave_input_bytes = 0;
-  for (size_t wave = 0; wave < first_waves.size(); ++wave) {
+  const size_t waves_count = first_waves.size();
+  std::vector<std::vector<Span>> wave_input_spans(waves_count);
+  std::vector<size_t> wave_input_bytes(waves_count, 0);
+  for (size_t wave = 0; wave < waves_count; ++wave) {
     for (const Group& group : first_waves[wave].groups) {
       if (group.input.bytes == 0) continue;
-      if (wave_input_bytes == 0) wave_input_bytes = group.input.bytes;
-      if (group.input.bytes != wave_input_bytes) return false;
+      if (wave_input_bytes[wave] == 0) wave_input_bytes[wave] = group.input.bytes;
+      if (group.input.bytes != wave_input_bytes[wave]) return false;
       bool seen = false;
       for (const Span& existing : wave_input_spans[wave]) {
         if (existing.offset == group.input.offset &&
@@ -466,17 +476,17 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
       }
       if (!seen) wave_input_spans[wave].push_back(group.input);
     }
+    if (wave_input_bytes[wave] == 0 ||
+        wave_input_bytes[wave] % 2 != 0) {
+      return false;
+    }
   }
-  if (wave_input_bytes == 0 || wave_input_bytes % 2 != 0) return false;
   const size_t step_rows =
       spiral::next::cmd::kFormatCode == 0
           ? (primary->src[0]->type == GGML_TYPE_Q4_0 ? 64 : 256)
           : static_cast<size_t>(spiral::next::cmd::kTileRows);
   const size_t step_bytes = step_rows * 2;
-  if (step_bytes > wave_input_bytes ||
-      rows % static_cast<int64_t>(step_rows) != 0) {
-    return false;
-  }
+  if (rows % static_cast<int64_t>(step_rows) != 0) return false;
   const size_t k_tiles_total = static_cast<size_t>(rows) / step_rows;
   if (k_tiles_total == 0 || spiral::next::cmd::kWaveRows <= 0) return false;
   const size_t step_rows_per_object =
@@ -484,32 +494,46 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
   if (step_rows_per_object == 0) return false;
   const size_t input_object_bytes =
       static_cast<size_t>(spiral::next::cmd::kWaveRows) * 2;
-  if (input_object_bytes == 0 ||
-      wave_input_bytes % input_object_bytes != 0) {
-    return false;
-  }
-  const size_t k_objects = wave_input_bytes / input_object_bytes;
-  std::vector<int32_t> wave_k_tiles = entry.chunks[0].planned.train.wave_k_tiles;
-  if (wave_k_tiles.empty()) wave_k_tiles.assign(first_waves.size(), 1);
-  if (wave_k_tiles.size() != first_waves.size()) return false;
+  if (input_object_bytes == 0) return false;
+  std::vector<int32_t> wave_k_tiles = planned0.train.wave_k_tiles;
+  if (wave_k_tiles.empty()) wave_k_tiles.assign(waves_count, 1);
+  if (wave_k_tiles.size() != waves_count) return false;
+  std::vector<uint8_t> chained = planned0.wave_chained_input;
+  if (chained.empty()) chained.assign(waves_count, 0);
+  if (chained.size() != waves_count) return false;
   for (const Chunk& chunk : entry.chunks) {
-    if (chunk.planned.train.waves.size() != first_waves.size()) return false;
+    if (chunk.planned.train.waves.size() != waves_count) return false;
     if (!chunk.planned.train.wave_k_tiles.empty() &&
         chunk.planned.train.wave_k_tiles != wave_k_tiles) {
       return false;
     }
+    if (!chunk.planned.wave_chained_input.empty() &&
+        chunk.planned.wave_chained_input != chained) {
+      return false;
+    }
+  }
+  for (size_t wave = 0; wave < waves_count; ++wave) {
+    if (chained[wave]) continue;
+    if (wave_k_tiles[wave] <= 0 ||
+        static_cast<size_t>(wave_k_tiles[wave]) != k_tiles_total) {
+      return false;
+    }
+    if (wave_input_bytes[wave] % input_object_bytes != 0) return false;
   }
 
   for (size_t p = 0; p < output_nodes.size(); ++p) {
-    if (entry.node_indices[p] == entry.node_index) continue;
+    if (output_ids[p] == entry.node_index) continue;
     const int64_t cols = output_nodes[p]->src[0]->ne[1];
-    deferred[static_cast<size_t>(entry.node_indices[p])].assign(
+    deferred[static_cast<size_t>(output_ids[p])].assign(
         static_cast<size_t>(total_rows * cols), 0);
   }
 
   std::vector<uint16_t> activation(static_cast<size_t>(rows), 0);
-  std::vector<std::vector<uint8_t>> packed_waves(
-      first_waves.size(), std::vector<uint8_t>(wave_input_bytes, 0));
+  std::vector<std::vector<uint8_t>> packed_waves;
+  packed_waves.reserve(waves_count);
+  for (size_t wave = 0; wave < waves_count; ++wave) {
+    packed_waves.emplace_back(wave_input_bytes[wave], 0);
+  }
   std::vector<TrainTicket> tickets;
   tickets.reserve(entry.chunks.size());
 
@@ -528,12 +552,10 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
       return false;
     }
 
-    for (size_t wave = 0; wave < first_waves.size(); ++wave) {
-      const int32_t k_tiles = wave_k_tiles[wave];
-      if (k_tiles <= 0 || static_cast<size_t>(k_tiles) != k_tiles_total) {
-        return false;
-      }
+    for (size_t wave = 0; wave < waves_count; ++wave) {
       std::fill(packed_waves[wave].begin(), packed_waves[wave].end(), 0);
+      if (chained[wave]) continue;
+      const size_t k_objects = wave_input_bytes[wave] / input_object_bytes;
       for (size_t obj = 0; obj < k_objects; ++obj) {
         const size_t k_start = obj * step_rows_per_object;
         if (k_start >= k_tiles_total) break;
@@ -550,13 +572,13 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
 
     tickets.clear();
     for (Chunk& chunk : entry.chunks) {
-      for (size_t wave = 0; wave < first_waves.size(); ++wave) {
+      for (size_t wave = 0; wave < waves_count; ++wave) {
         for (const Span& input : wave_input_spans[wave]) {
           if (input.offset + input.bytes > chunk.io.size()) return false;
           std::memset(chunk.io.data() + input.offset, 0, input.bytes);
           std::memcpy(chunk.io.data() + input.offset,
                       packed_waves[wave].data(),
-                      std::min(input.bytes, wave_input_bytes));
+                      std::min(input.bytes, wave_input_bytes[wave]));
         }
       }
       HostBuffers buffers;
@@ -586,7 +608,7 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
       for (const PlannedOutput& out : chunk.planned.outputs) {
         size_t pos = output_nodes.size();
         for (size_t p = 0; p < output_nodes.size(); ++p) {
-          if (entry.node_indices[p] == out.node_index) {
+          if (output_ids[p] == out.node_index) {
             pos = p;
             break;
           }
@@ -611,8 +633,8 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
     for (size_t p = 0; p < output_nodes.size(); ++p) {
       const ggml_tensor* node = output_nodes[p];
       const int64_t cols = node->src[0]->ne[1];
-      if (entry.node_indices[p] != entry.node_index) {
-        auto& bits = deferred[static_cast<size_t>(entry.node_indices[p])];
+      if (output_ids[p] != entry.node_index) {
+        auto& bits = deferred[static_cast<size_t>(output_ids[p])];
         std::memcpy(bits.data() + static_cast<size_t>(row * cols),
                     results[p].data(),
                     static_cast<size_t>(cols) * sizeof(uint16_t));
@@ -667,8 +689,9 @@ ComputeStatus compute(Cache& cache, ggml_cgraph* cgraph, ggml_backend* cpu) {
   auto commit_deferred = [&](int32_t node_index) -> bool {
     if (node_index < 0 || node_index >= cgraph->n_nodes) return false;
     auto& bits = deferred[static_cast<size_t>(node_index)];
+    if (bits.empty()) return true;
     const ggml_tensor* node = cgraph->nodes[node_index];
-    if (bits.empty() || node == nullptr || node->data == nullptr ||
+    if (node == nullptr || node->data == nullptr ||
         node->src[0] == nullptr || node->src[1] == nullptr) {
       return false;
     }

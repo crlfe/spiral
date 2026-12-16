@@ -352,17 +352,11 @@ TrainWeights Runner::prepare(const Train& train, const WeightSource* sources,
       if (col_tiles == 0 || col_tiles > static_cast<size_t>(kColTiles)) {
         throw std::runtime_error("split sources have invalid col_tiles");
       }
-      const size_t row_entries =
-          (col_tiles + tiles_per_object - 1) / tiles_per_object;
       const size_t waves = train.waves.size();
       if (waves == 0 ||
           (!train.wave_k_tiles.empty() &&
            train.wave_k_tiles.size() != waves)) {
         throw std::runtime_error("split span does not match train waves");
-      }
-      const size_t row_tiles = tile_counts[0];
-      if (row_tiles == 0) {
-        throw std::runtime_error("weight source has no row tiles");
       }
 
       std::vector<std::vector<uint8_t>> streams(kComputes);
@@ -415,16 +409,61 @@ TrainWeights Runner::prepare(const Train& train, const WeightSource* sources,
         return tile_blobs[source_index].data() + row_tile * tile_bytes;
       };
 
+      const bool legacy_k = train.wave_k_tiles.empty();
+      const size_t legacy_row_tiles =
+          tile_counts.empty() ? 0 : tile_counts[0];
+      if (legacy_k && legacy_row_tiles == 0) {
+        throw std::runtime_error("weight source has no row tiles");
+      }
       size_t k_tile_cursor = 0;
       for (size_t wave_index = 0; wave_index < waves; ++wave_index) {
         const size_t k_tiles =
-            train.wave_k_tiles.empty()
-                ? 1
-                : static_cast<size_t>(train.wave_k_tiles[wave_index]);
+            legacy_k ? 1
+                     : static_cast<size_t>(train.wave_k_tiles[wave_index]);
         for (size_t k_local = 0; k_local < k_tiles; ++k_local) {
           const size_t global_k = k_tile_cursor + k_local;
-          const size_t chunk = global_k / row_tiles;
-          const size_t row_tile = global_k % row_tiles;
+          const size_t chunk =
+              legacy_k ? (global_k / legacy_row_tiles)
+                       : wave_index;
+          const size_t row_tile =
+              legacy_k ? (global_k % legacy_row_tiles)
+                       : k_local;
+          size_t group_sources = 0;
+          int32_t max_col_tile = -1;
+          for (size_t candidate = 0; candidate < count; ++candidate) {
+            const WeightSource& source = sources[candidate];
+            if (source.group >= 0 &&
+                source.group != static_cast<int32_t>(g)) {
+              continue;
+            }
+            if (source.chunk >= 0 &&
+                source.chunk != static_cast<int32_t>(chunk)) {
+              continue;
+            }
+            ++group_sources;
+            if (source.col_tile > max_col_tile) {
+              max_col_tile = source.col_tile;
+            }
+          }
+          size_t col_tiles = 0;
+          if (max_col_tile >= 0) {
+            col_tiles = static_cast<size_t>(max_col_tile + 1);
+          } else if (group_sources == 0) {
+            // This group is inactive in the current wave.
+            continue;
+          } else {
+            if (group_sources % (kRingSlots * kComputes) != 0) {
+              throw std::runtime_error(
+                  "split sources are not ring aligned");
+            }
+            col_tiles = group_sources / (kRingSlots * kComputes);
+          }
+          if (col_tiles == 0) continue;
+          if (col_tiles > static_cast<size_t>(kColTiles)) {
+            throw std::runtime_error("split sources have invalid col_tiles");
+          }
+          const size_t row_entries =
+              (col_tiles + tiles_per_object - 1) / tiles_per_object;
           for (size_t slot = 0; slot < kRingSlots; ++slot) {
             for (size_t obj = 0; obj < row_entries; ++obj) {
               const size_t col_start = obj * tiles_per_object;

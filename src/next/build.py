@@ -102,10 +102,12 @@ CFG_TAIL_OBJECT_WORDS = 21
 CFG_SPLIT_WORDS = 22
 CFG_COL_TILES = 23
 CFG_ACTIVE_CHUNKS = 24
+CFG_EPILOGUE = 13
 
 Q4_0_TILE_SOURCE = NPU_DIR / "q4_0_tile.aie.cc"
 Q6_K_TILE_SOURCE = NPU_DIR / "q6_k_tile.aie.cc"
 STORE_TILE_SOURCE = NPU_DIR / "store_tile.aie.cc"
+STORE_GEGLU_SOURCE = NPU_DIR / "store_geglu_tile.aie.cc"
 TILE_COMMON_HEADER = NPU_DIR / "tile_common.aie.h"
 Q4_0_HEADERS = (
     TILE_COMMON_HEADER,
@@ -169,6 +171,7 @@ JIT_FILES = tuple(
     dict.fromkeys(
         [
             STORE_TILE_SOURCE,
+            STORE_GEGLU_SOURCE,
             *STORE_TILE_HEADERS,
             *(
                 path
@@ -276,6 +279,19 @@ def build(
         source_file=str(STORE_TILE_SOURCE),
         compile_flags=store_flags,
     )
+    geglu_store_kernel = iron.ExternalFunction(
+        "next_store_geglu_tile",
+        arg_types=[
+            np.ndarray[(RING_SLOTS * max_col_tiles * 16,), np.dtype[np.float32]],
+            np.int32,
+            np.int32,
+            np.ndarray[(out_w,), np.dtype[np.int32]],
+            np.int32,
+        ],
+        include_dirs=[str(SRC_ROOT)],
+        source_file=str(STORE_GEGLU_SOURCE),
+        compile_flags=store_flags,
+    )
 
     config_kernel = iron.ExternalFunction(
         "next_config_copy",
@@ -304,7 +320,7 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
     )
 
     def compute(ctx: ComputeContext, split_receive, config_copy,
-                store_kernel, kernel0, kernel1=None):
+                store_kernel, geglu_store_kernel, kernel0, kernel1=None):
         config_obj = ctx.input_bcast[0]
         config_obj.cons.acquire(1)
         config_copy(config_obj.buf, ctx.config)
@@ -457,34 +473,49 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                     split_receive.start(0, tail_words)
                     tail_packed = split_receive.take(0)
                     split_receive.release(0)
-            active_chunks = ctx.config[CFG_ACTIVE_CHUNKS]
-            for chunk in iron_range_(active_chunks):
-                chunk_i = arith.index_cast(i32, chunk)
-                chunk_first = arith.muli(
-                    chunk_i, arith.constant(i32, output_col_tiles)
-                )
-                remaining = arith.subi(col_tiles, chunk_first)
-                tiles_this_chunk = arith.select(
-                    arith.cmpi(CmpIPredicate.slt, remaining,
-                               arith.constant(i32, output_col_tiles)),
-                    remaining,
-                    arith.constant(i32, output_col_tiles),
-                )
+            epilogue = ctx.config[CFG_EPILOGUE]
+            with if_(arith.cmpi(CmpIPredicate.eq, epilogue, two_i32)) as geglu_branch:
                 for band in range(RING_SLOTS):
                     out_slot = ctx.output[band]
                     out_slot.prod.acquire(1)
                     with if_(arith.cmpi(CmpIPredicate.ne, write_base, zero_i32)):
-                        store_kernel(
+                        geglu_store_kernel(
                             ctx.accum,
-                            arith.addi(
-                                arith.constant(i32, band * max_col_tiles),
-                                chunk_first,
-                            ),
-                            tiles_this_chunk,
+                            arith.constant(i32, band * max_col_tiles),
+                            col_tiles,
                             out_slot.buf,
                             zero_i32,
                         )
                     out_slot.cons.release(1)
+            with else_(geglu_branch):
+                active_chunks = ctx.config[CFG_ACTIVE_CHUNKS]
+                for chunk in iron_range_(active_chunks):
+                    chunk_i = arith.index_cast(i32, chunk)
+                    chunk_first = arith.muli(
+                        chunk_i, arith.constant(i32, output_col_tiles)
+                    )
+                    remaining = arith.subi(col_tiles, chunk_first)
+                    tiles_this_chunk = arith.select(
+                        arith.cmpi(CmpIPredicate.slt, remaining,
+                                   arith.constant(i32, output_col_tiles)),
+                        remaining,
+                        arith.constant(i32, output_col_tiles),
+                    )
+                    for band in range(RING_SLOTS):
+                        out_slot = ctx.output[band]
+                        out_slot.prod.acquire(1)
+                        with if_(arith.cmpi(CmpIPredicate.ne, write_base, zero_i32)):
+                            store_kernel(
+                                ctx.accum,
+                                arith.addi(
+                                    arith.constant(i32, band * max_col_tiles),
+                                    chunk_first,
+                                ),
+                                tiles_this_chunk,
+                                out_slot.buf,
+                                zero_i32,
+                            )
+                        out_slot.cons.release(1)
 
     def control(ctx: ControlContext, buf, split, config):
         def tap(total: int, offset: int, length: int) -> TensorAccessPattern:
@@ -561,7 +592,7 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
             np.ndarray[(config_words,), np.dtype[np.int32]],
         ],
         compute,
-        [config_kernel, store_kernel, *kernels],
+        [config_kernel, store_kernel, geglu_store_kernel, *kernels],
     )
 
 

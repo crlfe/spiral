@@ -48,6 +48,9 @@ struct PlannedOutput {
 struct PlannedTrain {
   int32_t node_index = -1;
   std::vector<int32_t> node_indices;
+  // Per-wave flag: 1 means the wave reads the previous wave's drained output
+  // instead of the host activation input.
+  std::vector<uint8_t> wave_chained_input;
   const ggml_tensor* input_tensor = nullptr;
   int64_t column_offset = 0;
   std::vector<int32_t> active_col_tiles;
