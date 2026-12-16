@@ -19,8 +19,6 @@ constexpr int32_t kFormatCode = spiral::next::cmd::kFormatCode;
 constexpr size_t kInputBytes = cmd::kBcW * 4;
 constexpr size_t kConfigBytes = cmd::kBcW * 4;
 constexpr size_t kOutputBytes = cmd::kOutW * 4;
-constexpr size_t kOutputColTiles = cmd::kOutputColTiles;
-constexpr size_t kOutputChunks = cmd::kColTiles / kOutputColTiles;
 constexpr size_t kSourceBatchRows = 88;
 constexpr size_t kSourceChainedInput = 89;
 constexpr size_t kSourceOutputColTiles = 90;
@@ -48,9 +46,26 @@ bool geometry_fits_budgets(const TrainGeometry& g) {
              cmd::kAccumTileRowBudget;
 }
 
-TrainGeometry default_geometry(int32_t batch_rows) {
-  return TrainGeometry{batch_rows, cmd::kWaveRows, cmd::kOutputColTiles,
-                       cmd::kColTiles};
+TrainGeometry choose_geometry(int32_t tile_rows, int64_t input_rows,
+                              bool allow_batch) {
+  int32_t rows = 1;
+  if (allow_batch && input_rows > 1) {
+    rows = static_cast<int32_t>(std::min<int64_t>(
+        cmd::kMaxBatchRows, input_rows));
+  }
+  const int64_t denominator = rows;
+  auto floor_aligned = [&](int64_t budget, int32_t align) -> int32_t {
+    int64_t value = budget / denominator;
+    if (align > 1) value = (value / align) * align;
+    return static_cast<int32_t>(std::max<int64_t>(value, align));
+  };
+  const int32_t output_col_tiles =
+      floor_aligned(cmd::kOutputTileBudget, 4);
+  const int32_t wave_rows =
+      floor_aligned(cmd::kInputValueBudget, std::max(tile_rows, 1));
+  const int32_t max_col_tiles = static_cast<int32_t>(
+      std::max<int64_t>(1, cmd::kAccumTileRowBudget / denominator));
+  return TrainGeometry{rows, wave_rows, output_col_tiles, max_col_tiles};
 }
 
 // Per-group config arrays in the broadcast config object.
@@ -390,10 +405,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
   PlannedGraph planned;
   const int32_t group_unit_cols =
       cmd::kComputes * cmd::kRingSlots * kTileCols;
-  const int32_t max_col_tiles = cmd::kColTiles;
   const int32_t min_col_tiles = 1;
-  const int64_t chunk_capacity =
-      static_cast<int64_t>(cmd::kGroups) * group_unit_cols * max_col_tiles;
 
   auto build_ffn_chain = [&](int32_t node_index,
                              PlannedTrain& train) -> bool {
@@ -452,8 +464,6 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
       return false;
     }
     const int64_t input_rows = gate_in->ne[1] > 0 ? gate_in->ne[1] : 1;
-    const int32_t batch_rows = static_cast<int32_t>(std::max<int64_t>(
-        1, std::min<int64_t>(cmd::kMaxBatchRows, input_rows)));
     constexpr size_t kTileBytes = 576;
     constexpr size_t kTileWords = kTileBytes / 4;
     const int32_t tile_rows = 64;
@@ -461,16 +471,22 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     const size_t ring_slots = static_cast<size_t>(cmd::kRingSlots);
     const size_t groups = static_cast<size_t>(cmd::kGroups);
     const size_t unit_cols = computes * ring_slots * kTileCols;
-    if (cmd::kWaveRows <= 0 || cmd::kWaveRows % tile_rows != 0 ||
-        cmd::kOutputColTiles <= 0 ||
-        2 * static_cast<size_t>(cmd::kOutputColTiles) >
-            static_cast<size_t>(cmd::kColTiles)) {
+    const TrainGeometry geometry =
+        choose_geometry(tile_rows, input_rows, true);
+    if (!geometry_fits_budgets(geometry) || geometry.wave_rows <= 0 ||
+        geometry.wave_rows % tile_rows != 0 ||
+        geometry.output_col_tiles <= 0 ||
+        geometry.output_col_tiles % 4 != 0 ||
+        2 * static_cast<size_t>(geometry.output_col_tiles) >
+            static_cast<size_t>(geometry.max_col_tiles)) {
       return false;
     }
+    const int32_t batch_rows = geometry.batch_rows;
     const size_t output_col_tiles =
-        static_cast<size_t>(cmd::kOutputColTiles);
+        static_cast<size_t>(geometry.output_col_tiles);
     const size_t max_chunks_geglu =
-        static_cast<size_t>(cmd::kColTiles) / (2 * output_col_tiles);
+        static_cast<size_t>(geometry.max_col_tiles) /
+        (2 * output_col_tiles);
     const size_t object_tiles =
         (static_cast<size_t>(cmd::kSpW) * 4) / kTileBytes;
     if (object_tiles == 0) return false;
@@ -505,7 +521,8 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
       return false;
     }
     const size_t total_units_down = down_cols / unit_cols;
-    const size_t max_units_per_group = static_cast<size_t>(cmd::kColTiles);
+    const size_t max_units_per_group =
+        static_cast<size_t>(geometry.max_col_tiles);
     if (total_units_down == 0 ||
         total_units_down > groups * max_units_per_group) {
       return false;
@@ -520,7 +537,8 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
           static_cast<int32_t>(base_units + (g < extra_units ? 1 : 0));
     }
 
-    const size_t wave_k = static_cast<size_t>(cmd::kWaveRows) / tile_rows;
+    const size_t wave_k =
+        static_cast<size_t>(geometry.wave_rows) / tile_rows;
     const size_t k_tiles_geglu = rows / tile_rows;
     const size_t k_objects_geglu =
         (k_tiles_geglu + wave_k - 1) / wave_k;
@@ -536,11 +554,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     const size_t group_output_bytes =
         ring_slots * computes * kOutputBytes;
     const size_t wave0_output_bytes =
-        cols * 2 * static_cast<size_t>(cmd::kMaxBatchRows);
-    if (wave0_output_bytes >
-        active_groups_geglu * chunks_geglu * group_output_bytes) {
-      return false;
-    }
+        active_groups_geglu * chunks_geglu * group_output_bytes;
     if (down_input_bytes < wave0_output_bytes) return false;
 
     std::vector<size_t> down_chunks(active_groups_down, 0);
@@ -600,11 +614,11 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
       config_words[base + kSourceChainedInput] =
           static_cast<uint32_t>(wave == 1 ? 1 : 0);
       config_words[base + kSourceOutputColTiles] =
-          static_cast<uint32_t>(cmd::kOutputColTiles);
+          static_cast<uint32_t>(geometry.output_col_tiles);
       config_words[base + kSourceWaveRows] =
-          static_cast<uint32_t>(cmd::kWaveRows);
+          static_cast<uint32_t>(geometry.wave_rows);
       config_words[base + kSourceMaxColTiles] =
-          static_cast<uint32_t>(cmd::kColTiles);
+          static_cast<uint32_t>(geometry.max_col_tiles);
     };
 
     const size_t slot_bytes = static_cast<size_t>(cmd::kSpW) * 4;
@@ -615,8 +629,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
                           node_index + 3};
     train.wave_chained_input = {0, 1};
     train.input_tensor = gate_in;
-    train.geometry = default_geometry(batch_rows);
-    if (!geometry_fits_budgets(train.geometry)) return false;
+    train.geometry = geometry;
     train.active_col_tiles = down_active;
     train.train.weights.resize(groups);
     size_t weight_offset = 0;
@@ -812,6 +825,15 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
         weight->type == GGML_TYPE_Q4_0 ? 2 : 14;
     const int32_t node_tile_rows =
         (kFormatCode == 0) ? (node_format == 2 ? 64 : 256) : cmd::kTileRows;
+    const TrainGeometry geometry = choose_geometry(
+        node_tile_rows, input->ne[1] > 0 ? input->ne[1] : 1,
+        node_format == 2);
+    if (!geometry_fits_budgets(geometry) ||
+        geometry.wave_rows <= 0 ||
+        geometry.wave_rows % node_tile_rows != 0 ||
+        geometry.output_col_tiles <= 0) {
+      continue;
+    }
     const size_t node_tile_bytes = node_format == 2 ? 576 : 3392;
     const size_t node_tile_words = node_tile_bytes / 4;
     const int32_t object_tiles = static_cast<int32_t>(
@@ -837,7 +859,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     if (!cmd::kBroadcastAll) {
       int64_t virtual_cols = cols;
       const int64_t max_units_per_chunk_early =
-          static_cast<int64_t>(cmd::kGroups) * max_col_tiles;
+          static_cast<int64_t>(cmd::kGroups) * geometry.max_col_tiles;
       for (int32_t next_index = node_index + 1;
            next_index < graph.n_nodes; ++next_index) {
         if (consumed[static_cast<size_t>(next_index)]) continue;
@@ -897,14 +919,15 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     const size_t k_tiles_total =
         static_cast<size_t>(rows / node_tile_rows);
     const size_t wave_k_tiles = std::max<size_t>(
-        1, static_cast<size_t>(cmd::kWaveRows) /
+        1, static_cast<size_t>(geometry.wave_rows) /
                static_cast<size_t>(node_tile_rows));
     const size_t waves_per_phase =
         (k_tiles_total + wave_k_tiles - 1) / wave_k_tiles;
     const int64_t unit_cols =
         static_cast<int64_t>(group_unit_cols) * min_col_tiles;
     if (cols % unit_cols != 0) continue;
-    const int64_t max_units_per_group = max_col_tiles / min_col_tiles;
+    const int64_t max_units_per_group =
+        geometry.max_col_tiles / min_col_tiles;
     const int64_t total_units_all = cols / unit_cols;
     const int64_t max_units_per_chunk =
         static_cast<int64_t>(cmd::kGroups) * max_units_per_group;
@@ -983,11 +1006,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     const uint32_t full_object_words = static_cast<uint32_t>(
         static_cast<size_t>(object_tiles) * node_tile_words);
 
-    const int32_t batch_rows = node_format == 2
-        ? static_cast<int32_t>(std::max<int64_t>(
-              1, std::min<int64_t>(cmd::kMaxBatchRows,
-                                   input->ne[1] > 0 ? input->ne[1] : 1)))
-        : 1;
+    const int32_t batch_rows = geometry.batch_rows;
     auto build_phases = [&](const std::vector<size_t>& phase_indices,
                             bool merged) -> PlannedTrain {
       const size_t pcount = phase_indices.size();
@@ -997,8 +1016,9 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
       for (size_t g = 0; g < active.size(); ++g) {
         if (active[g] > 0) {
           active_chunks[g] =
-              (static_cast<size_t>(active[g]) + kOutputColTiles - 1) /
-              kOutputColTiles;
+              (static_cast<size_t>(active[g]) +
+               static_cast<size_t>(geometry.output_col_tiles) - 1) /
+              static_cast<size_t>(geometry.output_col_tiles);
         }
         output_prefix[g + 1] =
             output_prefix[g] + active_chunks[g] * group_output_chunk_bytes;
@@ -1007,7 +1027,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
       const size_t output_bytes = total_phases * phase_output_bytes;
       PlannedTrain train;
       train.node_index = batch[0].node_index;
-      train.geometry = default_geometry(batch_rows);
+      train.geometry = geometry;
       for (const BatchItem& item : batch) {
         train.node_indices.push_back(item.node_index);
       }
@@ -1117,11 +1137,11 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
                   static_cast<uint32_t>(batch_rows);
               train.config_words[base + kSourceChainedInput] = 0;
               train.config_words[base + kSourceOutputColTiles] =
-                  static_cast<uint32_t>(cmd::kOutputColTiles);
+                  static_cast<uint32_t>(geometry.output_col_tiles);
               train.config_words[base + kSourceWaveRows] =
-                  static_cast<uint32_t>(cmd::kWaveRows);
+                  static_cast<uint32_t>(geometry.wave_rows);
               train.config_words[base + kSourceMaxColTiles] =
-                  static_cast<uint32_t>(cmd::kColTiles);
+                  static_cast<uint32_t>(geometry.max_col_tiles);
               set_group_schedule(base, j, active[j]);
             }
           } else {
@@ -1135,11 +1155,11 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
                 static_cast<uint32_t>(batch_rows);
             train.config_words[base + kSourceChainedInput] = 0;
             train.config_words[base + kSourceOutputColTiles] =
-                static_cast<uint32_t>(cmd::kOutputColTiles);
+                static_cast<uint32_t>(geometry.output_col_tiles);
             train.config_words[base + kSourceWaveRows] =
-                static_cast<uint32_t>(cmd::kWaveRows);
+                static_cast<uint32_t>(geometry.wave_rows);
             train.config_words[base + kSourceMaxColTiles] =
-                static_cast<uint32_t>(cmd::kColTiles);
+                static_cast<uint32_t>(geometry.max_col_tiles);
             set_group_schedule(base, g, active[g]);
           }
           (void)spec;
@@ -1223,9 +1243,11 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
                   out.compute = compute;
                   out.col_tile = col_tile;
                   const size_t chunk =
-                      static_cast<size_t>(col_tile) / kOutputColTiles;
+                      static_cast<size_t>(col_tile) /
+                      static_cast<size_t>(geometry.output_col_tiles);
                   const size_t chunk_tile =
-                      static_cast<size_t>(col_tile) % kOutputColTiles;
+                      static_cast<size_t>(col_tile) %
+                      static_cast<size_t>(geometry.output_col_tiles);
                   out.io_offset =
                       group_io_base + chunk * group_output_chunk_bytes +
                       wide_base + chunk_tile * kTileOutBytes;

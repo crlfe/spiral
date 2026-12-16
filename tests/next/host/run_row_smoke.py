@@ -26,9 +26,9 @@ def main() -> int:
             "--computes",
             "4",
             "--max-col-tiles",
-            "32",
+            "24",
             "--output-col-tiles",
-            "16",
+            "4",
             "--wave-rows",
             "256",
             "--batch-rows",
@@ -85,6 +85,25 @@ def main() -> int:
         check=True,
     )
     subprocess.run([str(exe), str(case), xclbin, "2"], check=True)
+
+    # The same template must also run a one-row decode case with runtime
+    # max-columns/large-K geometry rather than the template's prefill default.
+    decode_case = BUILD / "decode_case"
+    subprocess.run(
+        [
+            sys.executable,
+            str(HERE / "gen_smoke.py"),
+            str(decode_case),
+            "--rows",
+            "256",
+            "--cols",
+            "512",
+            "--vecs",
+            "1",
+        ],
+        check=True,
+    )
+    subprocess.run([str(exe), str(decode_case), xclbin, "2"], check=True)
 
     ffn_case = BUILD / "ffn_case"
     subprocess.run(

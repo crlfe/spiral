@@ -427,15 +427,30 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
   if (total_rows == 0) return true;
 
   const auto& planned0 = entry.chunks[0].planned;
-  const int32_t batch_rows = planned0.geometry.batch_rows > 0
-                                 ? planned0.geometry.batch_rows
-                                 : 1;
+  const auto& geometry = planned0.geometry;
+  const int32_t batch_rows = geometry.batch_rows;
   if (batch_rows < 1 ||
-      batch_rows > spiral::next::cmd::kMaxBatchRows) {
+      batch_rows > spiral::next::cmd::kMaxBatchRows ||
+      geometry.wave_rows <= 0 || geometry.output_col_tiles <= 0 ||
+      geometry.max_col_tiles <= 0) {
+    return false;
+  }
+  if (static_cast<int64_t>(geometry.wave_rows) * batch_rows >
+          spiral::next::cmd::kInputValueBudget ||
+      static_cast<int64_t>(geometry.output_col_tiles) * batch_rows >
+          spiral::next::cmd::kOutputTileBudget ||
+      static_cast<int64_t>(geometry.max_col_tiles) * batch_rows >
+          spiral::next::cmd::kAccumTileRowBudget) {
     return false;
   }
   for (const Chunk& chunk : entry.chunks) {
-    if (chunk.planned.geometry.batch_rows != batch_rows) return false;
+    const auto& other = chunk.planned.geometry;
+    if (other.batch_rows != geometry.batch_rows ||
+        other.wave_rows != geometry.wave_rows ||
+        other.output_col_tiles != geometry.output_col_tiles ||
+        other.max_col_tiles != geometry.max_col_tiles) {
+      return false;
+    }
   }
 
   std::vector<int32_t> output_ids;
@@ -471,7 +486,7 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
   constexpr size_t kTileOutBytes = 32;
   const int32_t bands = spiral::next::cmd::kRingSlots;
   const int32_t computes = spiral::next::cmd::kComputes;
-  const int32_t max_col_tiles = spiral::next::cmd::kColTiles;
+  const int32_t max_col_tiles = geometry.max_col_tiles;
 
   const auto& first_waves = planned0.train.waves;
   if (first_waves.empty()) return false;
@@ -505,14 +520,18 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
   const size_t step_bytes = step_rows * 2;
   if (rows % static_cast<int64_t>(step_rows) != 0) return false;
   const size_t k_tiles_total = static_cast<size_t>(rows) / step_rows;
-  if (k_tiles_total == 0 || spiral::next::cmd::kWaveRows <= 0) return false;
-  const size_t step_rows_per_object =
-      static_cast<size_t>(spiral::next::cmd::kWaveRows) / step_rows;
+  if (k_tiles_total == 0) return false;
+  const size_t wave_rows = static_cast<size_t>(geometry.wave_rows);
+  if (wave_rows % step_rows != 0) return false;
+  const size_t step_rows_per_object = wave_rows / step_rows;
   if (step_rows_per_object == 0) return false;
   const size_t input_object_bytes =
-      static_cast<size_t>(spiral::next::cmd::kWaveRows) * 2 *
-      static_cast<size_t>(spiral::next::cmd::kMaxBatchRows);
-  if (input_object_bytes == 0) return false;
+      static_cast<size_t>(spiral::next::cmd::kBcW) * 4;
+  if (input_object_bytes == 0 ||
+      wave_rows * static_cast<size_t>(batch_rows) * 2 >
+          input_object_bytes) {
+    return false;
+  }
   std::vector<int32_t> wave_k_tiles = planned0.train.wave_k_tiles;
   if (wave_k_tiles.empty()) wave_k_tiles.assign(waves_count, 1);
   if (wave_k_tiles.size() != waves_count) return false;
@@ -520,7 +539,6 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
   if (chained.empty()) chained.assign(waves_count, 0);
   if (chained.size() != waves_count) return false;
   for (const Chunk& chunk : entry.chunks) {
-    if (chunk.planned.geometry.batch_rows != batch_rows) return false;
     if (chunk.planned.train.waves.size() != waves_count) return false;
     if (!chunk.planned.train.wave_k_tiles.empty() &&
         chunk.planned.train.wave_k_tiles != wave_k_tiles) {
@@ -547,12 +565,13 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
         static_cast<size_t>(total_rows * cols), 0);
   }
 
-  const size_t max_batch_rows =
-      static_cast<size_t>(spiral::next::cmd::kMaxBatchRows);
-  const size_t wave_rows = static_cast<size_t>(spiral::next::cmd::kWaveRows);
   const size_t row_out_bytes =
-      static_cast<size_t>(spiral::next::cmd::kOutW) * 4 / max_batch_rows;
-  if (row_out_bytes == 0) return false;
+      static_cast<size_t>(geometry.output_col_tiles) * kTileOutBytes;
+  if (row_out_bytes == 0 ||
+      row_out_bytes * static_cast<size_t>(batch_rows) >
+          static_cast<size_t>(spiral::next::cmd::kOutW) * 4) {
+    return false;
+  }
 
   std::vector<uint16_t> activation(
       static_cast<size_t>(rows) * static_cast<size_t>(batch_rows), 0);

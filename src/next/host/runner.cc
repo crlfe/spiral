@@ -349,7 +349,7 @@ TrainWeights Runner::prepare(const Train& train, const WeightSource* sources,
         }
         col_tiles = group_sources / (kRingSlots * kComputes);
       }
-      if (col_tiles == 0 || col_tiles > static_cast<size_t>(kColTiles)) {
+      if (col_tiles == 0 || col_tiles > static_cast<size_t>(kAccumTileRowBudget)) {
         throw std::runtime_error("split sources have invalid col_tiles");
       }
       const size_t waves = train.waves.size();
@@ -459,7 +459,7 @@ TrainWeights Runner::prepare(const Train& train, const WeightSource* sources,
             col_tiles = group_sources / (kRingSlots * kComputes);
           }
           if (col_tiles == 0) continue;
-          if (col_tiles > static_cast<size_t>(kColTiles)) {
+          if (col_tiles > static_cast<size_t>(kAccumTileRowBudget)) {
             throw std::runtime_error("split sources have invalid col_tiles");
           }
           const size_t row_entries =
