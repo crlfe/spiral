@@ -823,6 +823,30 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
       packed.push_back(std::move(train));
     }
   }
+  // Small isolated matmuls are dominated by the per-entry launch floor on the
+  // NPU.  When a graph has enough NPU work to amortise host fallback, leave
+  // singleton tiny matmuls to the CPU fallback so their weights remain in the
+  // host placeholder and they execute alongside the other host ops.
+  constexpr int64_t kCpuOffloadMaxWeightElems = 512 * 1024;
+  if (packed.size() >= 8) {
+    std::vector<PlannedTrain> kept;
+    kept.reserve(packed.size());
+    for (PlannedTrain& train : packed) {
+      bool offload = false;
+      if (train.node_indices.size() == 1 && train.node_index >= 0 &&
+          train.node_index < graph.n_nodes) {
+        const ggml_tensor* node = graph.nodes[train.node_index];
+        const ggml_tensor* weight =
+            node != nullptr ? node->src[0] : nullptr;
+        if (weight != nullptr && weight->ne[0] > 0 && weight->ne[1] > 0 &&
+            weight->ne[0] * weight->ne[1] <= kCpuOffloadMaxWeightElems) {
+          offload = true;
+        }
+      }
+      if (!offload) kept.push_back(std::move(train));
+    }
+    if (!kept.empty()) packed = std::move(kept);
+  }
   planned.trains = std::move(packed);
   return planned;
 }

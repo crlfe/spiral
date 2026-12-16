@@ -117,5 +117,49 @@ int main() {
   std::cout << "PASS: planner 1536x512 Q4_0, " << waves << " waves, "
             << active_groups << " active groups, " << train.weights.size()
             << " weight sources\n";
+
+  // Singleton tiny matmuls are left to host fallback once enough NPU trains
+  // amortise the switch, while larger matmuls remain planned.
+  constexpr int32_t kSmallNodes = 8;
+  std::vector<std::vector<uint8_t>> small_weights(
+      kSmallNodes,
+      std::vector<uint8_t>(static_cast<size_t>(256) *
+                           static_cast<size_t>(kColumnStride)));
+  std::vector<std::vector<uint16_t>> small_inputs(kSmallNodes,
+                                                  std::vector<uint16_t>(kRows));
+  std::vector<ggml_tensor> small_w(kSmallNodes);
+  std::vector<ggml_tensor> small_in(kSmallNodes);
+  std::vector<ggml_tensor> small_out(kSmallNodes);
+  std::vector<ggml_tensor*> graph2_nodes(kSmallNodes + 1);
+  for (int32_t i = 0; i < kSmallNodes; ++i) {
+    small_w[i].type = GGML_TYPE_Q4_0;
+    small_w[i].ne[0] = kRows;
+    small_w[i].ne[1] = 256;
+    small_w[i].nb[1] = static_cast<size_t>(kColumnStride);
+    small_w[i].data = small_weights[i].data();
+    small_in[i].type = GGML_TYPE_BF16;
+    small_in[i].ne[0] = kRows;
+    small_in[i].ne[1] = 1;
+    small_in[i].nb[1] = kRows * sizeof(uint16_t);
+    small_in[i].data = small_inputs[i].data();
+    small_out[i].op = GGML_OP_MUL_MAT;
+    small_out[i].src[0] = &small_w[i];
+    small_out[i].src[1] = &small_in[i];
+    graph2_nodes[i] = &small_out[i];
+  }
+  ggml_tensor large_out{};
+  large_out.op = GGML_OP_MUL_MAT;
+  large_out.src[0] = &weight;
+  large_out.src[1] = &input;
+  graph2_nodes[kSmallNodes] = &large_out;
+  ggml_cgraph graph2{};
+  graph2.n_nodes = kSmallNodes + 1;
+  graph2.nodes = graph2_nodes.data();
+  const PlannedGraph planned2 = planner.plan(graph2);
+  check(planned2.trains.size() == 1, "expected small matmuls to fall back");
+  check(planned2.trains[0].node_index == kSmallNodes,
+        "expected the large matmul to remain planned");
+  std::cout << "PASS: planner offloads " << kSmallNodes
+            << " singleton small matmuls, keeps large matmul\n";
   return 0;
 }
