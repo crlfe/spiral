@@ -52,6 +52,7 @@ struct PlannedTrain {
   // instead of the host activation input.
   std::vector<uint8_t> wave_chained_input;
   const ggml_tensor* input_tensor = nullptr;
+  int32_t batch_rows = 1;
   int64_t column_offset = 0;
   std::vector<int32_t> active_col_tiles;
   std::vector<PlannedOutput> outputs;

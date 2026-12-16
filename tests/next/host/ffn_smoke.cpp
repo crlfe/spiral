@@ -34,11 +34,11 @@ int main(int argc, char** argv) {
   }
   const std::string dir = argv[1];
   const std::string xclbin = argv[2];
-  int k = 0, hidden = 0, cols = 0, down_cols = 0;
+  int k = 0, hidden = 0, cols = 0, down_cols = 0, vecs = 1;
   {
     std::ifstream meta(dir + "/meta.txt");
     if (!meta) throw std::runtime_error("cannot open meta.txt");
-    meta >> k >> hidden >> cols >> down_cols;
+    meta >> k >> hidden >> cols >> down_cols >> vecs;
   }
   if (k <= 0 || hidden <= 0 || cols <= 0 || down_cols <= 0) {
     throw std::runtime_error("invalid FFN smoke meta");
@@ -63,17 +63,22 @@ int main(int argc, char** argv) {
   down_w.data = down_raw.data();
   in.type = GGML_TYPE_BF16;
   in.ne[0] = k;
-  in.ne[1] = 1;
+  in.ne[1] = vecs;
   in.nb[1] = k * 2;
   in.data = input.data();
 
-  std::vector<float> gv(hidden), uv(hidden), glv(hidden), dv(down_cols);
+  const size_t out_elems =
+      static_cast<size_t>(vecs) * static_cast<size_t>(down_cols);
+  std::vector<float> gv(static_cast<size_t>(vecs) * hidden);
+  std::vector<float> uv(static_cast<size_t>(vecs) * hidden);
+  std::vector<float> glv(static_cast<size_t>(vecs) * hidden);
+  std::vector<float> dv(out_elems);
   gate.op = GGML_OP_MUL_MAT;
   gate.type = GGML_TYPE_F32;
   gate.src[0] = &gate_w;
   gate.src[1] = &in;
   gate.ne[0] = hidden;
-  gate.ne[1] = 1;
+  gate.ne[1] = vecs;
   gate.nb[1] = hidden * 4;
   gate.data = gv.data();
   up.op = GGML_OP_MUL_MAT;
@@ -81,7 +86,7 @@ int main(int argc, char** argv) {
   up.src[0] = &up_w;
   up.src[1] = &in;
   up.ne[0] = hidden;
-  up.ne[1] = 1;
+  up.ne[1] = vecs;
   up.nb[1] = hidden * 4;
   up.data = uv.data();
   glu.op = GGML_OP_GLU;
@@ -90,7 +95,7 @@ int main(int argc, char** argv) {
   glu.src[0] = &gate;
   glu.src[1] = &up;
   glu.ne[0] = hidden;
-  glu.ne[1] = 1;
+  glu.ne[1] = vecs;
   glu.nb[0] = 4;
   glu.nb[1] = hidden * 4;
   glu.data = glv.data();
@@ -99,7 +104,7 @@ int main(int argc, char** argv) {
   down.src[0] = &down_w;
   down.src[1] = &glu;
   down.ne[0] = down_cols;
-  down.ne[1] = 1;
+  down.ne[1] = vecs;
   down.nb[1] = down_cols * 4;
   down.data = dv.data();
 
@@ -122,16 +127,17 @@ int main(int argc, char** argv) {
     return 1;
   }
   const auto* want = reinterpret_cast<const uint16_t*>(expected.data());
-  std::vector<uint16_t> got(static_cast<size_t>(down_cols));
+  std::vector<uint16_t> got(out_elems);
   ggml_fp32_to_bf16_row_ref(
-      dv.data(), reinterpret_cast<ggml_bf16_t*>(got.data()), down_cols);
+      dv.data(), reinterpret_cast<ggml_bf16_t*>(got.data()),
+      static_cast<int64_t>(out_elems));
   // The native bf16 tanh in the GEGLU epilogue is an approximation; compare
   // against the matching bf16 reference by error relative to the output scale
   // (same convention as the production GEGLU chain test).
   double max_abs = 0.0;
   double max_ref = 0.0;
   int worst_ulp = 0;
-  for (int i = 0; i < down_cols; ++i) {
+  for (size_t i = 0; i < out_elems; ++i) {
     const float g = ggml_bf16_to_fp32(
         *reinterpret_cast<const ggml_bf16_t*>(&got[i]));
     const float w = ggml_bf16_to_fp32(

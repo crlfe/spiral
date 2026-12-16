@@ -82,11 +82,13 @@ def main(argv=None) -> int:
     parser.add_argument("--k", type=int, default=256)
     parser.add_argument("--hidden", type=int, default=6144)
     parser.add_argument("--cols", type=int, default=1536)
+    parser.add_argument("--vecs", type=int, default=1)
     args = parser.parse_args(argv)
     args.out.mkdir(parents=True, exist_ok=True)
     k = args.k
     hidden = args.hidden
     cols = args.cols
+    vecs = args.vecs
     gate_raw, gate_w = make_q4(k, hidden, 1)
     up_raw, up_w = make_q4(k, hidden, 2)
     # Sparse identity-style down projection samples hidden rows across every
@@ -94,18 +96,18 @@ def main(argv=None) -> int:
     picks = (np.arange(cols, dtype=np.int64) * 257) % hidden
     down_raw = make_sparse_down(hidden, cols, picks)
     rng = np.random.default_rng(4)
-    x = bf32(rng.integers(-2, 3, k).astype(np.float32))
+    x = bf32(rng.integers(-2, 3, size=(vecs, k)).astype(np.float32))
     gate = bf32(x @ gate_w)
     up = bf32(x @ up_w)
     hidden_out = geglu(gate, up).astype(BF16)
-    expected = hidden_out[picks]
+    expected = hidden_out[:, picks]
     (args.out / "gate.raw").write_bytes(gate_raw.tobytes())
     (args.out / "up.raw").write_bytes(up_raw.tobytes())
     (args.out / "down.raw").write_bytes(down_raw.tobytes())
     (args.out / "input.bin").write_bytes(x.astype(BF16).tobytes())
     (args.out / "expected.bin").write_bytes(expected.tobytes())
     (args.out / "meta.txt").write_text(
-        f"{k} {hidden} {cols} 1536\n"
+        f"{k} {hidden} {cols} 1536 {vecs}\n"
     )
     print(
         f"wrote {args.out} (FFN {k}->{hidden}->{cols} q4_0 smoke fixture)"

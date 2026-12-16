@@ -1,5 +1,6 @@
 // GEGLU output pass: combine paired gate/up f32 accumulator tiles into one
-// bf16 tile.  The input accumulation order is [gate, up] per output tile.
+// bf16 tile for each activation row. The input accumulation order is
+// [gate, up] per output tile; accumulator tiles are [tile][row][16].
 
 #include <stdint.h>
 
@@ -48,14 +49,25 @@ extern "C" void next_store_geglu_tile(const float* accum,
                                       int32_t accum_tile_base,
                                       int32_t accum_tiles,
                                       bfloat16* out,
-                                      int32_t out_tile_base) {
+                                      int32_t out_tile_base,
+                                      int32_t rows,
+                                      int32_t row_stride_tiles) {
   NEXT_TILE_EARLY_RETURN();
   aie::scoped_mode rounding{aie::rounding_mode::conv_even};
+  if (rows <= 0) rows = 1;
   const int32_t result_tiles = accum_tiles / 2;
-  const float* base = accum + accum_tile_base * 16;
-  for (int32_t t = 0; t < result_tiles; ++t) {
-    const HalfVecF gate_v = aie::load_v<16>(base + (2 * t + 0) * 16);
-    const HalfVecF up_v = aie::load_v<16>(base + (2 * t + 1) * 16);
-    aie::store_v(out + (out_tile_base + t) * 16, geglu(gate_v, up_v));
+  for (int32_t r = 0; r < rows; ++r) {
+    for (int32_t t = 0; t < result_tiles; ++t) {
+      const float* gate =
+          accum +
+          ((accum_tile_base + 2 * t + 0) * rows + r) * 16;
+      const float* up =
+          accum +
+          ((accum_tile_base + 2 * t + 1) * rows + r) * 16;
+      const HalfVecF gate_v = aie::load_v<16>(gate);
+      const HalfVecF up_v = aie::load_v<16>(up);
+      aie::store_v(out + (out_tile_base + r * row_stride_tiles + t) * 16,
+                   geglu(gate_v, up_v));
+    }
   }
 }

@@ -23,6 +23,13 @@ namespace spiral::next::tile {
 constexpr int kTileCols = 16;
 constexpr int kOutputsElems = kTileCols;
 
+// Per-compute runtime config words written by next_config_copy.
+constexpr int kCfgRows = 25;
+constexpr int kCfgChainedInput = 26;
+constexpr int kCfgMaxRows = 27;
+constexpr int kCfgOutputColTiles = 28;
+constexpr int kCfgWaveRows = 29;
+
 using VecF = aie::vector<float, kTileCols>;
 using VecBf = aie::vector<bfloat16, kTileCols>;
 

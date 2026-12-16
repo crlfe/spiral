@@ -1,6 +1,6 @@
-// Softcap output epilogue: y = cap * tanh(x / cap), applied to one f32
-// accumulator tile before narrowing to bf16. Config words carry the two f32
-// scale factors bit-exactly.
+// Softcap output epilogue: y = cap * tanh(x / cap), applied to each f32
+// accumulator tile row before narrowing to bf16. Config words carry the two
+// f32 scale factors bit-exactly; accumulators are [tile][row][16].
 
 #include <stdint.h>
 
@@ -37,15 +37,21 @@ extern "C" void next_store_softcap_tile(const float* accum,
                                         bfloat16* out,
                                         int32_t out_tile_base,
                                         int32_t cap_word,
-                                        int32_t inv_word) {
+                                        int32_t inv_word,
+                                        int32_t rows,
+                                        int32_t row_stride_tiles) {
   NEXT_TILE_EARLY_RETURN();
   aie::scoped_mode rounding{aie::rounding_mode::conv_even};
+  if (rows <= 0) rows = 1;
   const float cap = bits_to_float(cap_word);
   const float inv = bits_to_float(inv_word);
-  const float* base = accum + accum_tile_base * kOutputsElems;
-  for (int32_t t = 0; t < tile_count; ++t) {
-    const VecF v = aie::load_v<kOutputsElems>(base + t * kOutputsElems);
-    aie::store_v(out + (out_tile_base + t) * kOutputsElems,
-                 softcap(v, cap, inv));
+  for (int32_t r = 0; r < rows; ++r) {
+    for (int32_t t = 0; t < tile_count; ++t) {
+      const VecF v = aie::load_v<kOutputsElems>(
+          accum + ((accum_tile_base + t) * rows + r) * kOutputsElems);
+      aie::store_v(
+          out + (out_tile_base + r * row_stride_tiles + t) * kOutputsElems,
+          softcap(v, cap, inv));
+    }
   }
 }

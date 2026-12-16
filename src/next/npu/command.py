@@ -34,6 +34,7 @@ LAYOUT_FIELDS = (
     ("kFormatCode", "format_code", 2),
     ("kTileRows", "tile_rows", 64),
     ("kWaveRows", "wave_rows", None),
+    ("kMaxBatchRows", "batch_rows", 1),
     ("kBroadcastAll", "broadcast_all", 0),
     ("kMaxWaves", "max_waves", None),
     ("kBcW", "bc_w", None),

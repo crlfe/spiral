@@ -105,6 +105,13 @@ CFG_ACTIVE_CHUNKS = 24
 CFG_EPILOGUE = 13
 CFG_SOFTCAP = 14
 CFG_SOFTINV = 15
+CFG_ROWS = 25
+CFG_CHAINED_INPUT = 26
+CFG_MAX_ROWS = 27
+CFG_OUTPUT_COL_TILES = 28
+CFG_WAVE_ROWS = 29
+SRC_BATCH_ROWS = 88
+SRC_CHAINED_INPUT = 89
 
 Q4_0_TILE_SOURCE = NPU_DIR / "q4_0_tile.aie.cc"
 Q6_K_TILE_SOURCE = NPU_DIR / "q6_k_tile.aie.cc"
@@ -156,7 +163,7 @@ FORMATS = {
     "mixed": {
         "code": 0,
         "tile_rows": 0,
-        "wave_rows": 1024,
+        "wave_rows": 256,
         "kernels": (
             KernelSpec(
                 "q4_0_tile",
@@ -195,6 +202,7 @@ def make_layout(
     format: str,
     wave_rows: int,
     output_col_tiles: int = 0,
+    batch_rows: int = 1,
 ):
     """Return the resolved layout and design config."""
     spec = FORMATS[format]
@@ -209,15 +217,17 @@ def make_layout(
         raise ValueError(
             "max_col_tiles must be divisible by output_col_tiles"
         )
+    if batch_rows < 1 or batch_rows > 16:
+        raise ValueError("batch_rows must be in 1..16")
     config = DesignConfig(
         groups=groups,
         computes_per_group=computes,
-        input_bcast_bytes=wave_rows * 2,
-        output_bytes=output_col_tiles * 32,
-        accum_bytes=RING_SLOTS * max_col_tiles * 64,
+        input_bcast_bytes=wave_rows * 2 * batch_rows,
+        output_bytes=output_col_tiles * 32 * batch_rows,
+        accum_bytes=RING_SLOTS * max_col_tiles * 64 * batch_rows,
         config_bytes=CONFIG_LEN * 4,
     )
-    return spec, config, wave_rows, output_col_tiles
+    return spec, config, wave_rows, output_col_tiles, batch_rows
 
 
 def build(
@@ -229,9 +239,11 @@ def build(
     wave_rows: int = 0,
     early_return: bool = False,
     output_col_tiles: int = 0,
+    batch_rows: int = 1,
 ):
-    spec, config, _, output_col_tiles = make_layout(
-        groups, computes, max_col_tiles, format, wave_rows, output_col_tiles
+    spec, config, _, output_col_tiles, batch_rows = make_layout(
+        groups, computes, max_col_tiles, format, wave_rows, output_col_tiles,
+        batch_rows
     )
     output_chunks = max_col_tiles // output_col_tiles
     if broadcast_all and output_chunks != 1:
@@ -257,7 +269,7 @@ def build(
                 np.ndarray[(sp_w,), np.dtype[np.int32]],
                 np.ndarray[(bc_w,), np.dtype[np.int32]],
                 np.ndarray[(CONFIG_LEN,), np.dtype[np.int32]],
-                np.ndarray[(RING_SLOTS * max_col_tiles * 16,), np.dtype[np.float32]],
+                np.ndarray[(RING_SLOTS * max_col_tiles * 16 * batch_rows,), np.dtype[np.float32]],
                 np.int32,
                 np.int32,
                 np.int32,
@@ -273,10 +285,12 @@ def build(
     store_kernel = iron.ExternalFunction(
         "next_store_tile",
         arg_types=[
-            np.ndarray[(RING_SLOTS * max_col_tiles * 16,), np.dtype[np.float32]],
+            np.ndarray[(RING_SLOTS * max_col_tiles * 16 * batch_rows,), np.dtype[np.float32]],
             np.int32,
             np.int32,
             np.ndarray[(out_w,), np.dtype[np.int32]],
+            np.int32,
+            np.int32,
             np.int32,
         ],
         include_dirs=[str(SRC_ROOT)],
@@ -286,10 +300,12 @@ def build(
     geglu_store_kernel = iron.ExternalFunction(
         "next_store_geglu_tile",
         arg_types=[
-            np.ndarray[(RING_SLOTS * max_col_tiles * 16,), np.dtype[np.float32]],
+            np.ndarray[(RING_SLOTS * max_col_tiles * 16 * batch_rows,), np.dtype[np.float32]],
             np.int32,
             np.int32,
             np.ndarray[(out_w,), np.dtype[np.int32]],
+            np.int32,
+            np.int32,
             np.int32,
         ],
         include_dirs=[str(SRC_ROOT)],
@@ -300,10 +316,12 @@ def build(
     softcap_store_kernel = iron.ExternalFunction(
         "next_store_softcap_tile",
         arg_types=[
-            np.ndarray[(RING_SLOTS * max_col_tiles * 16,), np.dtype[np.float32]],
+            np.ndarray[(RING_SLOTS * max_col_tiles * 16 * batch_rows,), np.dtype[np.float32]],
             np.int32,
             np.int32,
             np.ndarray[(out_w,), np.dtype[np.int32]],
+            np.int32,
+            np.int32,
             np.int32,
             np.int32,
             np.int32,
@@ -335,6 +353,12 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
   dst[{CFG_SPLIT_WORDS}] = src[{SRC_GROUP_TAIL_WORDS} + group];
   dst[{CFG_COL_TILES}] = src[{SRC_GROUP_COL_TILES} + group];
   dst[{CFG_ACTIVE_CHUNKS}] = src[{SRC_GROUP_ACTIVE_CHUNKS} + group];
+  const int32_t rows = src[{SRC_BATCH_ROWS}];
+  dst[{CFG_ROWS}] = rows > 0 ? rows : 1;
+  dst[{CFG_CHAINED_INPUT}] = src[{SRC_CHAINED_INPUT}];
+  dst[{CFG_MAX_ROWS}] = {batch_rows};
+  dst[{CFG_OUTPUT_COL_TILES}] = {output_col_tiles};
+  dst[{CFG_WAVE_ROWS}] = {wave_rows};
 }}
 """,
     )
@@ -352,6 +376,8 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
         one_i32 = arith.constant(i32, 1)
         two_i32 = arith.constant(i32, 2)
         three_i32 = arith.constant(i32, 3)
+        rows_value = ctx.config[CFG_ROWS]
+        out_col_tiles_i32 = arith.constant(i32, output_col_tiles)
 
         def invoke(kernel, packed, act_buf, band, first, tiles,
                    k_index, clear):
@@ -507,6 +533,8 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                             col_tiles,
                             out_slot.buf,
                             zero_i32,
+                            rows_value,
+                            out_col_tiles_i32,
                         )
                     out_slot.cons.release(1)
             with else_(geglu_branch):
@@ -542,6 +570,8 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                                     zero_i32,
                                     ctx.config[CFG_SOFTCAP],
                                     ctx.config[CFG_SOFTINV],
+                                    rows_value,
+                                    out_col_tiles_i32,
                                 )
                             out_slot.cons.release(1)
                 with else_(softcap_branch):
@@ -572,6 +602,8 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                                     tiles_this_chunk,
                                     out_slot.buf,
                                     zero_i32,
+                                    rows_value,
+                                    out_col_tiles_i32,
                                 )
                             out_slot.cons.release(1)
 
@@ -669,11 +701,12 @@ def train_tile(
     wave_rows: iron.CompileTime[int] = 0,
     early_return: iron.CompileTime[int] = 0,
     output_col_tiles: iron.CompileTime[int] = 0,
+    batch_rows: iron.CompileTime[int] = 1,
 ):
     return build(
         groups, computes, max_col_tiles, format,
         bool(broadcast_all), wave_rows, bool(early_return),
-        output_col_tiles,
+        output_col_tiles, batch_rows,
     )
 
 
@@ -687,9 +720,11 @@ def emit(
     wave_rows: int = 0,
     early_return: bool = False,
     output_col_tiles: int = 0,
+    batch_rows: int = 1,
 ) -> None:
-    spec, config, wave_rows, output_col_tiles = make_layout(
-        groups, computes, max_col_tiles, format, wave_rows, output_col_tiles
+    spec, config, wave_rows, output_col_tiles, batch_rows = make_layout(
+        groups, computes, max_col_tiles, format, wave_rows, output_col_tiles,
+        batch_rows
     )
     output_chunks = max_col_tiles // output_col_tiles
     spec_obj = train_tile.specialize(
@@ -697,7 +732,7 @@ def emit(
         max_col_tiles=max_col_tiles,
         format=format, broadcast_all=int(broadcast_all),
         wave_rows=wave_rows, early_return=int(early_return),
-        output_col_tiles=output_col_tiles,
+        output_col_tiles=output_col_tiles, batch_rows=batch_rows,
     )
     xclbin, _ = spec_obj.compile()
     words = train_tile.instructions(
@@ -705,7 +740,7 @@ def emit(
         max_col_tiles=max_col_tiles,
         format=format, broadcast_all=int(broadcast_all),
         wave_rows=wave_rows, early_return=int(early_return),
-        output_col_tiles=output_col_tiles,
+        output_col_tiles=output_col_tiles, batch_rows=batch_rows,
     )
 
     gh, gp, gw, ge = split_stream(words)
@@ -731,6 +766,7 @@ def emit(
             "format_code": spec["code"],
             "tile_rows": spec["tile_rows"],
             "wave_rows": wave_rows,
+            "batch_rows": batch_rows,
             "broadcast_all": int(broadcast_all),
             "max_waves": MAX_WAVES,
             "bc_w": config.input_bcast_words,
@@ -786,11 +822,12 @@ def main(argv=None) -> int:
     parser.add_argument("--wave-rows", type=int, default=0)
     parser.add_argument("--early-return", action="store_true")
     parser.add_argument("--output-col-tiles", type=int, default=0)
+    parser.add_argument("--batch-rows", type=int, default=1)
     parser.add_argument("--format", choices=sorted(FORMATS), default="q4_0")
     args = parser.parse_args(argv)
     emit(args.out, args.groups, args.computes, args.max_col_tiles,
          args.format, args.broadcast_all, args.wave_rows, args.early_return,
-         args.output_col_tiles)
+         args.output_col_tiles, args.batch_rows)
     return 0
 
 

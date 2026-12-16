@@ -21,6 +21,8 @@ constexpr size_t kConfigBytes = cmd::kBcW * 4;
 constexpr size_t kOutputBytes = cmd::kOutW * 4;
 constexpr size_t kOutputColTiles = cmd::kOutputColTiles;
 constexpr size_t kOutputChunks = cmd::kColTiles / kOutputColTiles;
+constexpr size_t kSourceBatchRows = 88;
+constexpr size_t kSourceChainedInput = 89;
 
 // Per-group config arrays in the broadcast config object.
 constexpr size_t kGroupFieldBases[] = {16, 24, 32, 40, 48, 56, 64, 72, 80};
@@ -48,7 +50,8 @@ bool can_merge_sequential(const PlannedTrain& a, const PlannedTrain& b,
   }
   if (a.train.waves.empty() || b.train.waves.empty()) return false;
   if (b.node_index != a.node_index + 1) return false;
-  if (a.input_tensor == nullptr || a.input_tensor != b.input_tensor) {
+  if (a.input_tensor == nullptr || a.input_tensor != b.input_tensor ||
+      a.batch_rows != b.batch_rows) {
     return false;
   }
   if (a.train.waves.size() != b.train.waves.size()) return false;
@@ -247,7 +250,8 @@ bool can_merge_trains(const PlannedTrain& a, const PlannedTrain& b,
       a.train.waves.empty()) {
     return false;
   }
-  if (a.input_tensor == nullptr || a.input_tensor != b.input_tensor) {
+  if (a.input_tensor == nullptr || a.input_tensor != b.input_tensor ||
+      a.batch_rows != b.batch_rows) {
     return false;
   }
   if (a.weights.empty() || b.weights.empty() ||
@@ -418,6 +422,9 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
         down_w->ne[1] <= 0) {
       return false;
     }
+    const int64_t input_rows = gate_in->ne[1] > 0 ? gate_in->ne[1] : 1;
+    const int32_t batch_rows = static_cast<int32_t>(std::max<int64_t>(
+        1, std::min<int64_t>(cmd::kMaxBatchRows, input_rows)));
     constexpr size_t kTileBytes = 576;
     constexpr size_t kTileWords = kTileBytes / 4;
     const int32_t tile_rows = 64;
@@ -481,7 +488,8 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     const size_t down_input_bytes = (padded_down + 1) * kInputBytes;
     const size_t group_output_bytes =
         ring_slots * computes * kOutputBytes;
-    const size_t wave0_output_bytes = cols * 2;
+    const size_t wave0_output_bytes =
+        cols * 2 * static_cast<size_t>(cmd::kMaxBatchRows);
     if (wave0_output_bytes >
         active_groups_geglu * group_output_bytes) {
       return false;
@@ -540,6 +548,10 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
       config_words[base + 72 + g] =
           static_cast<uint32_t>(tail_tiles * kTileWords);
       config_words[base + 80 + g] = static_cast<uint32_t>(active_chunks);
+      config_words[base + kSourceBatchRows] =
+          static_cast<uint32_t>(batch_rows);
+      config_words[base + kSourceChainedInput] =
+          static_cast<uint32_t>(wave == 1 ? 1 : 0);
     };
 
     const size_t slot_bytes = static_cast<size_t>(cmd::kSpW) * 4;
@@ -550,6 +562,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
                           node_index + 3};
     train.wave_chained_input = {0, 1};
     train.input_tensor = gate_in;
+    train.batch_rows = batch_rows;
     train.active_col_tiles = down_active;
     train.train.weights.resize(groups);
     size_t weight_offset = 0;
@@ -913,6 +926,11 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     const uint32_t full_object_words = static_cast<uint32_t>(
         static_cast<size_t>(object_tiles) * node_tile_words);
 
+    const int32_t batch_rows = node_format == 2
+        ? static_cast<int32_t>(std::max<int64_t>(
+              1, std::min<int64_t>(cmd::kMaxBatchRows,
+                                   input->ne[1] > 0 ? input->ne[1] : 1)))
+        : 1;
     auto build_phases = [&](const std::vector<size_t>& phase_indices,
                             bool merged) -> PlannedTrain {
       const size_t pcount = phase_indices.size();
@@ -932,6 +950,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
       const size_t output_bytes = total_phases * phase_output_bytes;
       PlannedTrain train;
       train.node_index = batch[0].node_index;
+      train.batch_rows = batch_rows;
       for (const BatchItem& item : batch) {
         train.node_indices.push_back(item.node_index);
       }
@@ -1037,6 +1056,9 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
                   group_tail_words[j];
               train.config_words[base + 80 + j] =
                   static_cast<uint32_t>(active_chunks[j]);
+              train.config_words[base + kSourceBatchRows] =
+                  static_cast<uint32_t>(batch_rows);
+              train.config_words[base + kSourceChainedInput] = 0;
               set_group_schedule(base, j, active[j]);
             }
           } else {
@@ -1046,6 +1068,9 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
                 group_tail_words[g];
             train.config_words[base + 80 + g] =
                 static_cast<uint32_t>(active_chunks[g]);
+            train.config_words[base + kSourceBatchRows] =
+                static_cast<uint32_t>(batch_rows);
+            train.config_words[base + kSourceChainedInput] = 0;
             set_group_schedule(base, g, active[g]);
           }
           (void)spec;
