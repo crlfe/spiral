@@ -105,3 +105,37 @@ byte-identical before and after fusion.
 | free program memory             |                             5,568 B |
 | softcap kernel symbol           |                               368 B |
 | softcap smoke error (`256x512`) | 0.0375 relative (5e-2 golden limit) |
+
+### Multi-row Q4_0 prefill prototype
+
+Build: next commit `0fd5d7e`, measured 2026-12-16 on the attached NPU, short
+runs (no soak). The multi-row template used `--groups 8 --computes 4
+--max-col-tiles 32 --output-col-tiles 16 --wave-rows 256 --batch-rows 4
+--format mixed` (xclbin hash `f418e7e2ce2317b1bc589e59`); the batch-1 baseline
+used the same layout with `--wave-rows 1024 --batch-rows 1` (hash
+`ab41551f6c60ce9338ac1cf9`). Q4_0 tiles are unpacked once into a local bf16
+tile buffer and reused across the batch rows; the single-row decode path keeps
+the fused dequant/MAC kernel.
+
+| prompt           | tokens | prefill batch 1 | prefill batch 4 | prefill gain |
+| :--------------- | -----: | --------------: | --------------: | -----------: |
+| technical prompt |    320 |       75.08 t/s |      129.64 t/s |        1.73x |
+| docs excerpt     |   1534 |       69.96 t/s |      110.76 t/s |        1.58x |
+
+`llama-bench -p 0 -n 16 -r 5` decode A/B in the same boot:
+
+| template          | batch rows |           `tg16` |
+| :---------------- | ---------: | ---------------: |
+| decode layout     |          1 | 24.04 ± 0.31 t/s |
+| prefill prototype |          4 | 22.88 ± 0.33 t/s |
+| compromise layout |          2 | 23.77 ± 0.42 t/s |
+
+The batch-4 template costs ~5% decode throughput from larger per-entry
+input/output spans; batch-2 costs ~1% and gave 95.96 t/s on the 320-token
+prompt. All tested greedy completions were byte-identical between templates.
+The multi-row smoke (`run_row_smoke.py`) passed a 4-row Q4_0 matmul with ULP 0
+and a 4-row FFN chain with 0.0083 relative error.
+
+Program size for the batch-4 template: `.text` 14,016 B of 16,384 B (85.5%),
+2,368 B free; `q4_0_tile` symbol 4,336 B with a 2 KiB unpacked-tile stack
+buffer.
