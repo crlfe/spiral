@@ -420,7 +420,11 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
   if (primary_src1 == nullptr) return false;
   const int64_t rows = primary->src[0] != nullptr ? primary->src[0]->ne[0] : 0;
   const int64_t total_rows = primary_src1->ne[1];
-  if (rows <= 0 || total_rows <= 0) return false;
+  if (rows <= 0 || total_rows < 0) return false;
+  // KV-shared layers can prune a prefill ubatch to zero rows when the batch
+  // does not contain the output token. The graph still carries those nodes,
+  // so this entry is a valid no-op.
+  if (total_rows == 0) return true;
 
   std::vector<int32_t> output_ids;
   std::vector<const ggml_tensor*> output_nodes;

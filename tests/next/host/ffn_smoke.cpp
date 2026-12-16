@@ -152,5 +152,28 @@ int main(int argc, char** argv) {
   std::cout << "PASS: fused Q4_0 GEGLU FFN chain " << k << "->" << hidden
             << "->" << down_cols << ", rel error " << rel
             << ", worst bf16 ULP " << worst_ulp << "\n";
+
+  // A split prefill ubatch can carry zero rows for KV-shared layers. Those
+  // entries must be valid no-ops rather than compute failures.
+  ggml_tensor in_zero = in;
+  in_zero.ne[1] = 0;
+  ggml_tensor gate0 = gate, up0 = up, glu0 = glu, down0 = down;
+  gate0.src[1] = &in_zero;
+  up0.src[1] = &in_zero;
+  glu0.src[0] = &gate0;
+  glu0.src[1] = &up0;
+  down0.src[1] = &glu0;
+  gate0.ne[1] = up0.ne[1] = glu0.ne[1] = down0.ne[1] = 0;
+  ggml_tensor* zero_nodes[] = {&gate0, &up0, &glu0, &down0};
+  ggml_cgraph zero_graph{};
+  zero_graph.n_nodes = 4;
+  zero_graph.nodes = zero_nodes;
+  if (!spiral::next::backend::optimize(*cache, &zero_graph) ||
+      spiral::next::backend::compute(*cache, &zero_graph, nullptr) !=
+          spiral::next::backend::ComputeStatus::done) {
+    std::cerr << "FAIL: zero-row prefill entry was not a no-op\n";
+    return 1;
+  }
+  std::cout << "PASS: zero-row prefill entry skipped\n";
   return 0;
 }
