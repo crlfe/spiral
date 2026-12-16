@@ -30,6 +30,7 @@ constexpr int kCfgMaxRows = 27;
 constexpr int kCfgOutputColTiles = 28;
 constexpr int kCfgWaveRows = 29;
 constexpr int kCfgMaxColTiles = 30;
+constexpr int kCfgOutputSlotTiles = 31;
 
 using VecF = aie::vector<float, kTileCols>;
 using VecBf = aie::vector<bfloat16, kTileCols>;

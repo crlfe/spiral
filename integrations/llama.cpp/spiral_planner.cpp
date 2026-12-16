@@ -33,6 +33,21 @@ bool same_geometry(const TrainGeometry& a, const TrainGeometry& b) {
          a.max_col_tiles == b.max_col_tiles;
 }
 
+bool geometry_fits_budgets(const TrainGeometry& g) {
+  if (g.batch_rows < 1 || g.batch_rows > cmd::kMaxBatchRows ||
+      g.wave_rows <= 0 || g.output_col_tiles <= 0 ||
+      g.max_col_tiles <= 0) {
+    return false;
+  }
+  const int64_t rows = g.batch_rows;
+  return static_cast<int64_t>(g.wave_rows) * rows <=
+             cmd::kInputValueBudget &&
+         static_cast<int64_t>(g.output_col_tiles) * rows <=
+             cmd::kOutputTileBudget &&
+         static_cast<int64_t>(g.max_col_tiles) * rows <=
+             cmd::kAccumTileRowBudget;
+}
+
 TrainGeometry default_geometry(int32_t batch_rows) {
   return TrainGeometry{batch_rows, cmd::kWaveRows, cmd::kOutputColTiles,
                        cmd::kColTiles};
@@ -601,6 +616,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     train.wave_chained_input = {0, 1};
     train.input_tensor = gate_in;
     train.geometry = default_geometry(batch_rows);
+    if (!geometry_fits_budgets(train.geometry)) return false;
     train.active_col_tiles = down_active;
     train.train.weights.resize(groups);
     size_t weight_offset = 0;

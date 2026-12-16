@@ -20,6 +20,7 @@ namespace {
 using spiral::next::tile::kCfgChainedInput;
 using spiral::next::tile::kCfgMaxRows;
 using spiral::next::tile::kCfgOutputColTiles;
+using spiral::next::tile::kCfgOutputSlotTiles;
 using spiral::next::tile::kCfgRows;
 using spiral::next::tile::kCfgWaveRows;
 using spiral::next::tile::kOutputsElems;
@@ -94,12 +95,12 @@ static inline __attribute__((always_inline)) const bfloat16* activation_ptr(
   const auto* base = reinterpret_cast<const bfloat16*>(inputs);
   if (config[kCfgChainedInput] != 0) {
     const int32_t output_col_tiles = config[kCfgOutputColTiles];
-    const int32_t max_rows = config[kCfgMaxRows];
+    const int32_t slot_tiles = config[kCfgOutputSlotTiles];
     const int32_t tiles_per_slot = output_col_tiles / 4;
     const int32_t slot = k_tile_index / tiles_per_slot;
     const int32_t in_slot = k_tile_index % tiles_per_slot;
     const int32_t offset =
-        (slot * max_rows + row) * (output_col_tiles * 16) +
+        slot * slot_tiles * 16 + row * output_col_tiles * 16 +
         in_slot * spiral::next::q4_0_mv::kTileRows;
     return base + offset;
   }

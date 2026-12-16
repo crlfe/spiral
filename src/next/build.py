@@ -111,6 +111,7 @@ CFG_MAX_ROWS = 27
 CFG_OUTPUT_COL_TILES = 28
 CFG_WAVE_ROWS = 29
 CFG_MAX_COL_TILES = 30
+CFG_OUTPUT_SLOT_TILES = 31
 SRC_BATCH_ROWS = 88
 SRC_CHAINED_INPUT = 89
 SRC_OUTPUT_COL_TILES = 90
@@ -223,12 +224,15 @@ def make_layout(
         )
     if batch_rows < 1 or batch_rows > 16:
         raise ValueError("batch_rows must be in 1..16")
+    input_value_budget = wave_rows * batch_rows
+    output_tile_budget = output_col_tiles * batch_rows
+    accum_tile_row_budget = max_col_tiles * batch_rows
     config = DesignConfig(
         groups=groups,
         computes_per_group=computes,
-        input_bcast_bytes=wave_rows * 2 * batch_rows,
-        output_bytes=output_col_tiles * 32 * batch_rows,
-        accum_bytes=RING_SLOTS * max_col_tiles * 64 * batch_rows,
+        input_bcast_bytes=input_value_budget * 2,
+        output_bytes=output_tile_budget * 32,
+        accum_bytes=RING_SLOTS * accum_tile_row_budget * 64,
         config_bytes=CONFIG_LEN * 4,
     )
     return spec, config, wave_rows, output_col_tiles, batch_rows
@@ -369,6 +373,7 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
   const int32_t max_cols = src[{SRC_MAX_COL_TILES}];
   dst[{CFG_MAX_COL_TILES}] =
       max_cols > 0 ? max_cols : {max_col_tiles};
+  dst[{CFG_OUTPUT_SLOT_TILES}] = {output_col_tiles * batch_rows};
 }}
 """,
     )
@@ -788,6 +793,9 @@ def emit(
             "tile_rows": spec["tile_rows"],
             "wave_rows": wave_rows,
             "batch_rows": batch_rows,
+            "input_value_budget": wave_rows * batch_rows,
+            "output_tile_budget": output_col_tiles * batch_rows,
+            "accum_tile_row_budget": max_col_tiles * batch_rows,
             "broadcast_all": int(broadcast_all),
             "max_waves": MAX_WAVES,
             "bc_w": config.input_bcast_words,
