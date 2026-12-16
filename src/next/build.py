@@ -387,7 +387,13 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
         two_i32 = arith.constant(i32, 2)
         three_i32 = arith.constant(i32, 3)
         rows_value = ctx.config[CFG_ROWS]
-        out_col_tiles_i32 = arith.constant(i32, output_col_tiles)
+        out_col_tiles_value = ctx.config[CFG_OUTPUT_COL_TILES]
+        max_col_tiles_value = ctx.config[CFG_MAX_COL_TILES]
+        band_bases = [zero_i32]
+        for band in range(1, RING_SLOTS):
+            band_bases.append(
+                arith.muli(arith.constant(i32, band), max_col_tiles_value)
+            )
 
         def invoke(kernel, packed, act_buf, band, first, tiles,
                    k_index, clear):
@@ -396,7 +402,7 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                 act_buf,
                 ctx.config,
                 ctx.accum,
-                band * max_col_tiles + first,
+                arith.addi(band_bases[band], first),
                 tiles,
                 k_index,
                 clear,
@@ -539,12 +545,12 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                     with if_(arith.cmpi(CmpIPredicate.ne, write_base, zero_i32)):
                         geglu_store_kernel(
                             ctx.accum,
-                            arith.constant(i32, band * max_col_tiles),
+                            band_bases[band],
                             col_tiles,
                             out_slot.buf,
                             zero_i32,
                             rows_value,
-                            out_col_tiles_i32,
+                            out_col_tiles_value,
                         )
                     out_slot.cons.release(1)
             with else_(geglu_branch):
@@ -555,14 +561,14 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                     for chunk in iron_range_(active_chunks):
                         chunk_i = arith.index_cast(i32, chunk)
                         chunk_first = arith.muli(
-                            chunk_i, arith.constant(i32, output_col_tiles)
+                            chunk_i, out_col_tiles_value
                         )
                         remaining = arith.subi(col_tiles, chunk_first)
                         tiles_this_chunk = arith.select(
                             arith.cmpi(CmpIPredicate.slt, remaining,
-                                       arith.constant(i32, output_col_tiles)),
+                                       out_col_tiles_value),
                             remaining,
-                            arith.constant(i32, output_col_tiles),
+                            out_col_tiles_value,
                         )
                         for band in range(RING_SLOTS):
                             out_slot = ctx.output[band]
@@ -572,7 +578,7 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                                 softcap_store_kernel(
                                     ctx.accum,
                                     arith.addi(
-                                        arith.constant(i32, band * max_col_tiles),
+                                        band_bases[band],
                                         chunk_first,
                                     ),
                                     tiles_this_chunk,
@@ -581,7 +587,7 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                                     ctx.config[CFG_SOFTCAP],
                                     ctx.config[CFG_SOFTINV],
                                     rows_value,
-                                    out_col_tiles_i32,
+                                    out_col_tiles_value,
                                 )
                             out_slot.cons.release(1)
                 with else_(softcap_branch):
@@ -589,14 +595,14 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                     for chunk in iron_range_(active_chunks):
                         chunk_i = arith.index_cast(i32, chunk)
                         chunk_first = arith.muli(
-                            chunk_i, arith.constant(i32, output_col_tiles)
+                            chunk_i, out_col_tiles_value
                         )
                         remaining = arith.subi(col_tiles, chunk_first)
                         tiles_this_chunk = arith.select(
                             arith.cmpi(CmpIPredicate.slt, remaining,
-                                       arith.constant(i32, output_col_tiles)),
+                                       out_col_tiles_value),
                             remaining,
-                            arith.constant(i32, output_col_tiles),
+                            out_col_tiles_value,
                         )
                         for band in range(RING_SLOTS):
                             out_slot = ctx.output[band]
@@ -606,14 +612,14 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                                 store_kernel(
                                     ctx.accum,
                                     arith.addi(
-                                        arith.constant(i32, band * max_col_tiles),
+                                        band_bases[band],
                                         chunk_first,
                                     ),
                                     tiles_this_chunk,
                                     out_slot.buf,
                                     zero_i32,
                                     rows_value,
-                                    out_col_tiles_i32,
+                                    out_col_tiles_value,
                                 )
                             out_slot.cons.release(1)
 
