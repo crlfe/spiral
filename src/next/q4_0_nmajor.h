@@ -33,6 +33,16 @@ static_assert(kPackedTileBytes == 576, "Q4_0 next tile size changed");
 static_assert(kScaleBytes == 64, "Q4_0 next scale region changed");
 static_assert(kPayloadBytes == 512, "Q4_0 next payload region changed");
 
+inline uint16_t load_u16(const uint8_t* p) {
+  return static_cast<uint16_t>(p[0]) |
+         (static_cast<uint16_t>(p[1]) << 8);
+}
+
+inline void store_u16(uint8_t* p, uint16_t value) {
+  p[0] = static_cast<uint8_t>(value);
+  p[1] = static_cast<uint8_t>(value >> 8);
+}
+
 constexpr int64_t tile_count(int64_t weights_rows, int64_t weights_cols) {
   if (weights_rows <= 0 || weights_cols <= 0) return 0;
   if (weights_rows % kTileRows != 0 || weights_cols % kTileCols != 0) {
