@@ -203,12 +203,14 @@ tiles 4, wave rows 256, batch rows 8 (xclbin `76ab5095`), giving budgets of
 | decode `tg16`      | ~24.1-24.9 t/s | 19.38 t/s (320-prompt decode) |
 
 The batch-8 decode number is not a fair template comparison: the 32-tile
-output budget makes 15 hidden-6144 FFN layers fall back (121 entries vs 106),
-so single-template batch 8 trades decode for prefill. A batch-16 template
-failed buffer placement in the core tile's 64 KiB data memory: accumulator
-49,152 B + two 8,192 B input slots + output ring + 8,192 B stack already
-exceed the tile, even before config; fitting it needs smaller budgets/rings or
-stack.
+output budget makes 15 hidden-6144 FFN layers fall back before the FFN
+geometry-fit fix (121 entries vs 106), and after keeping those layers chained
+the larger 32-tile output / 2048-value input and config spans still leave
+medium decode at ~19.0 t/s (repeat prefill 220 t/s), so single-template batch 8
+trades decode for prefill. A batch-16 template failed buffer placement in the
+core tile's 64 KiB data memory: accumulator 49,152 B + two 8,192 B input slots
++ output ring + 8,192 B stack already exceed the tile, even before config;
+fitting it needs smaller budgets/rings or stack.
 
 Boosting the accumulator budget alone on the batch-4 template (192 tile-rows,
 xclbin `2d6809fb`) was neutral: `tg16` 24.40 ± 0.60 t/s, 175.96 t/s
