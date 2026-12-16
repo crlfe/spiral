@@ -173,13 +173,13 @@ varied. Decode was `llama-bench -p 0 -n 16 -r 5`; prompt rates were
 `llama-completion --temp 0 -n 4`. Greedy medium output was verified
 byte-identical on the restored current template.
 
-| input values | output tiles | accum tile-rows | xclbin hash |       `tg16` | 320 prefill | 1534 prefill |
-| -----------: | -----------: | --------------: | :---------- | -----------: | ----------: | -----------: |
-|         1024 |           16 |              96 | `bd3ca6a8`  | 24.07 ± 0.67 |      182.81 |       159.54 |
-|         2048 |           16 |              96 | `f16d0cd5`  | 24.40 ± 0.52 |      177.73 |       151.14 |
-|         1024 |           32 |             128 | `8c82db75`  | 22.21 ± 0.42 |      177.43 |       142.17 |
-|         2048 |           32 |             128 | `1315263d`  | 21.80 ± 0.35 |      176.72 |       141.19 |
-|         1024 |           16 |             128 | `adc14945`  | 24.90 ± 0.46 |      183.52 |       154.50 |
+| input | output | accum |       `tg16` |  pp320 | pp1534 |
+| ----: | -----: | ----: | -----------: | -----: | -----: |
+|  1024 |     16 |    96 | 24.07 ± 0.67 | 182.81 | 159.54 |
+|  2048 |     16 |    96 | 24.40 ± 0.52 | 177.73 | 151.14 |
+|  1024 |     32 |   128 | 22.21 ± 0.42 | 177.43 | 142.17 |
+|  2048 |     32 |   128 | 21.80 ± 0.35 | 176.72 | 141.19 |
+|  1024 |     16 |   128 | 24.90 ± 0.46 | 183.52 | 154.50 |
 
 The 32-tile output budget loses ~8% decode and also slows prefill; doubling the
 input budget to 2048 values slightly lowers prefill and does not improve
