@@ -63,8 +63,8 @@ TrainGeometry choose_geometry(int32_t tile_rows, int64_t input_rows,
       floor_aligned(cmd::kOutputTileBudget, 4);
   const int32_t wave_rows =
       floor_aligned(cmd::kInputValueBudget, std::max(tile_rows, 1));
-  const int32_t max_col_tiles = static_cast<int32_t>(
-      std::max<int64_t>(1, cmd::kAccumTileRowBudget / denominator));
+  const int32_t max_col_tiles = static_cast<int32_t>(std::max<int64_t>(
+      1, std::min<int64_t>(32, cmd::kAccumTileRowBudget / denominator)));
   return TrainGeometry{rows, wave_rows, output_col_tiles, max_col_tiles};
 }
 
