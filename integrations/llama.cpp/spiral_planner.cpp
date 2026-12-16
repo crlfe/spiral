@@ -245,7 +245,6 @@ bool can_merge_trains(const PlannedTrain& a, const PlannedTrain& b,
       a.train.waves.empty()) {
     return false;
   }
-  if (b.node_index != a.node_index + 1) return false;
   if (a.input_tensor == nullptr || a.input_tensor != b.input_tensor) {
     return false;
   }
@@ -361,7 +360,9 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
   const int64_t chunk_capacity =
       static_cast<int64_t>(cmd::kGroups) * group_unit_cols * max_col_tiles;
 
+  std::vector<bool> consumed(static_cast<size_t>(graph.n_nodes), false);
   for (int32_t node_index = 0; node_index < graph.n_nodes; ++node_index) {
+    if (consumed[static_cast<size_t>(node_index)]) continue;
     const ggml_tensor* node = graph.nodes[node_index];
     if (node == nullptr || node->op != GGML_OP_MUL_MAT) continue;
     const ggml_tensor* weight = node->src[0];
@@ -386,12 +387,81 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
         (static_cast<size_t>(cmd::kSpW) * 4) / node_tile_bytes);
 
     const int64_t rows = weight->ne[0];
-    const int64_t cols = weight->ne[1];
+    int64_t cols = weight->ne[1];
     if (rows <= 0 || cols <= 0 || rows % node_tile_rows != 0) continue;
     if (cols % (static_cast<int64_t>(group_unit_cols) * min_col_tiles) != 0) {
       continue;
     }
     if (weight->nb[1] <= 0 || weight->data == nullptr) continue;
+
+    struct BatchItem {
+      int32_t node_index = -1;
+      const ggml_tensor* node = nullptr;
+      const ggml_tensor* weight = nullptr;
+      int64_t cols = 0;
+      int64_t col_offset = 0;
+    };
+    std::vector<BatchItem> batch;
+    batch.push_back({node_index, node, weight, cols, 0});
+    if (!cmd::kBroadcastAll) {
+      int64_t virtual_cols = cols;
+      const int64_t max_units_per_chunk_early =
+          static_cast<int64_t>(cmd::kGroups) * max_col_tiles;
+      for (int32_t next_index = node_index + 1;
+           next_index < graph.n_nodes; ++next_index) {
+        if (consumed[static_cast<size_t>(next_index)]) continue;
+        const ggml_tensor* next = graph.nodes[next_index];
+        if (next == nullptr || next->op != GGML_OP_MUL_MAT) continue;
+        const ggml_tensor* next_weight = next->src[0];
+        const ggml_tensor* next_input = next->src[1];
+        if (next_weight == nullptr || next_input == nullptr) continue;
+        const bool next_format_matches =
+            (kFormatCode == 0 &&
+             (next_weight->type == GGML_TYPE_Q4_0 ||
+              next_weight->type == GGML_TYPE_Q6_K)) ||
+            (kFormatCode == 2 && next_weight->type == GGML_TYPE_Q4_0) ||
+            (kFormatCode == 14 && next_weight->type == GGML_TYPE_Q6_K);
+        if (!next_format_matches ||
+            (next_input->type != GGML_TYPE_BF16 &&
+             next_input->type != GGML_TYPE_F32)) {
+          continue;
+        }
+        if (next_input->data != input->data ||
+            next_weight->type != weight->type ||
+            next_weight->ne[0] != rows ||
+            next_weight->ne[1] <= 0 ||
+            next_weight->ne[1] % (static_cast<int64_t>(group_unit_cols) *
+                                  min_col_tiles) != 0 ||
+            next_weight->nb[1] <= 0 || next_weight->data == nullptr) {
+          break;
+        }
+        const int64_t next_cols = next_weight->ne[1];
+        if ((virtual_cols + next_cols) / (group_unit_cols * min_col_tiles) >
+            max_units_per_chunk_early) {
+          break;
+        }
+        batch.push_back({next_index, next, next_weight, next_cols,
+                         virtual_cols});
+        consumed[static_cast<size_t>(next_index)] = true;
+        virtual_cols += next_cols;
+      }
+      cols = virtual_cols;
+    }
+    auto map_column = [&](int64_t column) {
+      struct MappedColumn {
+        int32_t node_index;
+        const ggml_tensor* weight;
+        int64_t local_col;
+      };
+      for (const BatchItem& item : batch) {
+        if (column >= item.col_offset &&
+            column < item.col_offset + item.cols) {
+          return MappedColumn{item.node_index, item.weight,
+                              column - item.col_offset};
+        }
+      }
+      return MappedColumn{batch[0].node_index, batch[0].weight, 0};
+    };
 
     const size_t k_tiles_total =
         static_cast<size_t>(rows / node_tile_rows);
@@ -500,8 +570,10 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
       const size_t phase_output_bytes = output_prefix.back();
       const size_t output_bytes = total_phases * phase_output_bytes;
       PlannedTrain train;
-      train.node_index = node_index;
-      train.node_indices.push_back(node_index);
+      train.node_index = batch[0].node_index;
+      for (const BatchItem& item : batch) {
+        train.node_indices.push_back(item.node_index);
+      }
       train.input_tensor = input;
       train.column_offset = specs[phase_indices[0]].column_offset;
       train.active_col_tiles = active;
@@ -636,10 +708,13 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
                         (band * cmd::kComputes + compute) * col_tiles +
                         col_tile) *
                         kTileCols;
+                const auto mapped = map_column(column);
                 WeightSource source;
-                source.data = static_cast<const uint8_t*>(weight->data) +
-                              column * static_cast<size_t>(weight->nb[1]);
-                source.stride = weight->nb[1];
+                source.data =
+                    static_cast<const uint8_t*>(mapped.weight->data) +
+                    mapped.local_col *
+                        static_cast<size_t>(mapped.weight->nb[1]);
+                source.stride = mapped.weight->nb[1];
                 source.format = node_format;
                 source.rows = static_cast<int32_t>(rows);
                 source.cols = kTileCols;
@@ -685,8 +760,9 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
                           (band * cmd::kComputes + compute) * col_tiles +
                           col_tile) *
                           kTileCols;
+                  const auto mapped = map_column(column);
                   PlannedOutput out;
-                  out.node_index = node_index;
+                  out.node_index = mapped.node_index;
                   out.group = static_cast<int32_t>(g);
                   out.band = band;
                   out.compute = compute;
@@ -698,7 +774,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
                   out.io_offset =
                       group_io_base + chunk * group_output_chunk_bytes +
                       wide_base + chunk_tile * kTileOutBytes;
-                  out.column_offset = column;
+                  out.column_offset = mapped.local_col;
                   train.outputs.push_back(out);
                 }
               }
@@ -727,9 +803,11 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
   // toward planner.py's multi-op waves.
   std::vector<int> node_counts(static_cast<size_t>(graph.n_nodes), 0);
   for (const PlannedTrain& train : planned.trains) {
-    if (train.node_index >= 0 &&
-        train.node_index < static_cast<int32_t>(node_counts.size())) {
-      ++node_counts[static_cast<size_t>(train.node_index)];
+    for (int32_t node_index : train.node_indices) {
+      if (node_index >= 0 &&
+          node_index < static_cast<int32_t>(node_counts.size())) {
+        ++node_counts[static_cast<size_t>(node_index)];
+      }
     }
   }
   std::vector<PlannedTrain> packed;

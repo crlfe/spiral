@@ -34,8 +34,12 @@ def main() -> int:
         f"-Wl,-rpath,{LLAMA / 'build-spiral' / 'bin'}",
         "-lggml", "-lggml-base", "-lggml-cpu", "-lxrt++", "-lxrt_coreutil",
     ], check=True)
-    for tag, cols in (("pair", "512"), ("seq", "1536")):
-        for name in ("a", "b"):
+    for tag, cols_a, cols_b in (
+        ("pair", "512", "512"),
+        ("mix", "512", "256"),
+        ("seq", "1536", "1536"),
+    ):
+        for name, cols in (("a", cols_a), ("b", cols_b)):
             subprocess.run([
                 sys.executable, str(HERE / "gen_smoke.py"),
                 str(BUILD / f"{tag}_{name}"),

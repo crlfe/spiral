@@ -408,7 +408,8 @@ bool run_cpu_range(ggml_backend* cpu, ggml_cgraph* cgraph, int32_t node,
   return ggml_backend_graph_compute(cpu, &sub) == GGML_STATUS_SUCCESS;
 }
 
-bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph) {
+bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
+                   std::vector<std::vector<uint16_t>>& deferred) {
   if (cache.runner == nullptr || entry.chunks.empty() ||
       entry.node_indices.empty()) {
     return false;
@@ -497,6 +498,13 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph) {
         chunk.planned.train.wave_k_tiles != wave_k_tiles) {
       return false;
     }
+  }
+
+  for (size_t p = 0; p < output_nodes.size(); ++p) {
+    if (entry.node_indices[p] == entry.node_index) continue;
+    const int64_t cols = output_nodes[p]->src[0]->ne[1];
+    deferred[static_cast<size_t>(entry.node_indices[p])].assign(
+        static_cast<size_t>(total_rows * cols), 0);
   }
 
   std::vector<uint16_t> activation(static_cast<size_t>(rows), 0);
@@ -603,6 +611,13 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph) {
     for (size_t p = 0; p < output_nodes.size(); ++p) {
       const ggml_tensor* node = output_nodes[p];
       const int64_t cols = node->src[0]->ne[1];
+      if (entry.node_indices[p] != entry.node_index) {
+        auto& bits = deferred[static_cast<size_t>(entry.node_indices[p])];
+        std::memcpy(bits.data() + static_cast<size_t>(row * cols),
+                    results[p].data(),
+                    static_cast<size_t>(cols) * sizeof(uint16_t));
+        continue;
+      }
       auto* dst_base = static_cast<uint8_t*>(node->data);
       auto* dst = reinterpret_cast<float*>(dst_base + row * node->nb[1]);
       ggml_bf16_to_fp32_row(
@@ -647,6 +662,33 @@ ComputeStatus compute(Cache& cache, ggml_cgraph* cgraph, ggml_backend* cpu) {
   int32_t planned_entries = 0;
   int32_t cpu_nodes = 0;
   int32_t cpu_run_start = -1;
+  std::vector<std::vector<uint16_t>> deferred(
+      static_cast<size_t>(cgraph->n_nodes));
+  auto commit_deferred = [&](int32_t node_index) -> bool {
+    if (node_index < 0 || node_index >= cgraph->n_nodes) return false;
+    auto& bits = deferred[static_cast<size_t>(node_index)];
+    const ggml_tensor* node = cgraph->nodes[node_index];
+    if (bits.empty() || node == nullptr || node->data == nullptr ||
+        node->src[0] == nullptr || node->src[1] == nullptr) {
+      return false;
+    }
+    const int64_t cols = node->src[0]->ne[1];
+    const int64_t rows = node->src[1]->ne[1];
+    if (rows <= 0 || cols <= 0 ||
+        bits.size() != static_cast<size_t>(rows * cols)) {
+      return false;
+    }
+    auto* base = static_cast<uint8_t*>(node->data);
+    for (int64_t r = 0; r < rows; ++r) {
+      auto* dst = reinterpret_cast<float*>(base + r * node->nb[1]);
+      ggml_bf16_to_fp32_row(
+          reinterpret_cast<const ggml_bf16_t*>(
+              bits.data() + static_cast<size_t>(r * cols)),
+          dst, cols);
+    }
+    bits.clear();
+    return true;
+  };
   auto flush_cpu = [&](int32_t end) -> bool {
     if (cpu_run_start < 0) return true;
     const int32_t start = cpu_run_start;
@@ -700,11 +742,14 @@ ComputeStatus compute(Cache& cache, ggml_cgraph* cgraph, ggml_backend* cpu) {
       }
     }
     if (entry_at >= 0) {
+      if (!flush_cpu(i)) return ComputeStatus::failed;
       if (plan->entries[entry_at].node_index != i) {
-        // Packed with an earlier node in the same entry; already executed.
+        // Packed with an earlier node in the same entry; commit its output
+        // at the original graph position so intervening host work cannot
+        // clobber the tensor buffer.
+        if (!commit_deferred(i)) return ComputeStatus::failed;
         continue;
       }
-      if (!flush_cpu(i)) return ComputeStatus::failed;
       const bool verbose_profile =
           std::getenv("SPIRAL_NEXT_PROFILE_VERBOSE") != nullptr;
       if (verbose_profile) {
@@ -730,7 +775,7 @@ ComputeStatus compute(Cache& cache, ggml_cgraph* cgraph, ggml_backend* cpu) {
       const double entry_start = profile ? profile_us() : 0.0;
       if (profile) profile_tickets = ProfileTicketAccum{};
       const bool entry_ok =
-          execute_entry(cache, plan->entries[entry_at], cgraph);
+          execute_entry(cache, plan->entries[entry_at], cgraph, deferred);
       const double entry_us = profile ? profile_us() - entry_start : 0.0;
       if (profile) {
         planned_us += entry_us;
