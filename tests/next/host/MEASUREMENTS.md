@@ -80,3 +80,28 @@ saved co-scheduling backend library (same boot, sequential short runs:
 The fused FFN smoke (`run_ffn_smoke.py`, 256->6144->1536) passed against the
 bf16 GEGLU reference with relative error 0.0053, matching the production
 GEGLU chain tolerance.
+
+### Fused head softcap
+
+Build: next commit `3f0be59`, mixed template xclbin hash
+`09c2c74df49569a2129c9b66`, measured 2026-12-16 on the attached NPU, short
+runs (no soak). The final scale/tanh/scale chain is fused into the Q6_K head
+epilogue, removing 3 CPU fallback nodes (1283 -> 1280 per token).
+
+| metric                                 |           before |            after |
+| :------------------------------------- | ---------------: | ---------------: |
+| `tg16` (`llama-bench -p 0 -n 16 -r 5`) | 23.62 ± 0.48 t/s | 25.28 ± 0.50 t/s |
+| 24-token completion eval               |        23.28 t/s |        24.88 t/s |
+| steady profile total (`-n 4`)          |         41.55 ms |         39.64 ms |
+
+Repeat short runs later drifted to 24.72 ± 0.45 t/s `tg16`, so treat the
+difference as short-run A/B evidence rather than a soaked absolute rate.
+24-token greedy completions for both `Hello` and the medium prompt were
+byte-identical before and after fusion.
+
+| property                        |                               value |
+| :------------------------------ | ----------------------------------: |
+| compute-tile `.text`            |        10,816 B of 16,384 B (66.0%) |
+| free program memory             |                             5,568 B |
+| softcap kernel symbol           |                               368 B |
+| softcap smoke error (`256x512`) | 0.0375 relative (5e-2 golden limit) |
