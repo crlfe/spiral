@@ -6,6 +6,8 @@
 #include "train_template.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstring>
 #include <stdexcept>
 
 namespace spiral::next {
@@ -1154,6 +1156,95 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
       for (size_t c = 0; c < phase_count; ++c) {
         planned.trains.push_back(build_phases({c}, false));
       }
+    }
+  }
+
+  // Fuse a final head matmul followed by scale/tanh/scale softcap into the
+  // head train epilogue, skipping the three host activation nodes.
+  auto fuse_softcap = [&](PlannedTrain& train) -> bool {
+    if (train.node_indices.size() != 1 ||
+        train.node_indices[0] != train.node_index) {
+      return false;
+    }
+    const int32_t head_index = train.node_index;
+    if (head_index < 0 || head_index + 3 >= graph.n_nodes) return false;
+    const ggml_tensor* head = graph.nodes[head_index];
+    const ggml_tensor* scale_in = graph.nodes[head_index + 1];
+    const ggml_tensor* tanh = graph.nodes[head_index + 2];
+    const ggml_tensor* scale_out = graph.nodes[head_index + 3];
+    if (head == nullptr || scale_in == nullptr || tanh == nullptr ||
+        scale_out == nullptr || head->op != GGML_OP_MUL_MAT ||
+        scale_in->op != GGML_OP_SCALE || tanh->op != GGML_OP_UNARY ||
+        scale_out->op != GGML_OP_SCALE ||
+        tanh->op_params[0] != GGML_UNARY_OP_TANH ||
+        scale_in->src[0] != head || tanh->src[0] != scale_in ||
+        scale_out->src[0] != tanh) {
+      return false;
+    }
+    if (head->type != GGML_TYPE_F32 || scale_in->type != GGML_TYPE_F32 ||
+        tanh->type != GGML_TYPE_F32 || scale_out->type != GGML_TYPE_F32) {
+      return false;
+    }
+    for (int32_t d = 0; d < GGML_MAX_DIMS; ++d) {
+      if (scale_in->ne[d] != head->ne[d] ||
+          tanh->ne[d] != head->ne[d] ||
+          scale_out->ne[d] != head->ne[d]) {
+        return false;
+      }
+    }
+    for (int32_t j = 0; j < graph.n_nodes; ++j) {
+      const ggml_tensor* n = graph.nodes[j];
+      if (n == nullptr) continue;
+      for (int32_t s = 0; s < GGML_MAX_SRC; ++s) {
+        const ggml_tensor* src = n->src[s];
+        if ((src == head && n != scale_in) ||
+            (src == scale_in && n != tanh) ||
+            (src == tanh && n != scale_out) ||
+            src == scale_out) {
+          return false;
+        }
+      }
+    }
+    const float inv = ggml_get_op_params_f32(scale_in, 0);
+    const float inv_bias = ggml_get_op_params_f32(scale_in, 1);
+    const float cap = ggml_get_op_params_f32(scale_out, 0);
+    const float cap_bias = ggml_get_op_params_f32(scale_out, 1);
+    if (!std::isfinite(inv) || !std::isfinite(cap) || inv == 0.0f ||
+        cap == 0.0f || inv_bias != 0.0f || cap_bias != 0.0f) {
+      return false;
+    }
+    for (PlannedOutput& out : train.outputs) {
+      if (out.node_index != head_index) return false;
+      out.node_index = head_index + 3;
+    }
+    train.node_indices = {head_index, head_index + 1, head_index + 2,
+                          head_index + 3};
+    uint32_t cap_bits = 0;
+    uint32_t inv_bits = 0;
+    std::memcpy(&cap_bits, &cap, sizeof(cap_bits));
+    std::memcpy(&inv_bits, &inv, sizeof(inv_bits));
+    for (size_t obj = 0; obj < train.config_words.size();
+         obj += static_cast<size_t>(cmd::kBcW)) {
+      if (train.config_words[obj] == 0) continue;
+      if (obj + 15 >= train.config_words.size()) return false;
+      train.config_words[obj + 13] = 3;
+      train.config_words[obj + 14] = cap_bits;
+      train.config_words[obj + 15] = inv_bits;
+    }
+    return true;
+  };
+  std::vector<int32_t> head_train_counts(static_cast<size_t>(graph.n_nodes), 0);
+  for (const PlannedTrain& train : planned.trains) {
+    if (train.node_index >= 0 &&
+        train.node_index < static_cast<int32_t>(head_train_counts.size())) {
+      ++head_train_counts[static_cast<size_t>(train.node_index)];
+    }
+  }
+  for (PlannedTrain& train : planned.trains) {
+    if (train.node_index >= 0 &&
+        train.node_index < static_cast<int32_t>(head_train_counts.size()) &&
+        head_train_counts[static_cast<size_t>(train.node_index)] == 1) {
+      fuse_softcap(train);
     }
   }
 

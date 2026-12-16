@@ -445,12 +445,12 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
     if (node_index < 0 || node_index >= cgraph->n_nodes) return false;
     const ggml_tensor* node = cgraph->nodes[node_index];
     if (node == nullptr || node->src[0] == nullptr ||
-        node->src[1] == nullptr || node->data == nullptr ||
-        node->type != GGML_TYPE_F32) {
+        node->data == nullptr || node->type != GGML_TYPE_F32 ||
+        node->ne[0] <= 0 || node->ne[1] != total_rows) {
       return false;
     }
     output_nodes.push_back(node);
-    results.emplace_back(static_cast<size_t>(node->src[0]->ne[1]), 0);
+    results.emplace_back(static_cast<size_t>(node->ne[0]), 0);
   }
 
   constexpr size_t kBandCols = 16;
@@ -527,7 +527,7 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
 
   for (size_t p = 0; p < output_nodes.size(); ++p) {
     if (output_ids[p] == entry.node_index) continue;
-    const int64_t cols = output_nodes[p]->src[0]->ne[1];
+    const int64_t cols = output_nodes[p]->ne[0];
     deferred[static_cast<size_t>(output_ids[p])].assign(
         static_cast<size_t>(total_rows * cols), 0);
   }
@@ -618,7 +618,7 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
           }
         }
         if (pos == output_nodes.size()) return false;
-        const int64_t cols = output_nodes[pos]->src[0]->ne[1];
+        const int64_t cols = output_nodes[pos]->ne[0];
         if (out.io_offset + kTileOutBytes > chunk.io.size()) return false;
         if (out.column_offset < 0 || out.band < 0 || out.compute < 0 ||
             out.group < 0 || out.band >= bands || out.compute >= computes ||
@@ -636,7 +636,7 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
 
     for (size_t p = 0; p < output_nodes.size(); ++p) {
       const ggml_tensor* node = output_nodes[p];
-      const int64_t cols = node->src[0]->ne[1];
+      const int64_t cols = node->ne[0];
       if (output_ids[p] != entry.node_index) {
         auto& bits = deferred[static_cast<size_t>(output_ids[p])];
         std::memcpy(bits.data() + static_cast<size_t>(row * cols),
@@ -696,11 +696,11 @@ ComputeStatus compute(Cache& cache, ggml_cgraph* cgraph, ggml_backend* cpu) {
     if (bits.empty()) return true;
     const ggml_tensor* node = cgraph->nodes[node_index];
     if (node == nullptr || node->data == nullptr ||
-        node->src[0] == nullptr || node->src[1] == nullptr) {
+        node->src[0] == nullptr) {
       return false;
     }
-    const int64_t cols = node->src[0]->ne[1];
-    const int64_t rows = node->src[1]->ne[1];
+    const int64_t cols = node->ne[0];
+    const int64_t rows = node->ne[1];
     if (rows <= 0 || cols <= 0 ||
         bits.size() != static_cast<size_t>(rows * cols)) {
       return false;
