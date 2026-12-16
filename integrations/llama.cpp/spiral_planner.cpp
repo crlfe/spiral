@@ -23,6 +23,20 @@ constexpr size_t kOutputColTiles = cmd::kOutputColTiles;
 constexpr size_t kOutputChunks = cmd::kColTiles / kOutputColTiles;
 constexpr size_t kSourceBatchRows = 88;
 constexpr size_t kSourceChainedInput = 89;
+constexpr size_t kSourceOutputColTiles = 90;
+constexpr size_t kSourceWaveRows = 91;
+constexpr size_t kSourceMaxColTiles = 92;
+
+bool same_geometry(const TrainGeometry& a, const TrainGeometry& b) {
+  return a.batch_rows == b.batch_rows && a.wave_rows == b.wave_rows &&
+         a.output_col_tiles == b.output_col_tiles &&
+         a.max_col_tiles == b.max_col_tiles;
+}
+
+TrainGeometry default_geometry(int32_t batch_rows) {
+  return TrainGeometry{batch_rows, cmd::kWaveRows, cmd::kOutputColTiles,
+                       cmd::kColTiles};
+}
 
 // Per-group config arrays in the broadcast config object.
 constexpr size_t kGroupFieldBases[] = {16, 24, 32, 40, 48, 56, 64, 72, 80};
@@ -51,7 +65,7 @@ bool can_merge_sequential(const PlannedTrain& a, const PlannedTrain& b,
   if (a.train.waves.empty() || b.train.waves.empty()) return false;
   if (b.node_index != a.node_index + 1) return false;
   if (a.input_tensor == nullptr || a.input_tensor != b.input_tensor ||
-      a.batch_rows != b.batch_rows) {
+      !same_geometry(a.geometry, b.geometry)) {
     return false;
   }
   if (a.train.waves.size() != b.train.waves.size()) return false;
@@ -251,7 +265,7 @@ bool can_merge_trains(const PlannedTrain& a, const PlannedTrain& b,
     return false;
   }
   if (a.input_tensor == nullptr || a.input_tensor != b.input_tensor ||
-      a.batch_rows != b.batch_rows) {
+      !same_geometry(a.geometry, b.geometry)) {
     return false;
   }
   if (a.weights.empty() || b.weights.empty() ||
@@ -552,6 +566,12 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
           static_cast<uint32_t>(batch_rows);
       config_words[base + kSourceChainedInput] =
           static_cast<uint32_t>(wave == 1 ? 1 : 0);
+      config_words[base + kSourceOutputColTiles] =
+          static_cast<uint32_t>(cmd::kOutputColTiles);
+      config_words[base + kSourceWaveRows] =
+          static_cast<uint32_t>(cmd::kWaveRows);
+      config_words[base + kSourceMaxColTiles] =
+          static_cast<uint32_t>(cmd::kColTiles);
     };
 
     const size_t slot_bytes = static_cast<size_t>(cmd::kSpW) * 4;
@@ -562,7 +582,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
                           node_index + 3};
     train.wave_chained_input = {0, 1};
     train.input_tensor = gate_in;
-    train.batch_rows = batch_rows;
+    train.geometry = default_geometry(batch_rows);
     train.active_col_tiles = down_active;
     train.train.weights.resize(groups);
     size_t weight_offset = 0;
@@ -950,7 +970,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
       const size_t output_bytes = total_phases * phase_output_bytes;
       PlannedTrain train;
       train.node_index = batch[0].node_index;
-      train.batch_rows = batch_rows;
+      train.geometry = default_geometry(batch_rows);
       for (const BatchItem& item : batch) {
         train.node_indices.push_back(item.node_index);
       }
@@ -1059,6 +1079,12 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
               train.config_words[base + kSourceBatchRows] =
                   static_cast<uint32_t>(batch_rows);
               train.config_words[base + kSourceChainedInput] = 0;
+              train.config_words[base + kSourceOutputColTiles] =
+                  static_cast<uint32_t>(cmd::kOutputColTiles);
+              train.config_words[base + kSourceWaveRows] =
+                  static_cast<uint32_t>(cmd::kWaveRows);
+              train.config_words[base + kSourceMaxColTiles] =
+                  static_cast<uint32_t>(cmd::kColTiles);
               set_group_schedule(base, j, active[j]);
             }
           } else {
@@ -1071,6 +1097,12 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
             train.config_words[base + kSourceBatchRows] =
                 static_cast<uint32_t>(batch_rows);
             train.config_words[base + kSourceChainedInput] = 0;
+            train.config_words[base + kSourceOutputColTiles] =
+                static_cast<uint32_t>(cmd::kOutputColTiles);
+            train.config_words[base + kSourceWaveRows] =
+                static_cast<uint32_t>(cmd::kWaveRows);
+            train.config_words[base + kSourceMaxColTiles] =
+                static_cast<uint32_t>(cmd::kColTiles);
             set_group_schedule(base, g, active[g]);
           }
           (void)spec;

@@ -427,15 +427,15 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
   if (total_rows == 0) return true;
 
   const auto& planned0 = entry.chunks[0].planned;
-  const int32_t batch_rows = planned0.batch_rows > 0
-                                 ? planned0.batch_rows
+  const int32_t batch_rows = planned0.geometry.batch_rows > 0
+                                 ? planned0.geometry.batch_rows
                                  : 1;
   if (batch_rows < 1 ||
       batch_rows > spiral::next::cmd::kMaxBatchRows) {
     return false;
   }
   for (const Chunk& chunk : entry.chunks) {
-    if (chunk.planned.batch_rows != batch_rows) return false;
+    if (chunk.planned.geometry.batch_rows != batch_rows) return false;
   }
 
   std::vector<int32_t> output_ids;
@@ -520,7 +520,7 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
   if (chained.empty()) chained.assign(waves_count, 0);
   if (chained.size() != waves_count) return false;
   for (const Chunk& chunk : entry.chunks) {
-    if (chunk.planned.batch_rows != batch_rows) return false;
+    if (chunk.planned.geometry.batch_rows != batch_rows) return false;
     if (chunk.planned.train.waves.size() != waves_count) return false;
     if (!chunk.planned.train.wave_k_tiles.empty() &&
         chunk.planned.train.wave_k_tiles != wave_k_tiles) {

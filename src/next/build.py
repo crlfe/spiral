@@ -110,8 +110,12 @@ CFG_CHAINED_INPUT = 26
 CFG_MAX_ROWS = 27
 CFG_OUTPUT_COL_TILES = 28
 CFG_WAVE_ROWS = 29
+CFG_MAX_COL_TILES = 30
 SRC_BATCH_ROWS = 88
 SRC_CHAINED_INPUT = 89
+SRC_OUTPUT_COL_TILES = 90
+SRC_WAVE_ROWS = 91
+SRC_MAX_COL_TILES = 92
 
 Q4_0_TILE_SOURCE = NPU_DIR / "q4_0_tile.aie.cc"
 Q6_K_TILE_SOURCE = NPU_DIR / "q6_k_tile.aie.cc"
@@ -357,8 +361,14 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
   dst[{CFG_ROWS}] = rows > 0 ? rows : 1;
   dst[{CFG_CHAINED_INPUT}] = src[{SRC_CHAINED_INPUT}];
   dst[{CFG_MAX_ROWS}] = {batch_rows};
-  dst[{CFG_OUTPUT_COL_TILES}] = {output_col_tiles};
-  dst[{CFG_WAVE_ROWS}] = {wave_rows};
+  const int32_t output_cols = src[{SRC_OUTPUT_COL_TILES}];
+  dst[{CFG_OUTPUT_COL_TILES}] =
+      output_cols > 0 ? output_cols : {output_col_tiles};
+  const int32_t wave = src[{SRC_WAVE_ROWS}];
+  dst[{CFG_WAVE_ROWS}] = wave > 0 ? wave : {wave_rows};
+  const int32_t max_cols = src[{SRC_MAX_COL_TILES}];
+  dst[{CFG_MAX_COL_TILES}] =
+      max_cols > 0 ? max_cols : {max_col_tiles};
 }}
 """,
     )
