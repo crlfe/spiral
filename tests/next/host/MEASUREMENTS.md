@@ -1,4 +1,5 @@
-> Role: record. Measured 2026-12-14. History: `git log -- tests/next/host/MEASUREMENTS.md`.
+> Role: record. Measured 2026-12-16. History:
+> `git log -- tests/next/host/MEASUREMENTS.md`.
 
 # Next host runner measurements
 
@@ -52,3 +53,30 @@ first dispatch; those values are in the test log and are not repeated here.
 No cycle counter or weights/cycle figure is recorded yet. The test measures
 wall time only; the numbers above must not be converted to cycles with a
 nominal clock.
+
+## Next backend E2B decode
+
+Measured 2026-12-16 on the attached NPU, short runs (no `Tctl`/fan soak), with
+llama.cpp `build-spiral` at `d26efdb`, next commits `3767d0c` and `98aa20f`,
+and the mixed template at xclbin hash `0648569f5121c38584cf9b1b`. Model:
+`gemma-4-E2B_q4_0-it.gguf`, `-dev Spiral0 -ngl 999`, `SPIRAL_CPU_THREADS=1`.
+
+Command profile, `llama-completion --temp 0 -n 4 -p Hello`, steady call 5:
+
+| category              | entries | NPU entry sum (us) | avg per entry (us) |
+| :-------------------- | ------: | -----------------: | -----------------: |
+| FFN chains (35)       |      35 |            21923.8 |              626.4 |
+| O-projection (35)     |      35 |             4509.2 |              128.8 |
+| QKV (35)              |      35 |             4681.7 |              133.8 |
+| Q6_K head             |       1 |             5858.4 |             5858.4 |
+| **NPU total**         | **106** |        **36973.1** |                  - |
+
+The same steady call took 41.55 ms total with 4.32 ms in CPU fallback
+(1283 nodes); `llama-bench -p 0 -n 16 -r 5` measured `tg16` at
+23.62 ± 0.48 t/s. A 24-token greedy completion was byte-identical to the
+saved co-scheduling backend library (same boot, sequential short runs:
+23.28 vs 21.05 t/s completion eval).
+
+The fused FFN smoke (`run_ffn_smoke.py`, 256->6144->1536) passed against the
+bf16 GEGLU reference with relative error 0.0053, matching the production
+GEGLU chain tolerance.
