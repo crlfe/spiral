@@ -19,7 +19,6 @@
 
 namespace {
 
-constexpr size_t kVecs = 4;
 constexpr size_t kBandCols = 16;
 
 using spiral::next::Group;
@@ -58,7 +57,7 @@ int check_outputs(const std::vector<uint32_t>& io, size_t waves,
   const auto* bits = reinterpret_cast<const uint16_t*>(io.data());
   const size_t wave = waves - 1;
   const bool long_reduction = waves > 3;
-  std::vector<uint16_t> logical(kVecs * kBandCols);
+  std::vector<uint16_t> logical(kBandCols);
   for (size_t group = 0; group < kGroups - idle_groups; ++group) {
     const size_t seed = wave * kGroups + group;
     const size_t out_base =
@@ -67,7 +66,7 @@ int check_outputs(const std::vector<uint32_t>& io, size_t waves,
       for (size_t compute = 0; compute < kComputes; ++compute) {
         const uint16_t* out =
             bits + out_base + (slot * kComputes + compute) * kOutW * 2;
-        spiral::next::unpack_band_tile(out, kVecs, kBandCols, logical.data(),
+        spiral::next::unpack_band_tile(out, kBandCols, logical.data(),
                                        kBandCols, 0);
         const auto& want =
             expected[(group * kRingSlots + slot) * kComputes + compute];
@@ -224,17 +223,16 @@ int main(int argc, char** argv) {
   std::vector<uint32_t> io(input_words + output_words, 0);
   auto* io_bytes = reinterpret_cast<uint8_t*>(io.data());
   const size_t input_object_bytes = kBcW * 4;
-  const size_t k_step_rows = input_object_bytes / (kVecs * 2);
-  const size_t k_total_rows = waves * k_step_rows;
-  if (inputs.size() < kVecs * k_total_rows * 2) {
+  const size_t tile_rows = (format == 2) ? 64 : 256;
+  if (inputs.size() < waves * tile_rows * 2) {
     throw std::runtime_error("input fixture is too short");
   }
   const auto* input_bits = reinterpret_cast<const uint16_t*>(inputs.data());
-  std::vector<uint16_t> packed_step(input_object_bytes / 2);
+  std::vector<uint16_t> packed_step(input_object_bytes / 2, 0);
   for (size_t wave = 0; wave < waves; ++wave) {
-    spiral::next::pack_inputs(input_bits, kVecs, k_total_rows,
-                              wave * k_step_rows, k_step_rows,
-                              packed_step.data());
+    std::fill(packed_step.begin(), packed_step.end(), 0);
+    spiral::next::pack_input(input_bits + wave * tile_rows, tile_rows, 0,
+                             tile_rows, packed_step.data());
     for (size_t group = 0; group < kGroups - idle_groups; ++group) {
       const size_t seed = (wave * kGroups + group) * kInputObjects;
       std::memcpy(io_bytes + seed * input_object_bytes, packed_step.data(),

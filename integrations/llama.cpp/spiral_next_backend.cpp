@@ -99,10 +99,7 @@ uint64_t graph_key(const ggml_cgraph* cgraph) {
     if (input != nullptr) {
       mix(static_cast<uint64_t>(input->type));
       mix(static_cast<uint64_t>(input->ne[0]));
-      int64_t row_bands = (input->ne[1] + 3) / 4;
-      if (row_bands < 0) row_bands = 0;
-      if (row_bands > 8) row_bands = 8;
-      mix(static_cast<uint64_t>(row_bands));
+      mix(static_cast<uint64_t>(input->ne[1]));
     }
     mix(static_cast<uint64_t>(node->type));
     mix(static_cast<uint64_t>(node->ne[0]));
@@ -423,17 +420,11 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph) {
   const int64_t rows = primary->src[0] != nullptr ? primary->src[0]->ne[0] : 0;
   const int64_t total_rows = primary_src1->ne[1];
   if (rows <= 0 || total_rows <= 0) return false;
-  const int32_t row_band_phases = entry.chunks[0].planned.row_band_phases;
-  if (row_band_phases < 1) return false;
-  for (const Chunk& chunk : entry.chunks) {
-    if (chunk.planned.row_band_phases != row_band_phases) return false;
-  }
 
   std::vector<const ggml_tensor*> output_nodes;
   std::vector<std::vector<uint16_t>> results;
   output_nodes.reserve(entry.node_indices.size());
-  results.reserve(entry.node_indices.size() *
-                  static_cast<size_t>(row_band_phases));
+  results.reserve(entry.node_indices.size());
   for (int32_t node_index : entry.node_indices) {
     if (node_index < 0 || node_index >= cgraph->n_nodes) return false;
     const ggml_tensor* node = cgraph->nodes[node_index];
@@ -446,16 +437,11 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph) {
       return false;
     }
     output_nodes.push_back(node);
-    for (int32_t r = 0; r < row_band_phases; ++r) {
-      results.emplace_back(
-          static_cast<size_t>(4 * node->src[0]->ne[1]), 0);
-    }
+    results.emplace_back(static_cast<size_t>(node->src[0]->ne[1]), 0);
   }
 
-  constexpr size_t kVecs = 4;
   constexpr size_t kBandCols = 16;
-  constexpr size_t kWideOutBytes = spiral::next::cmd::kOutW * 4;
-  constexpr size_t kTileOutBytes = 128;
+  constexpr size_t kTileOutBytes = 32;
   const int32_t bands = spiral::next::cmd::kRingSlots;
   const int32_t computes = spiral::next::cmd::kComputes;
   const int32_t max_col_tiles = spiral::next::cmd::kColTiles;
@@ -480,95 +466,63 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph) {
       if (!seen) wave_input_spans[wave].push_back(group.input);
     }
   }
-  if (wave_input_bytes == 0 || wave_input_bytes % (kVecs * 2) != 0) {
-    return false;
-  }
+  if (wave_input_bytes == 0 || wave_input_bytes % 2 != 0) return false;
   const size_t step_rows =
       spiral::next::cmd::kFormatCode == 0
           ? (primary->src[0]->type == GGML_TYPE_Q4_0 ? 64 : 256)
           : static_cast<size_t>(spiral::next::cmd::kTileRows);
-  const size_t step_bytes = step_rows * kVecs * 2;
-  if (step_bytes > wave_input_bytes || rows % static_cast<int64_t>(step_rows) != 0) {
+  const size_t step_bytes = step_rows * 2;
+  if (step_bytes > wave_input_bytes ||
+      rows % static_cast<int64_t>(step_rows) != 0) {
     return false;
   }
   const size_t k_tiles_total = static_cast<size_t>(rows) / step_rows;
-  if (k_tiles_total == 0 || cmd::kWaveRows <= 0) return false;
+  if (k_tiles_total == 0 || spiral::next::cmd::kWaveRows <= 0) return false;
   const size_t step_rows_per_object =
-      static_cast<size_t>(cmd::kWaveRows) / step_rows;
+      static_cast<size_t>(spiral::next::cmd::kWaveRows) / step_rows;
   if (step_rows_per_object == 0) return false;
   const size_t input_object_bytes =
-      static_cast<size_t>(cmd::kWaveRows) * kVecs * 2;
+      static_cast<size_t>(spiral::next::cmd::kWaveRows) * 2;
   if (input_object_bytes == 0 ||
       wave_input_bytes % input_object_bytes != 0) {
     return false;
   }
   const size_t k_objects = wave_input_bytes / input_object_bytes;
   std::vector<int32_t> wave_k_tiles = entry.chunks[0].planned.train.wave_k_tiles;
-  std::vector<int32_t> wave_row_bands =
-      entry.chunks[0].planned.train.wave_row_bands;
   if (wave_k_tiles.empty()) wave_k_tiles.assign(first_waves.size(), 1);
-  if (wave_row_bands.empty()) wave_row_bands.assign(first_waves.size(), 0);
-  if (wave_k_tiles.size() != first_waves.size() ||
-      wave_row_bands.size() != first_waves.size()) {
-    return false;
-  }
+  if (wave_k_tiles.size() != first_waves.size()) return false;
   for (const Chunk& chunk : entry.chunks) {
     if (chunk.planned.train.waves.size() != first_waves.size()) return false;
     if (!chunk.planned.train.wave_k_tiles.empty() &&
         chunk.planned.train.wave_k_tiles != wave_k_tiles) {
       return false;
     }
-    if (!chunk.planned.train.wave_row_bands.empty() &&
-        chunk.planned.train.wave_row_bands != wave_row_bands) {
-      return false;
-    }
   }
 
-  std::vector<std::vector<uint16_t>> activations(
-      static_cast<size_t>(row_band_phases),
-      std::vector<uint16_t>(static_cast<size_t>(kVecs * rows), 0));
+  std::vector<uint16_t> activation(static_cast<size_t>(rows), 0);
   std::vector<std::vector<uint8_t>> packed_waves(
       first_waves.size(), std::vector<uint8_t>(wave_input_bytes, 0));
   std::vector<TrainTicket> tickets;
   tickets.reserve(entry.chunks.size());
 
-  const int64_t row_block = static_cast<int64_t>(kVecs) * row_band_phases;
-  for (int64_t row_base = 0; row_base < total_rows; row_base += row_block) {
-    for (int32_t phase = 0; phase < row_band_phases; ++phase) {
-      const int64_t phase_row_base = row_base + phase * kVecs;
-      const int64_t input_rows =
-          std::max<int64_t>(
-              0, std::min<int64_t>(static_cast<int64_t>(kVecs),
-                                   total_rows - phase_row_base));
-      std::vector<uint16_t>& activation = activations[phase];
-      if (primary_src1->type == GGML_TYPE_F32) {
-        const auto* base = static_cast<const uint8_t*>(primary_src1->data);
-        for (int64_t r = 0; r < input_rows; ++r) {
-          const auto* row = reinterpret_cast<const float*>(
-              base + (phase_row_base + r) * primary_src1->nb[1]);
-          ggml_fp32_to_bf16_row_ref(
-              row,
-              reinterpret_cast<ggml_bf16_t*>(activation.data() + r * rows),
-              rows);
-        }
-      } else if (primary_src1->type == GGML_TYPE_BF16) {
-        const auto* base = static_cast<const uint8_t*>(primary_src1->data);
-        for (int64_t r = 0; r < input_rows; ++r) {
-          std::memcpy(activation.data() + r * rows,
-                      base + (phase_row_base + r) * primary_src1->nb[1],
-                      static_cast<size_t>(rows) * 2);
-        }
-      } else {
-        return false;
-      }
+  for (int64_t row = 0; row < total_rows; ++row) {
+    if (primary_src1->type == GGML_TYPE_F32) {
+      const auto* base = static_cast<const uint8_t*>(primary_src1->data);
+      const auto* src = reinterpret_cast<const float*>(
+          base + row * primary_src1->nb[1]);
+      ggml_fp32_to_bf16_row_ref(
+          src, reinterpret_cast<ggml_bf16_t*>(activation.data()), rows);
+    } else if (primary_src1->type == GGML_TYPE_BF16) {
+      const auto* base = static_cast<const uint8_t*>(primary_src1->data);
+      std::memcpy(activation.data(), base + row * primary_src1->nb[1],
+                  static_cast<size_t>(rows) * 2);
+    } else {
+      return false;
     }
 
     for (size_t wave = 0; wave < first_waves.size(); ++wave) {
       const int32_t k_tiles = wave_k_tiles[wave];
-      const int32_t row_phase = wave_row_bands[wave];
-      if (k_tiles <= 0 || row_phase < 0 ||
-          row_phase >= row_band_phases ||
-          static_cast<size_t>(k_tiles) != k_tiles_total) {
+      if (k_tiles <= 0 || static_cast<size_t>(k_tiles) != k_tiles_total) {
         return false;
       }
       std::fill(packed_waves[wave].begin(), packed_waves[wave].end(), 0);
@@ -578,12 +532,11 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph) {
         const size_t k_count =
             std::min(step_rows_per_object, k_tiles_total - k_start);
         const size_t rows_this = k_count * step_rows;
-        if (rows_this * kVecs * 2 > input_object_bytes) return false;
-        pack_inputs(activations[row_phase].data(), kVecs,
-                    static_cast<size_t>(rows), k_start * step_rows,
-                    rows_this,
-                    reinterpret_cast<uint16_t*>(
-                        packed_waves[wave].data() + obj * input_object_bytes));
+        if (rows_this * 2 > input_object_bytes) return false;
+        pack_input(activation.data(), static_cast<size_t>(rows),
+                   k_start * step_rows, rows_this,
+                   reinterpret_cast<uint16_t*>(
+                       packed_waves[wave].data() + obj * input_object_bytes));
       }
     }
 
@@ -630,10 +583,7 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph) {
             break;
           }
         }
-        if (pos == output_nodes.size() ||
-            out.row_band < 0 || out.row_band >= row_band_phases) {
-          return false;
-        }
+        if (pos == output_nodes.size()) return false;
         const int64_t cols = output_nodes[pos]->src[0]->ne[1];
         if (out.io_offset + kTileOutBytes > chunk.io.size()) return false;
         if (out.column_offset < 0 || out.band < 0 || out.compute < 0 ||
@@ -644,10 +594,7 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph) {
         }
         const auto* tile = reinterpret_cast<const uint16_t*>(
             chunk.io.data() + out.io_offset);
-        std::vector<uint16_t>& result =
-            results[pos * static_cast<size_t>(row_band_phases) +
-                    static_cast<size_t>(out.row_band)];
-        unpack_band_tile(tile, kVecs, kBandCols, result.data(),
+        unpack_band_tile(tile, kBandCols, results[pos].data(),
                          static_cast<size_t>(cols),
                          static_cast<size_t>(out.column_offset));
       }
@@ -657,24 +604,9 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph) {
       const ggml_tensor* node = output_nodes[p];
       const int64_t cols = node->src[0]->ne[1];
       auto* dst_base = static_cast<uint8_t*>(node->data);
-      for (int32_t phase = 0; phase < row_band_phases; ++phase) {
-        const int64_t phase_row_base = row_base + phase * kVecs;
-        const int64_t input_rows =
-            std::max<int64_t>(
-                0, std::min<int64_t>(static_cast<int64_t>(kVecs),
-                                     total_rows - phase_row_base));
-        const std::vector<uint16_t>& result =
-            results[p * static_cast<size_t>(row_band_phases) +
-                    static_cast<size_t>(phase)];
-        for (int64_t r = 0; r < input_rows; ++r) {
-          auto* dst = reinterpret_cast<float*>(
-              dst_base + (phase_row_base + r) * node->nb[1]);
-          ggml_bf16_to_fp32_row(
-              reinterpret_cast<const ggml_bf16_t*>(
-                  result.data() + r * cols),
-              dst, cols);
-        }
-      }
+      auto* dst = reinterpret_cast<float*>(dst_base + row * node->nb[1]);
+      ggml_bf16_to_fp32_row(
+          reinterpret_cast<const ggml_bf16_t*>(results[p].data()), dst, cols);
     }
   }
   return true;

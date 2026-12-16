@@ -18,10 +18,6 @@ extern "C" void next_store_tile(const float* accum,
   for (int32_t t = 0; t < tile_count; ++t) {
     const float* src = accum + (accum_tile_base + t) * kOutputsElems;
     bfloat16* dst = out + (out_tile_base + t) * kOutputsElems;
-    const HalfVecF lo = aie::load_v<kOutputsElems / 2>(src);
-    const HalfVecF hi =
-        aie::load_v<kOutputsElems / 2>(src + kOutputsElems / 2);
-    store_half(to_bf16(lo), dst);
-    store_half(to_bf16(hi), dst + kOutputsElems / 2);
+    aie::store_v(dst, to_bf16(aie::load_v<kOutputsElems>(src)));
   }
 }

@@ -20,7 +20,7 @@
 #include <string>
 #include <vector>
 
-#include "quants/q4_0/repack.h"
+#include "next/q4_0_nmajor.h"
 #include "quants/q6_k/repack.h"
 #include "train_template.h"
 
@@ -283,47 +283,14 @@ TrainWeights Runner::prepare(const Train& train, const WeightSource* sources,
         }
         const int64_t stride =
             source.stride > 0 ? source.stride : (source.rows / 32) * 18;
-        std::vector<uint8_t> padded;
-        const uint8_t* repack_src = source.data;
-        int64_t repack_stride = stride;
-        int64_t repack_rows = source.rows;
-        if (source.rows % 256 != 0) {
-          repack_rows = ((source.rows + 255) / 256) * 256;
-          repack_stride = (repack_rows / 32) * 18;
-          const int64_t valid_col_bytes = (source.rows / 32) * 18;
-          padded.assign(static_cast<size_t>(16 * repack_stride), 0);
-          for (int64_t col = 0; col < 16; ++col) {
-            std::memcpy(padded.data() + col * repack_stride,
-                        source.data + col * stride,
-                        static_cast<size_t>(valid_col_bytes));
-          }
-          repack_src = padded.data();
-        }
-        const size_t rows_tiles =
-            static_cast<size_t>(repack_rows) / 256;
-        std::vector<uint8_t> transport(
-            rows_tiles * spiral::quants::q4_0::kPackedTransportTileBytes);
-        const int64_t bytes = spiral::quants::q4_0::repack_weights(
-            repack_src, repack_stride, transport.data(), transport.size(),
-            repack_rows, 16);
-        if (bytes != static_cast<int64_t>(transport.size())) {
-          throw std::runtime_error("Q4_0 source repack failed");
-        }
-        constexpr size_t kRecord = spiral::quants::q4_0::kPackedRecordBytes;
-        constexpr size_t kPair = 2 * kRecord;
-        tile_bytes = kPair;
+        tile_bytes = spiral::next::q4_0_nmajor::kPackedTileBytes;
         tile_counts[i] = static_cast<size_t>(source.rows) / 64;
-        tile_blobs[i].resize(tile_counts[i] * kPair);
-        for (size_t tile = 0; tile < tile_counts[i]; ++tile) {
-          const size_t transport_at =
-              (tile / 4) * spiral::quants::q4_0::kPackedTransportTileBytes;
-          const size_t record = tile % 4;
-          uint8_t* dst = tile_blobs[i].data() + tile * kPair;
-          std::memcpy(dst, transport.data() + transport_at + record * kRecord,
-                      kRecord);
-          std::memcpy(dst + kRecord,
-                      transport.data() + transport_at + (4 + record) * kRecord,
-                      kRecord);
+        tile_blobs[i].resize(tile_counts[i] * tile_bytes);
+        const int64_t bytes = spiral::next::q4_0_nmajor::repack_weights(
+            source.data, stride, tile_blobs[i].data(), tile_blobs[i].size(),
+            source.rows, 16);
+        if (bytes != static_cast<int64_t>(tile_blobs[i].size())) {
+          throw std::runtime_error("Q4_0 source repack failed");
         }
       } else {
         if (source.rows % 256 != 0) {
@@ -399,8 +366,8 @@ TrainWeights Runner::prepare(const Train& train, const WeightSource* sources,
       }
 
       std::vector<std::vector<uint8_t>> streams(kComputes);
-      auto append_tile = [&](size_t compute, size_t slot, size_t col_tile,
-                             size_t chunk, size_t row_tile) {
+      auto find_source = [&](size_t compute, size_t slot, size_t col_tile,
+                             size_t chunk) {
         size_t source_index = count;
         int best_score = -1;
         for (size_t candidate = 0; candidate < count; ++candidate) {
@@ -436,14 +403,16 @@ TrainWeights Runner::prepare(const Train& train, const WeightSource* sources,
             source_index = candidate;
           }
         }
-        if (source_index >= count ||
-            row_tile >= tile_counts[source_index]) {
+        if (source_index >= count) {
+          throw std::runtime_error("missing weight tile source");
+        }
+        return source_index;
+      };
+      auto source_tile = [&](size_t source_index, size_t row_tile) {
+        if (row_tile >= tile_counts[source_index]) {
           throw std::runtime_error("not enough weight tiles for split object");
         }
-        const uint8_t* src =
-            tile_blobs[source_index].data() + row_tile * tile_bytes;
-        std::vector<uint8_t>& stream = streams[compute];
-        stream.insert(stream.end(), src, src + tile_bytes);
+        return tile_blobs[source_index].data() + row_tile * tile_bytes;
       };
 
       size_t k_tile_cursor = 0;
@@ -462,8 +431,12 @@ TrainWeights Runner::prepare(const Train& train, const WeightSource* sources,
               const size_t live = std::min(
                   tiles_per_object, col_tiles - col_start);
               for (size_t compute = 0; compute < kComputes; ++compute) {
+                std::vector<uint8_t>& stream = streams[compute];
                 for (size_t t = 0; t < live; ++t) {
-                  append_tile(compute, slot, col_start + t, chunk, row_tile);
+                  const size_t s = find_source(
+                      compute, slot, col_start + t, chunk);
+                  const uint8_t* src = source_tile(s, row_tile);
+                  stream.insert(stream.end(), src, src + tile_bytes);
                 }
               }
             }

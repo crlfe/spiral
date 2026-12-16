@@ -1,4 +1,7 @@
 // Shared compute-tile frame for the next-design quantized tile kernels.
+//
+// Each tile processes one activation vector against one 16-column weight tile
+// and produces 16 f32 outputs for one output row.
 
 #pragma once
 
@@ -18,34 +21,24 @@
 namespace spiral::next::tile {
 
 constexpr int kTileCols = 16;
-constexpr int kOutputsElems = 4 * kTileCols;
-constexpr int kOutputHalf = kOutputsElems / 2;
+constexpr int kOutputsElems = kTileCols;
 
-using HalfVecF = aie::vector<float, kOutputHalf>;
-using HalfVecBf = aie::vector<bfloat16, kOutputHalf>;
+using VecF = aie::vector<float, kTileCols>;
+using VecBf = aie::vector<bfloat16, kTileCols>;
 
 __attribute__((always_inline)) inline void clear_outputs(float* accum) {
-  for (int i = 0; i < kOutputsElems; ++i) accum[i] = 0.0f;
+  aie::store_v(accum, aie::zeros<float, kTileCols>());
 }
 
-__attribute__((always_inline)) inline HalfVecBf to_bf16(const HalfVecF& v) {
-  return aie::accum<accfloat, kOutputHalf>(v)
+__attribute__((always_inline)) inline VecBf to_bf16(const VecF& v) {
+  return aie::accum<accfloat, kTileCols>(v)
       .template to_vector<bfloat16>();
-}
-
-__attribute__((always_inline)) inline void store_half(const HalfVecBf& v,
-                                                       bfloat16* out) {
-  constexpr int kChunk = 8;
-  aie::store_v(out + 0 * kChunk, v.template extract<kChunk>(0));
-  aie::store_v(out + 1 * kChunk, v.template extract<kChunk>(1));
-  aie::store_v(out + 2 * kChunk, v.template extract<kChunk>(2));
-  aie::store_v(out + 3 * kChunk, v.template extract<kChunk>(3));
 }
 
 __attribute__((always_inline)) inline const bfloat16* inputs_at(
     const uint16_t* inputs, int32_t k_tile_index, int32_t tile_rows) {
   return reinterpret_cast<const bfloat16*>(inputs) +
-         k_tile_index * tile_rows * 4;
+         k_tile_index * tile_rows;
 }
 
 }  // namespace spiral::next::tile

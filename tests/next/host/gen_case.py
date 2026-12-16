@@ -39,7 +39,7 @@ def main(argv=None) -> int:
         source_rows = max(256, ((k_rows + 255) // 256) * 256)
     else:
         source_rows = k_rows
-    _, inputs_rows = mmul.make_inputs(k_rows, 1, 4, 8)
+    _, inputs_rows = mmul.make_inputs(k_rows, 1, 1, 8)
     inputs_bits = np.asarray(inputs_rows, dtype=np.float32).astype(
         np.dtype("bfloat16")
     ).view(np.uint16)
@@ -58,7 +58,7 @@ def main(argv=None) -> int:
                 weights_bf = weights.astype(np.dtype("bfloat16")).astype(
                     np.float32
                 )
-                values = np.zeros((4, 16), dtype=np.float32)
+                values = np.zeros((1, 16), dtype=np.float32)
                 for k0 in range(0, k_rows, 8):
                     values += (
                         inputs_rows[:, k0 : k0 + 8]

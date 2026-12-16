@@ -62,6 +62,9 @@ int main() {
       kCols / (spiral::next::cmd::kComputes *
                spiral::next::cmd::kRingSlots * 16);
   const size_t waves = kRows / 64;
+  const size_t wave_rows = spiral::next::cmd::kWaveRows;
+  const size_t wave_k_tiles = wave_rows / 64;
+  const size_t k_objects = (waves + wave_k_tiles - 1) / wave_k_tiles;
   check(active_groups == 4, "expected four active groups");
   check(train.train.waves.size() == 1, "expected one whole-op wave");
   check(train.weights.size() ==
@@ -86,11 +89,14 @@ int main() {
         "wrong config format");
   check(train.config_words[object * spiral::next::cmd::kBcW + 1] == 1,
         "first wave must clear the accumulator");
-  check(train.config_words[6] == 1, "wrong k tiles per object");
-  check(train.config_words[7] == waves, "wrong block count");
+  check(train.config_words[6] == wave_k_tiles,
+        "wrong k tiles per object");
+  check(train.config_words[7] == k_objects, "wrong block count");
   check(train.config_words[12] == waves, "wrong total k tile count");
-  check(train.config_words[8] == waves / 2, "wrong block pairs");
-  check(train.config_words[10] == 1, "wrong last block k");
+  check(train.config_words[8] == k_objects / 2, "wrong block pairs");
+  check(train.config_words[10] ==
+            waves - (k_objects - 1) * wave_k_tiles,
+        "wrong last block k");
   check(train.config_words[11] == waves - 1, "wrong last k total");
   check(train.config_words[5] == 7 * 144, "wrong full object words");
   check(train.config_words[32] == 1, "wrong object count");

@@ -109,20 +109,15 @@ STORE_TILE_SOURCE = NPU_DIR / "store_tile.aie.cc"
 TILE_COMMON_HEADER = NPU_DIR / "tile_common.aie.h"
 Q4_0_HEADERS = (
     TILE_COMMON_HEADER,
-    SRC_ROOT / "quants/q4_0/layout.h",
-    SRC_ROOT / "quants/q4_0/unpack.aie.h",
-    SRC_ROOT / "quants/q4_0/mmul.aie.h",
-    SRC_ROOT / "quants/common/mmul.aie.h",
+    NPU_DIR / "q4_0_mv.aie.h",
     SRC_ROOT / "quants/common/scale.aie.h",
-    SRC_ROOT / "quants/common/tile.h",
 )
 Q6_K_HEADERS = (
     TILE_COMMON_HEADER,
+    NPU_DIR / "q6_k_mv.aie.h",
     SRC_ROOT / "quants/q6_k/layout.h",
     SRC_ROOT / "quants/q6_k/unpack.aie.h",
-    SRC_ROOT / "quants/q6_k/mmul.aie.h",
     SRC_ROOT / "quants/common/q6_scale.aie.h",
-    SRC_ROOT / "quants/common/mmul.aie.h",
     SRC_ROOT / "quants/common/scale.aie.h",
     SRC_ROOT / "quants/common/tile.h",
 )
@@ -144,19 +139,19 @@ FORMATS = {
     "q4_0": {
         "code": 2,
         "tile_rows": 64,
-        "wave_rows": 64,
+        "wave_rows": 256,
         "kernels": (Q4_0_KERNEL,),
     },
     "q6_k": {
         "code": 14,
         "tile_rows": 256,
-        "wave_rows": 256,
+        "wave_rows": 1024,
         "kernels": (Q6_K_KERNEL,),
     },
     "mixed": {
         "code": 0,
         "tile_rows": 0,
-        "wave_rows": 256,
+        "wave_rows": 1024,
         "kernels": (
             KernelSpec(
                 "q4_0_tile",
@@ -210,9 +205,9 @@ def make_layout(
     config = DesignConfig(
         groups=groups,
         computes_per_group=computes,
-        input_bcast_bytes=wave_rows * 8,
-        output_bytes=output_col_tiles * 128,
-        accum_bytes=RING_SLOTS * max_col_tiles * 256,
+        input_bcast_bytes=wave_rows * 2,
+        output_bytes=output_col_tiles * 32,
+        accum_bytes=RING_SLOTS * max_col_tiles * 64,
         config_bytes=CONFIG_LEN * 4,
     )
     return spec, config, wave_rows, output_col_tiles
@@ -255,7 +250,7 @@ def build(
                 np.ndarray[(sp_w,), np.dtype[np.int32]],
                 np.ndarray[(bc_w,), np.dtype[np.int32]],
                 np.ndarray[(CONFIG_LEN,), np.dtype[np.int32]],
-                np.ndarray[(RING_SLOTS * max_col_tiles * 64,), np.dtype[np.float32]],
+                np.ndarray[(RING_SLOTS * max_col_tiles * 16,), np.dtype[np.float32]],
                 np.int32,
                 np.int32,
                 np.int32,
@@ -271,7 +266,7 @@ def build(
     store_kernel = iron.ExternalFunction(
         "next_store_tile",
         arg_types=[
-            np.ndarray[(RING_SLOTS * max_col_tiles * 64,), np.dtype[np.float32]],
+            np.ndarray[(RING_SLOTS * max_col_tiles * 16,), np.dtype[np.float32]],
             np.int32,
             np.int32,
             np.ndarray[(out_w,), np.dtype[np.int32]],
@@ -696,7 +691,7 @@ def main(argv=None) -> int:
     )
     parser.add_argument("--groups", type=int, default=8)
     parser.add_argument("--computes", type=int, default=4)
-    parser.add_argument("--max-col-tiles", type=int, default=1)
+    parser.add_argument("--max-col-tiles", type=int, default=4)
     parser.add_argument("--broadcast-all", action="store_true")
     parser.add_argument("--wave-rows", type=int, default=0)
     parser.add_argument("--early-return", action="store_true")

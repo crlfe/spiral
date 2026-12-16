@@ -54,7 +54,7 @@ def main() -> int:
                 "--computes",
                 str(computes),
                 "--max-col-tiles",
-                "8",
+                "32",
                 "--format",
                 name,
             ],

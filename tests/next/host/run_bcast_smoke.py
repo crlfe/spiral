@@ -26,7 +26,7 @@ def main() -> int:
             "--computes",
             "4",
             "--max-col-tiles",
-            "8",
+            "32",
             "--broadcast-all",
             "--format",
             "q4_0",

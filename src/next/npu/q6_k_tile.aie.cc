@@ -10,7 +10,7 @@
 #include <aie_api/aie.hpp>
 
 #include "next/npu/tile_common.aie.h"
-#include "quants/q6_k/mmul.aie.h"
+#include "next/npu/q6_k_mv.aie.h"
 
 namespace {
 
@@ -39,12 +39,15 @@ extern "C" void q6_k_tile(const uint8_t* packed,
   aie::scoped_mode rounding{aie::rounding_mode::conv_even};
   const bfloat16* tile_inputs =
       spiral::next::tile::inputs_at(inputs, k_tile_index, kTileRows);
+  float* dst = accum + accum_tile_base * kOutputsElems;
+  if (clear_accum != 0) {
+    for (int32_t t = 0; t < tile_count; ++t) {
+      spiral::next::tile::clear_outputs(dst + t * kOutputsElems);
+    }
+  }
   for (int32_t t = 0; t < tile_count; ++t) {
-    float* band_accum =
-        accum + (accum_tile_base + t) * kOutputsElems;
-    if (clear_accum != 0) spiral::next::tile::clear_outputs(band_accum);
-    spiral::quants::q6_k::unpack_mmul<kTileRows, kTileCols>(
+    spiral::next::q6_k_mv::unpack_mv<kTileRows, kTileCols>(
         packed + t * kPackedTileBytes,
-        tile_inputs, band_accum);
+        tile_inputs, dst + t * kOutputsElems);
   }
 }

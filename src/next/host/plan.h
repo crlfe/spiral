@@ -76,7 +76,6 @@ struct Train {
   // Number of K row tiles carried by each train wave. Empty means one per
   // wave for legacy hand-built trains.
   std::vector<int32_t> wave_k_tiles;
-  std::vector<int32_t> wave_row_bands;
 };
 
 // The complete scheduled plan: execution-ordered NPU trains.

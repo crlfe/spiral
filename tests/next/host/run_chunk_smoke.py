@@ -16,7 +16,7 @@ def main() -> int:
     subprocess.run([
         sys.executable, str(ROOT / "src" / "next" / "build.py"),
         "--out", str(template), "--groups", "8", "--computes", "4",
-        "--max-col-tiles", "2", "--format", "q4_0",
+        "--max-col-tiles", "8", "--format", "q4_0",
     ], check=True)
     xclbin = (template / "xclbin.txt").read_text().strip()
     exe = BUILD / "spiral_next_smoke"
@@ -37,7 +37,7 @@ def main() -> int:
     case = BUILD / "case"
     subprocess.run([
         sys.executable, str(HERE / "gen_smoke.py"), str(case),
-        "--rows", "256", "--cols", "3072", "--vecs", "4",
+        "--rows", "256", "--cols", "12288", "--vecs", "1",
     ], check=True)
     subprocess.run([str(exe), str(case), xclbin, "2"], check=True)
     return 0
