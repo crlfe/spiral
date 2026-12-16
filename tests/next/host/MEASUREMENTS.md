@@ -163,3 +163,25 @@ accumulator tile-rows and 1024 input values. Planner-selected geometry:
 The budgeted-template prefill gains are 2.39x and 2.08x over the batch-1
 template with byte-identical greedy completions. Program size for this template
 is 14,160 B of 16,384 B (86.4%), with 2,224 B free.
+
+### Buffer budget sweep
+
+Build: next commit `180fab7`, measured 2026-12-16 on the attached NPU,
+sequential short runs (no soak; ~few-percent run variance). All templates used
+groups 8, computes 4, mixed format, batch rows 4; only the listed slot budgets
+varied. Decode was `llama-bench -p 0 -n 16 -r 5`; prompt rates were
+`llama-completion --temp 0 -n 4`. Greedy medium output was verified
+byte-identical on the restored current template.
+
+| input values | output tiles | accum tile-rows | xclbin hash |       `tg16` | 320 prefill | 1534 prefill |
+| -----------: | -----------: | --------------: | :---------- | -----------: | ----------: | -----------: |
+|         1024 |           16 |              96 | `bd3ca6a8`  | 24.07 ± 0.67 |      182.81 |       159.54 |
+|         2048 |           16 |              96 | `f16d0cd5`  | 24.40 ± 0.52 |      177.73 |       151.14 |
+|         1024 |           32 |             128 | `8c82db75`  | 22.21 ± 0.42 |      177.43 |       142.17 |
+|         2048 |           32 |             128 | `1315263d`  | 21.80 ± 0.35 |      176.72 |       141.19 |
+|         1024 |           16 |             128 | `adc14945`  | 24.90 ± 0.46 |      183.52 |       154.50 |
+
+The 32-tile output budget loses ~8% decode and also slows prefill; doubling the
+input budget to 2048 values slightly lowers prefill and does not improve
+decode; raising only the accumulator budget to 128 tile-rows is neutral within
+short-run noise. Keep input 1024 / output 16 / accum 96.
