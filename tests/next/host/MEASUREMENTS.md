@@ -185,3 +185,32 @@ The 32-tile output budget loses ~8% decode and also slows prefill; doubling the
 input budget to 2048 values slightly lowers prefill and does not improve
 decode; raising only the accumulator budget to 128 tile-rows is neutral within
 short-run noise. Keep input 1024 / output 16 / accum 96.
+
+### Parallel-row and accumulator sweep
+
+Build: next commit `180fab7`, measured 2026-12-16 on the attached NPU,
+sequential short runs (no soak).
+
+The batch-8 template used groups 8, computes 4, max col tiles 24, output col
+tiles 4, wave rows 256, batch rows 8 (xclbin `76ab5095`), giving budgets of
+2048 input values, 32 output tiles and 192 accumulator tile-rows. Greedy
+320-token and 1534-token outputs were byte-identical.
+
+| metric             |        batch 4 |                       batch 8 |
+| :----------------- | -------------: | ----------------------------: |
+| 320-token prefill  |     183.18 t/s |                    214.77 t/s |
+| 1534-token prefill |     153.92 t/s |                    188.41 t/s |
+| decode `tg16`      | ~24.1-24.9 t/s | 19.38 t/s (320-prompt decode) |
+
+The batch-8 decode number is not a fair template comparison: the 32-tile
+output budget makes 15 hidden-6144 FFN layers fall back (121 entries vs 106),
+so single-template batch 8 trades decode for prefill. A batch-16 template
+failed buffer placement in the core tile's 64 KiB data memory: accumulator
+49,152 B + two 8,192 B input slots + output ring + 8,192 B stack already
+exceed the tile, even before config; fitting it needs smaller budgets/rings or
+stack.
+
+Boosting the accumulator budget alone on the batch-4 template (192 tile-rows,
+xclbin `2d6809fb`) was neutral: `tg16` 24.40 ± 0.60 t/s, 175.96 t/s
+320-token, 154.90 t/s 1534-token. Accumulator 96 is already past the threshold
+where FFN chunk selection stops changing, so extra storage buys no work.
