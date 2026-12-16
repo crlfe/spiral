@@ -73,6 +73,62 @@ def main() -> int:
         check=True,
     )
     subprocess.run([str(exe), str(case), xclbin], check=True)
+
+    # Also exercise multiple GEGLU output chunks per FFN wave group.
+    chunk_template = BUILD / "chunk_template"
+    subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "src" / "next" / "build.py"),
+            "--out",
+            str(chunk_template),
+            "--groups",
+            "8",
+            "--computes",
+            "4",
+            "--max-col-tiles",
+            "24",
+            "--output-col-tiles",
+            "4",
+            "--wave-rows",
+            "256",
+            "--format",
+            "mixed",
+        ],
+        check=True,
+    )
+    chunk_xclbin = (chunk_template / "xclbin.txt").read_text().strip()
+    chunk_exe = BUILD / "ffn_chunk_smoke"
+    subprocess.run(
+        [
+            "clang++",
+            "-O2",
+            "-g",
+            "-std=c++17",
+            f"-I{ROOT / 'src'}",
+            f"-I{ROOT / 'src' / 'next' / 'host'}",
+            f"-I{ROOT / 'integrations' / 'llama.cpp'}",
+            f"-I{LLAMA / 'ggml' / 'include'}",
+            f"-I{LLAMA / 'ggml' / 'src'}",
+            f"-I{chunk_template}",
+            "-o",
+            str(chunk_exe),
+            str(HERE / "ffn_smoke.cpp"),
+            str(ROOT / "integrations" / "llama.cpp" / "spiral_next_backend.cpp"),
+            str(ROOT / "integrations" / "llama.cpp" / "spiral_planner.cpp"),
+            str(ROOT / "src" / "next" / "host" / "runner.cc"),
+            f"-L{LLAMA / 'build-spiral' / 'bin'}",
+            "-lggml-spiral",
+            f"-Wl,-rpath,{LLAMA / 'build-spiral' / 'bin'}",
+            "-lggml",
+            "-lggml-base",
+            "-lggml-cpu",
+            "-lxrt++",
+            "-lxrt_coreutil",
+        ],
+        check=True,
+    )
+    subprocess.run([str(chunk_exe), str(case), chunk_xclbin], check=True)
     return 0
 
 

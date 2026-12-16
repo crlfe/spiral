@@ -448,26 +448,44 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     const size_t unit_cols = computes * ring_slots * kTileCols;
     if (cmd::kWaveRows <= 0 || cmd::kWaveRows % tile_rows != 0 ||
         cmd::kOutputColTiles <= 0 ||
-        static_cast<size_t>(cmd::kOutputColTiles) >
-            static_cast<size_t>(cmd::kColTiles) ||
         2 * static_cast<size_t>(cmd::kOutputColTiles) >
             static_cast<size_t>(cmd::kColTiles)) {
       return false;
     }
     const size_t output_col_tiles =
         static_cast<size_t>(cmd::kOutputColTiles);
-    const size_t col_tiles_geglu = 2 * output_col_tiles;
+    const size_t max_chunks_geglu =
+        static_cast<size_t>(cmd::kColTiles) / (2 * output_col_tiles);
     const size_t object_tiles =
         (static_cast<size_t>(cmd::kSpW) * 4) / kTileBytes;
     if (object_tiles == 0) return false;
     const size_t rows = static_cast<size_t>(gate_w->ne[0]);
     const size_t cols = static_cast<size_t>(gate_w->ne[1]);
     const size_t down_cols = static_cast<size_t>(down_w->ne[1]);
-    const size_t cols_per_group =
-        ring_slots * computes * output_col_tiles * kTileCols;
-    if (cols_per_group == 0 || cols % cols_per_group != 0) return false;
-    const size_t active_groups_geglu = cols / cols_per_group;
-    if (active_groups_geglu == 0 || active_groups_geglu > groups) return false;
+    if (cols % kTileCols != 0) return false;
+    const size_t total_hidden_tiles = cols / kTileCols;
+    const size_t slots_per_group = ring_slots * computes;
+    size_t chunks_geglu = 0;
+    size_t active_groups_geglu = 0;
+    size_t hidden_tiles_per_group = 0;
+    for (size_t chunks = 1; chunks <= max_chunks_geglu; ++chunks) {
+      const size_t tiles_per_group =
+          chunks * slots_per_group * output_col_tiles;
+      if (tiles_per_group == 0 ||
+          total_hidden_tiles % tiles_per_group != 0) {
+        continue;
+      }
+      const size_t groups_needed = total_hidden_tiles / tiles_per_group;
+      if (groups_needed >= 1 && groups_needed <= groups) {
+        chunks_geglu = chunks;
+        active_groups_geglu = groups_needed;
+        hidden_tiles_per_group = tiles_per_group;
+        break;
+      }
+    }
+    if (chunks_geglu == 0) return false;
+    const size_t col_tiles_geglu =
+        2 * output_col_tiles * chunks_geglu;
     if (down_w->ne[0] != gate_w->ne[1] || down_cols % unit_cols != 0) {
       return false;
     }
@@ -505,7 +523,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     const size_t wave0_output_bytes =
         cols * 2 * static_cast<size_t>(cmd::kMaxBatchRows);
     if (wave0_output_bytes >
-        active_groups_geglu * group_output_bytes) {
+        active_groups_geglu * chunks_geglu * group_output_bytes) {
       return false;
     }
     if (down_input_bytes < wave0_output_bytes) return false;
@@ -618,8 +636,9 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
       group.config = {
           g * kConfigBytes, static_cast<size_t>(kConfigBytes)};
       group.input = {0, input_bytes_geglu};
-      group.output = {chain_offset + g * group_output_bytes,
-                      group_output_bytes};
+      group.output = {
+          chain_offset + g * chunks_geglu * group_output_bytes,
+          chunks_geglu * group_output_bytes};
     }
     for (size_t g = 0; g < active_groups_down; ++g) {
       Group& group = train.train.waves[1].groups[g];
@@ -632,7 +651,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
       train.train.output_spans.push_back(group.output);
     }
     for (size_t g = 0; g < active_groups_geglu; ++g) {
-      write_config(0, g, col_tiles_geglu, 2, 1, group_tail_words[g],
+      write_config(0, g, col_tiles_geglu, 2, chunks_geglu, group_tail_words[g],
                    k_tiles_geglu, k_objects_geglu, padded_geglu);
     }
     for (size_t g = 0; g < active_groups_down; ++g) {
@@ -643,16 +662,18 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
 
     // Wave 0 weights: interleave gate/up columns inside each band so the
     // GEGLU store pairs adjacent accumulator tiles.  Group output memory order
-    // (band-major, compute-minor) maps to contiguous hidden tiles.
-    const size_t hidden_tiles_per_group =
-        ring_slots * computes * output_col_tiles;
+    // (chunk-major, then band-major/compute-minor) maps to contiguous hidden
+    // tiles.
     for (size_t g = 0; g < active_groups_geglu; ++g) {
       for (size_t band = 0; band < ring_slots; ++band) {
         for (size_t compute = 0; compute < computes; ++compute) {
           for (size_t t = 0; t < col_tiles_geglu; ++t) {
             const size_t q = band * computes + compute;
-            const size_t hidden_tile = g * hidden_tiles_per_group +
-                                       q * output_col_tiles + t / 2;
+            const size_t chunk = t / (2 * output_col_tiles);
+            const size_t local = (t % (2 * output_col_tiles)) / 2;
+            const size_t hidden_tile =
+                g * hidden_tiles_per_group +
+                (chunk * slots_per_group + q) * output_col_tiles + local;
             const ggml_tensor* owner =
                 (t % 2 == 0) ? gate_w : up_w;
             WeightSource source;

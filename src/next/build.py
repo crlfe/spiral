@@ -539,20 +539,25 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                     split_receive.release(0)
             epilogue = ctx.config[CFG_EPILOGUE]
             with if_(arith.cmpi(CmpIPredicate.eq, epilogue, two_i32)) as geglu_branch:
-                for band in range(RING_SLOTS):
-                    out_slot = ctx.output[band]
-                    out_slot.prod.acquire(1)
-                    with if_(arith.cmpi(CmpIPredicate.ne, write_base, zero_i32)):
-                        geglu_store_kernel(
-                            ctx.accum,
-                            band_bases[band],
-                            col_tiles,
-                            out_slot.buf,
-                            zero_i32,
-                            rows_value,
-                            out_col_tiles_value,
-                        )
-                    out_slot.cons.release(1)
+                geglu_chunks = ctx.config[CFG_ACTIVE_CHUNKS]
+                geglu_step = arith.muli(two_i32, out_col_tiles_value)
+                for chunk in iron_range_(geglu_chunks):
+                    chunk_i = arith.index_cast(i32, chunk)
+                    chunk_first = arith.muli(chunk_i, geglu_step)
+                    for band in range(RING_SLOTS):
+                        out_slot = ctx.output[band]
+                        out_slot.prod.acquire(1)
+                        with if_(arith.cmpi(CmpIPredicate.ne, write_base, zero_i32)):
+                            geglu_store_kernel(
+                                ctx.accum,
+                                arith.addi(band_bases[band], chunk_first),
+                                geglu_step,
+                                out_slot.buf,
+                                zero_i32,
+                                rows_value,
+                                out_col_tiles_value,
+                            )
+                        out_slot.cons.release(1)
             with else_(geglu_branch):
                 with if_(
                     arith.cmpi(CmpIPredicate.eq, epilogue, three_i32)
