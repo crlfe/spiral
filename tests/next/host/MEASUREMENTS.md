@@ -139,3 +139,27 @@ and a 4-row FFN chain with 0.0083 relative error.
 Program size for the batch-4 template: `.text` 14,016 B of 16,384 B (85.5%),
 2,368 B free; `q4_0_tile` symbol 4,336 B with a 2 KiB unpacked-tile stack
 buffer.
+
+### Dynamic decode/prefill geometry budgets
+
+Build: next commits `4e094bf` and `6399895`, measured 2026-12-16 on the
+attached NPU, short runs (no soak). One mixed template was built with
+`--groups 8 --computes 4 --max-col-tiles 24 --output-col-tiles 4
+--wave-rows 256 --batch-rows 4` (xclbin hash
+`bd3ca6a87d4dfb76f8687992`), giving budgets of 16 output tiles, 96
+accumulator tile-rows and 1024 input values. Planner-selected geometry:
+
+| case          | batch rows | wave rows | output cols | max col tiles |
+| :------------ | ---------: | --------: | ----------: | ------------: |
+| decode / head |          1 |      1024 |          16 |            32 |
+| prefill       |          4 |       256 |           4 |            24 |
+
+| metric                            | batch-1 template | budgeted template |
+| :-------------------------------- | ---------------: | ----------------: |
+| decode `tg16` (`-p 0 -n 16 -r 5`) | 24.86 ± 0.44 t/s |  24.66 ± 0.32 t/s |
+| 320-token prompt prefill          |        76.31 t/s |        182.12 t/s |
+| 1534-token prompt prefill         |        70.07 t/s |        145.70 t/s |
+
+The budgeted-template prefill gains are 2.39x and 2.08x over the batch-1
+template with byte-identical greedy completions. Program size for this template
+is 14,160 B of 16,384 B (86.4%), with 2,224 B free.
