@@ -241,3 +241,24 @@ pair. The larger 64/256 template costs decode throughput (20.3 to 15.6 t/s)
 and changes planner geometry; at batch 4 it selects 16 output columns, which
 leaves fewer active FFN groups and regresses prefill. Batch 16 now builds
 because decoupling keeps the input budget at 1024 and accumulator at 256.
+
+### Planner geometry override check
+
+Build: next commit `5b7472f`, measured 2026-12-16 on the attached NPU,
+sequential short runs (no soak). The fixed 1024/64/256 template with
+`max_batch_rows=8` (xclbin `09481459`) was run through the runtime
+`SPIRAL_NEXT_GEOMETRY` override so the physical buffers never changed. Greedy
+medium and long outputs were byte-identical in every case.
+
+| override                             |  pp320 | pp1534 |
+| :----------------------------------- | -----: | -----: |
+| `rows=4` (planner defaults to 16)    | 121.60 | 111.86 |
+| `rows=4,output_cols=8`               | 173.63 | 139.97 |
+| `rows=4,output_cols=8,wave_rows=256` | 168.16 | 155.33 |
+
+This confirms the batch-4/64 prefill regression is planner selection: at batch
+4 the default picks 16 output columns, giving the FFN gate/up wave only 3 active
+groups, while overriding to 8 output columns gives 6 active groups and recovers
+38-43% at 320 tokens and 25-39% at 1534 tokens within the same xclbin. The
+override applies to all trains in the process, so only the prompt-eval rates
+are compared here.
