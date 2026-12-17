@@ -26,6 +26,69 @@ constexpr size_t kSourceChainedInput = 89;
 constexpr size_t kSourceOutputColTiles = 90;
 constexpr size_t kSourceWaveRows = 91;
 constexpr size_t kSourceMaxColTiles = 92;
+constexpr size_t kSourcePrenormEps = 94;
+constexpr size_t kSourcePrenormInvK = 95;
+
+struct PrenormMatch {
+  const ggml_tensor* raw_input = nullptr;
+  const ggml_tensor* gain = nullptr;
+  const ggml_tensor* norm = nullptr;
+  const ggml_tensor* mul = nullptr;
+  float eps = 0.0f;
+};
+
+bool is_contiguous_tensor(const ggml_tensor* tensor) {
+  if (tensor == nullptr) return false;
+  const size_t elem_bytes =
+      tensor->type == GGML_TYPE_F32 ? 4 :
+      (tensor->type == GGML_TYPE_BF16 ? 2 : 0);
+  if (elem_bytes == 0) return false;
+  if (tensor->ne[0] != 1 && tensor->nb[0] != elem_bytes) return false;
+  size_t next = elem_bytes * static_cast<size_t>(tensor->ne[0]);
+  for (int i = 1; i < GGML_MAX_DIMS; ++i) {
+    if (tensor->ne[i] != 1 && tensor->nb[i] != next) return false;
+    next *= static_cast<size_t>(tensor->ne[i]);
+  }
+  return true;
+}
+
+bool match_prenorm_input(const ggml_tensor* input, int64_t weight_rows,
+                         PrenormMatch& match) {
+  if (input == nullptr || input->op != GGML_OP_MUL ||
+      input->view_src != nullptr || input->src[0] == nullptr ||
+      input->src[1] == nullptr) {
+    return false;
+  }
+  const ggml_tensor* norm = input->src[0];
+  const ggml_tensor* gain = input->src[1];
+  if (norm->op != GGML_OP_RMS_NORM || norm->view_src != nullptr ||
+      norm->type != GGML_TYPE_F32 || !is_contiguous_tensor(norm) ||
+      norm->src[0] == nullptr || gain->type != GGML_TYPE_F32 ||
+      !is_contiguous_tensor(gain) || gain->view_src != nullptr ||
+      gain->ne[0] != weight_rows || gain->ne[1] != 1 ||
+      gain->ne[2] != 1 || gain->ne[3] != 1) {
+    return false;
+  }
+  const ggml_tensor* raw = norm->src[0];
+  if (raw->view_src != nullptr || !is_contiguous_tensor(raw) ||
+      (raw->type != GGML_TYPE_F32 && raw->type != GGML_TYPE_BF16) ||
+      norm->ne[0] != weight_rows || norm->ne[1] != 1 || norm->ne[2] != 1 ||
+      norm->ne[3] != 1 || input->ne[0] != weight_rows || input->ne[1] != 1 ||
+      input->ne[2] != 1 || input->ne[3] != 1 ||
+      raw->ne[0] != weight_rows || raw->ne[1] != 1 || raw->ne[2] != 1 ||
+      raw->ne[3] != 1) {
+    return false;
+  }
+  float eps = 0.0f;
+  std::memcpy(&eps, norm->op_params, sizeof(eps));
+  if (!std::isfinite(eps) || eps < 0.0f) return false;
+  match.raw_input = raw;
+  match.gain = gain;
+  match.norm = norm;
+  match.mul = input;
+  match.eps = eps;
+  return true;
+}
 
 struct GeometryOverride {
   int32_t batch_rows = 0;
@@ -100,7 +163,8 @@ bool geometry_fits_budgets(const TrainGeometry& g) {
 TrainGeometry choose_geometry(int32_t tile_rows, int64_t input_rows,
                               bool allow_batch,
                               const GeometryOverride& override =
-                                  GeometryOverride{}) {
+                                  GeometryOverride{},
+                              bool reserve_gain = false) {
   int32_t rows = 1;
   if (allow_batch && input_rows > 1) {
     rows = static_cast<int32_t>(std::min<int64_t>(
@@ -120,8 +184,10 @@ TrainGeometry choose_geometry(int32_t tile_rows, int64_t input_rows,
       override.output_col_tiles % 4 == 0) {
     output_col_tiles = override.output_col_tiles;
   }
+  const int64_t wave_budget =
+      reserve_gain ? cmd::kInputValueBudget / 2 : cmd::kInputValueBudget;
   int32_t wave_rows =
-      floor_aligned(cmd::kInputValueBudget, std::max(tile_rows, 1));
+      floor_aligned(wave_budget, std::max(tile_rows, 1));
   if (override.wave_rows > 0) {
     wave_rows = override.wave_rows;
   }
@@ -155,6 +221,7 @@ void copy_group_fields(uint32_t* dst, const uint32_t* src, size_t src_group,
 bool can_merge_sequential(const PlannedTrain& a, const PlannedTrain& b,
                           const std::vector<int>& node_counts) {
   if (cmd::kBroadcastAll) return false;
+  if (a.prenorm.enabled || b.prenorm.enabled) return false;
   if (a.node_indices.size() != 1 || b.node_indices.size() != 1) return false;
   if (a.node_index == b.node_index) return false;
   if (node_counts[a.node_index] != 1 || node_counts[b.node_index] != 1) {
@@ -366,6 +433,13 @@ bool can_merge_trains(const PlannedTrain& a, const PlannedTrain& b,
       !same_geometry(a.geometry, b.geometry)) {
     return false;
   }
+  if (a.prenorm.enabled != b.prenorm.enabled ||
+      (a.prenorm.enabled &&
+       (a.prenorm.raw_input != b.prenorm.raw_input ||
+        a.prenorm.gain != b.prenorm.gain ||
+        a.prenorm.eps != b.prenorm.eps))) {
+    return false;
+  }
   if (a.weights.empty() || b.weights.empty() ||
       a.weights[0].rows != b.weights[0].rows ||
       a.weights[0].format != b.weights[0].format) {
@@ -540,8 +614,20 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     const size_t ring_slots = static_cast<size_t>(cmd::kRingSlots);
     const size_t groups = static_cast<size_t>(cmd::kGroups);
     const size_t unit_cols = computes * ring_slots * kTileCols;
-    TrainGeometry geometry =
-        choose_geometry(tile_rows, input_rows, true, geometry_override);
+    PrenormMatch prenorm_match;
+    bool prenorm_candidate =
+        gate_in == up_in &&
+        match_prenorm_input(gate_in, gate_w->ne[0], prenorm_match);
+    TrainGeometry geometry = choose_geometry(
+        tile_rows, input_rows, true, geometry_override, prenorm_candidate);
+    if (prenorm_candidate &&
+        (geometry.batch_rows != 1 ||
+         2 * static_cast<size_t>(geometry.wave_rows) >
+             static_cast<size_t>(cmd::kInputValueBudget))) {
+      prenorm_candidate = false;
+      geometry = choose_geometry(
+          tile_rows, input_rows, true, geometry_override, false);
+    }
     if (!geometry_fits_budgets(geometry) || geometry.wave_rows <= 0 ||
         geometry.wave_rows % tile_rows != 0 ||
         geometry.output_col_tiles <= 0 ||
@@ -609,7 +695,10 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
       if (wave_rows_candidate == 0 ||
           wave_rows_candidate % tile_rows != 0 ||
           wave_rows_candidate * static_cast<size_t>(batch_rows) >
-              static_cast<size_t>(cmd::kInputValueBudget)) {
+              static_cast<size_t>(cmd::kInputValueBudget) ||
+          (prenorm_candidate &&
+           2 * wave_rows_candidate >
+               static_cast<size_t>(cmd::kInputValueBudget))) {
         continue;
       }
       geometry.output_col_tiles = static_cast<int32_t>(candidate);
@@ -758,6 +847,15 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
           static_cast<uint32_t>(geometry.wave_rows);
       config_words[base + kSourceMaxColTiles] =
           static_cast<uint32_t>(geometry.max_col_tiles);
+      if (prenorm_candidate && wave == 0) {
+        uint32_t eps_bits = 0;
+        const float inv_k = 1.0f / static_cast<float>(rows);
+        uint32_t inv_k_bits = 0;
+        std::memcpy(&eps_bits, &prenorm_match.eps, sizeof(eps_bits));
+        std::memcpy(&inv_k_bits, &inv_k, sizeof(inv_k_bits));
+        config_words[base + kSourcePrenormEps] = eps_bits;
+        config_words[base + kSourcePrenormInvK] = inv_k_bits;
+      }
     };
 
     const size_t slot_bytes = static_cast<size_t>(cmd::kSpW) * 4;
@@ -767,6 +865,15 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     train.node_indices = {node_index, node_index + 1, node_index + 2,
                           node_index + 3};
     train.wave_chained_input = {0, 1};
+    train.wave_prenorm = {static_cast<uint8_t>(prenorm_candidate ? 1 : 0), 0};
+    if (prenorm_candidate) {
+      train.prenorm.enabled = true;
+      train.prenorm.raw_input = prenorm_match.raw_input;
+      train.prenorm.gain = prenorm_match.gain;
+      train.prenorm.norm_node = prenorm_match.norm;
+      train.prenorm.mul_node = prenorm_match.mul;
+      train.prenorm.eps = prenorm_match.eps;
+    }
     train.input_tensor = gate_in;
     train.geometry = geometry;
     train.active_col_tiles = down_active;
@@ -969,9 +1076,22 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
         weight->type == GGML_TYPE_Q4_0 ? 2 : 14;
     const int32_t node_tile_rows =
         (kFormatCode == 0) ? (node_format == 2 ? 64 : 256) : cmd::kTileRows;
-    const TrainGeometry geometry = choose_geometry(
+    PrenormMatch prenorm_match;
+    bool prenorm_candidate =
+        node_format == 2 && weight->type == GGML_TYPE_Q4_0 &&
+        match_prenorm_input(input, weight->ne[0], prenorm_match);
+    TrainGeometry geometry = choose_geometry(
         node_tile_rows, input->ne[1] > 0 ? input->ne[1] : 1,
-        node_format == 2, geometry_override);
+        node_format == 2, geometry_override, prenorm_candidate);
+    if (prenorm_candidate &&
+        (geometry.batch_rows != 1 ||
+         2 * static_cast<size_t>(geometry.wave_rows) >
+             static_cast<size_t>(cmd::kInputValueBudget))) {
+      prenorm_candidate = false;
+      geometry = choose_geometry(
+          node_tile_rows, input->ne[1] > 0 ? input->ne[1] : 1,
+          node_format == 2, geometry_override, false);
+    }
     if (!geometry_fits_budgets(geometry) ||
         geometry.wave_rows <= 0 ||
         geometry.wave_rows % node_tile_rows != 0 ||
@@ -1176,10 +1296,20 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
         train.node_indices.push_back(item.node_index);
       }
       train.input_tensor = input;
+      if (prenorm_candidate) {
+        train.prenorm.enabled = true;
+        train.prenorm.raw_input = prenorm_match.raw_input;
+        train.prenorm.gain = prenorm_match.gain;
+        train.prenorm.norm_node = prenorm_match.norm;
+        train.prenorm.mul_node = prenorm_match.mul;
+        train.prenorm.eps = prenorm_match.eps;
+      }
       train.column_offset = specs[phase_indices[0]].column_offset;
       train.active_col_tiles = active;
       const size_t local_phases = pcount;
       const size_t local_waves_total = local_phases;
+      train.wave_prenorm.assign(
+          local_waves_total, static_cast<uint8_t>(prenorm_candidate ? 1 : 0));
       train.train.weights.resize(cmd::kGroups);
       std::vector<uint32_t> group_tail_words(active.size(), 0);
       size_t weight_offset = 0;
@@ -1305,6 +1435,15 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
             train.config_words[base + kSourceMaxColTiles] =
                 static_cast<uint32_t>(geometry.max_col_tiles);
             set_group_schedule(base, g, active[g]);
+          }
+          if (prenorm_candidate) {
+            uint32_t eps_bits = 0;
+            uint32_t inv_k_bits = 0;
+            const float inv_k = 1.0f / static_cast<float>(rows);
+            std::memcpy(&eps_bits, &prenorm_match.eps, sizeof(eps_bits));
+            std::memcpy(&inv_k_bits, &inv_k, sizeof(inv_k_bits));
+            train.config_words[base + kSourcePrenormEps] = eps_bits;
+            train.config_words[base + kSourcePrenormInvK] = inv_k_bits;
           }
           (void)spec;
         }
@@ -1558,6 +1697,70 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     if (!kept.empty()) packed = std::move(kept);
   }
   planned.trains = std::move(packed);
+  for (PlannedTrain& train : planned.trains) {
+    if (!train.prenorm.enabled) continue;
+    bool ok = true;
+    int32_t norm_index = -1;
+    int32_t mul_index = -1;
+    for (int32_t j = 0; j < graph.n_nodes; ++j) {
+      const ggml_tensor* n = graph.nodes[j];
+      if (n == train.prenorm.norm_node) norm_index = j;
+      if (n == train.prenorm.mul_node) mul_index = j;
+    }
+    if (norm_index < 0 || mul_index < 0) ok = false;
+    for (int32_t j = 0; j < graph.n_nodes && ok; ++j) {
+      const ggml_tensor* n = graph.nodes[j];
+      if (n == nullptr) continue;
+      for (int32_t s = 0; s < GGML_MAX_SRC; ++s) {
+        const ggml_tensor* src = n->src[s];
+        if (src == train.prenorm.norm_node &&
+            n != train.prenorm.mul_node) {
+          ok = false;
+          break;
+        }
+        if (src == train.prenorm.mul_node) {
+          if (n->op != GGML_OP_MUL_MAT || n->src[1] != src) {
+            ok = false;
+            break;
+          }
+          bool in_train = false;
+          for (int32_t node_index : train.node_indices) {
+            if (node_index == j) {
+              in_train = true;
+              break;
+            }
+          }
+          if (!in_train) {
+            ok = false;
+            break;
+          }
+        }
+      }
+    }
+    if (ok) {
+      for (int32_t index : {norm_index, mul_index}) {
+        if (std::find(train.skipped_nodes.begin(),
+                      train.skipped_nodes.end(), index) ==
+            train.skipped_nodes.end()) {
+          train.skipped_nodes.push_back(index);
+        }
+      }
+      train.prenorm.raw_input = nullptr;
+      train.prenorm.gain = nullptr;
+      train.prenorm.norm_node = nullptr;
+      train.prenorm.mul_node = nullptr;
+    } else {
+      train.prenorm = PrenormInfo{};
+      train.skipped_nodes.clear();
+      train.wave_prenorm.assign(train.train.waves.size(), 0);
+      for (size_t base = 0; base < train.config_words.size();
+           base += static_cast<size_t>(cmd::kBcW)) {
+        if (base + kSourcePrenormInvK >= train.config_words.size()) break;
+        train.config_words[base + kSourcePrenormEps] = 0;
+        train.config_words[base + kSourcePrenormInvK] = 0;
+      }
+    }
+  }
   return planned;
 }
 

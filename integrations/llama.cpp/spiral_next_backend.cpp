@@ -33,6 +33,7 @@ struct Chunk {
 struct Entry {
   int32_t node_index = -1;
   std::vector<int32_t> node_indices;
+  std::vector<int32_t> skipped_nodes;
   std::vector<Chunk> chunks;
 };
 
@@ -129,6 +130,9 @@ bool entry_contains(const Entry& entry, int32_t node) {
   for (int32_t candidate : entry.node_indices) {
     if (candidate == node) return true;
   }
+  for (int32_t candidate : entry.skipped_nodes) {
+    if (candidate == node) return true;
+  }
   return false;
 }
 
@@ -219,6 +223,12 @@ bool optimize(Cache& cache, ggml_cgraph* cgraph) {
       Plan& plan = found->second;
       for (size_t e = 0; e < plan.entries.size(); ++e) {
         for (int32_t node : plan.entries[e].node_indices) {
+          if (node >= 0 && node < cgraph->n_nodes) {
+            cgraph->nodes[node]->extra =
+                pack_link(plan.id, static_cast<uint32_t>(e));
+          }
+        }
+        for (int32_t node : plan.entries[e].skipped_nodes) {
           if (node >= 0 && node < cgraph->n_nodes) {
             cgraph->nodes[node]->extra =
                 pack_link(plan.id, static_cast<uint32_t>(e));
@@ -324,6 +334,7 @@ bool optimize(Cache& cache, ggml_cgraph* cgraph) {
         Entry entry;
         entry.node_index = pt.node_index;
         entry.node_indices = pt.node_indices;
+        entry.skipped_nodes = pt.skipped_nodes;
         if (entry.node_indices.empty()) {
           entry.node_indices.push_back(pt.node_index);
         }
@@ -334,7 +345,23 @@ bool optimize(Cache& cache, ggml_cgraph* cgraph) {
             plan.entry_at[node] = entry_index;
           }
         }
+        for (int32_t node : entry.skipped_nodes) {
+          if (node >= 0 && node < cgraph->n_nodes) {
+            plan.entry_at[node] = entry_index;
+          }
+        }
         plan.entries.push_back(std::move(entry));
+      } else if (!pt.skipped_nodes.empty()) {
+        Entry& existing = plan.entries.back();
+        const int32_t entry_index =
+            static_cast<int32_t>(plan.entries.size() - 1);
+        for (int32_t node : pt.skipped_nodes) {
+          if (node < 0 || node >= cgraph->n_nodes) continue;
+          if (!entry_contains(existing, node)) {
+            existing.skipped_nodes.push_back(node);
+          }
+          plan.entry_at[node] = entry_index;
+        }
       }
       Entry& entry = plan.entries.back();
       Chunk chunk;
@@ -359,6 +386,12 @@ bool optimize(Cache& cache, ggml_cgraph* cgraph) {
     if (plan.entries.empty()) return false;
     for (size_t e = 0; e < plan.entries.size(); ++e) {
       for (int32_t node : plan.entries[e].node_indices) {
+        if (node >= 0 && node < cgraph->n_nodes) {
+          cgraph->nodes[node]->extra =
+              pack_link(plan.id, static_cast<uint32_t>(e));
+        }
+      }
+      for (int32_t node : plan.entries[e].skipped_nodes) {
         if (node >= 0 && node < cgraph->n_nodes) {
           cgraph->nodes[node]->extra =
               pack_link(plan.id, static_cast<uint32_t>(e));
@@ -414,9 +447,30 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
       entry.node_indices.empty()) {
     return false;
   }
+  const auto& planned0 = entry.chunks[0].planned;
+  const bool prenorm = planned0.prenorm.enabled;
   const ggml_tensor* primary = cgraph->nodes[entry.node_index];
-  const ggml_tensor* primary_src1 =
-      primary != nullptr ? primary->src[1] : nullptr;
+  if (primary == nullptr) return false;
+  const ggml_tensor* primary_src1 = primary->src[1];
+  const ggml_tensor* gain_tensor = nullptr;
+  if (prenorm) {
+    const ggml_tensor* mul = primary_src1;
+    if (mul == nullptr || mul->op != GGML_OP_MUL ||
+        mul->src[0] == nullptr || mul->src[1] == nullptr) {
+      return false;
+    }
+    const ggml_tensor* norm = mul->src[0];
+    if (norm->op != GGML_OP_RMS_NORM || norm->src[0] == nullptr) {
+      return false;
+    }
+    gain_tensor = mul->src[1];
+    primary_src1 = norm->src[0];
+    if (gain_tensor->type != GGML_TYPE_F32 ||
+        gain_tensor->ne[0] != primary->src[0]->ne[0] ||
+        primary_src1->ne[1] != 1) {
+      return false;
+    }
+  }
   if (primary_src1 == nullptr) return false;
   const int64_t rows = primary->src[0] != nullptr ? primary->src[0]->ne[0] : 0;
   const int64_t total_rows = primary_src1->ne[1];
@@ -426,7 +480,6 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
   // so this entry is a valid no-op.
   if (total_rows == 0) return true;
 
-  const auto& planned0 = entry.chunks[0].planned;
   const auto& geometry = planned0.geometry;
   const int32_t batch_rows = geometry.batch_rows;
   if (batch_rows < 1 ||
@@ -451,7 +504,12 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
         other.max_col_tiles != geometry.max_col_tiles) {
       return false;
     }
+    if (chunk.planned.prenorm.enabled != prenorm) return false;
+    if (prenorm && chunk.planned.wave_prenorm != planned0.wave_prenorm) {
+      return false;
+    }
   }
+  if (prenorm && (batch_rows != 1 || total_rows != 1)) return false;
 
   std::vector<int32_t> output_ids;
   std::vector<const ggml_tensor*> output_nodes;
@@ -538,6 +596,11 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
   std::vector<uint8_t> chained = planned0.wave_chained_input;
   if (chained.empty()) chained.assign(waves_count, 0);
   if (chained.size() != waves_count) return false;
+  std::vector<uint8_t> wave_prenorm;
+  if (prenorm) {
+    wave_prenorm = planned0.wave_prenorm;
+    if (wave_prenorm.size() != waves_count) return false;
+  }
   for (const Chunk& chunk : entry.chunks) {
     if (chunk.planned.train.waves.size() != waves_count) return false;
     if (!chunk.planned.train.wave_k_tiles.empty() &&
@@ -575,6 +638,18 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
 
   std::vector<uint16_t> activation(
       static_cast<size_t>(rows) * static_cast<size_t>(batch_rows), 0);
+  std::vector<uint16_t> gain_bits;
+  if (prenorm) {
+    if (gain_tensor == nullptr || gain_tensor->data == nullptr ||
+        gain_tensor->type != GGML_TYPE_F32 ||
+        gain_tensor->ne[0] != rows) {
+      return false;
+    }
+    gain_bits.resize(static_cast<size_t>(rows));
+    ggml_fp32_to_bf16_row_ref(
+        reinterpret_cast<const float*>(gain_tensor->data),
+        reinterpret_cast<ggml_bf16_t*>(gain_bits.data()), rows);
+  }
   std::vector<std::vector<uint8_t>> packed_waves;
   packed_waves.reserve(waves_count);
   for (size_t wave = 0; wave < waves_count; ++wave) {
@@ -612,6 +687,12 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
     for (size_t wave = 0; wave < waves_count; ++wave) {
       std::fill(packed_waves[wave].begin(), packed_waves[wave].end(), 0);
       if (chained[wave]) continue;
+      const bool wave_has_prenorm =
+          prenorm && wave_prenorm[wave] != 0;
+      if (wave_has_prenorm) {
+        const size_t object_values = input_object_bytes / 2;
+        if (2 * wave_rows > object_values) return false;
+      }
       const size_t k_objects = wave_input_bytes[wave] / input_object_bytes;
       for (size_t obj = 0; obj < k_objects; ++obj) {
         const size_t k_start = obj * step_rows_per_object;
@@ -629,6 +710,12 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
           uint16_t* dst = object + static_cast<size_t>(rb) * wave_rows;
           pack_input(src, static_cast<size_t>(rows),
                      k_start * step_rows, rows_this, dst);
+        }
+        if (wave_has_prenorm) {
+          if (wave_rows + rows_this > input_object_bytes / 2) return false;
+          std::memcpy(object + wave_rows,
+                      gain_bits.data() + k_start * step_rows,
+                      rows_this * sizeof(uint16_t));
         }
       }
     }

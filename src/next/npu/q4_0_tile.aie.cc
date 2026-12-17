@@ -19,6 +19,10 @@ namespace {
 
 using spiral::next::tile::kCfgChainedInput;
 using spiral::next::tile::kCfgMaxRows;
+using spiral::next::tile::kCfgPrenormEps;
+using spiral::next::tile::kCfgPrenormInvK;
+using spiral::next::tile::kCfgPrenormR;
+using spiral::next::tile::kCfgPrenormSum;
 using spiral::next::tile::kCfgOutputColTiles;
 using spiral::next::tile::kCfgOutputSlotTiles;
 using spiral::next::tile::kCfgRows;
@@ -88,6 +92,46 @@ static inline __attribute__((always_inline)) void process_unpacked_row(
   aie::store_v(dst, sum);
 }
 
+static inline float prenorm_bits_to_float(int32_t bits) {
+  union {
+    int32_t bits;
+    float value;
+  } v{bits};
+  return v.value;
+}
+
+static inline int32_t prenorm_float_to_bits(float value) {
+  union {
+    int32_t bits;
+    float value;
+  } v;
+  v.value = value;
+  return v.bits;
+}
+
+// Apply the gain and accumulate the raw sum of squares for one K block.
+// The activation object holds the block in its first wave_rows bf16 entries
+// and the matching gain slice in the next wave_rows entries.
+static inline __attribute__((always_inline)) float prenorm_scale_sum(
+    const uint16_t* inputs, int32_t* config) {
+  auto* act = reinterpret_cast<bfloat16*>(
+      const_cast<uint16_t*>(inputs));
+  const int32_t wave_rows = config[spiral::next::tile::kCfgWaveRows];
+  const bfloat16* gain = act + wave_rows;
+  aie::accum<accfloat, 32> acc(aie::zeros<float, 32>());
+  for (int32_t i = 0; i < wave_rows; i += 32) {
+    const auto x = aie::load_v<32>(act + i);
+    const auto g = aie::load_v<32>(gain + i);
+    acc = aie::mac(acc, x, x);
+    aie::store_v(act + i, aie::mul(x, g).template to_vector<bfloat16>());
+  }
+  const float raw_sum = aie::reduce_add(acc.template to_vector<float>());
+  const float sum =
+      prenorm_bits_to_float(config[kCfgPrenormSum]) + raw_sum;
+  config[kCfgPrenormSum] = prenorm_float_to_bits(sum);
+  return sum;
+}
+
 static inline __attribute__((always_inline)) const bfloat16* activation_ptr(
     const uint16_t* inputs, const int32_t* config, int32_t k_tile_index,
     int32_t row, int32_t rows) {
@@ -112,7 +156,7 @@ static inline __attribute__((always_inline)) const bfloat16* activation_ptr(
 
 extern "C" void q4_0_tile(const uint8_t* packed,
                           const uint16_t* inputs,
-                          const int32_t* config,
+                          int32_t* config,
                           float* accum,
                           int32_t accum_tile_base,
                           int32_t tile_count,
@@ -122,6 +166,16 @@ extern "C" void q4_0_tile(const uint8_t* packed,
   NEXT_TILE_EARLY_RETURN();
   aie::scoped_mode rounding{aie::rounding_mode::conv_even};
   const int32_t rows = config[kCfgRows] > 0 ? config[kCfgRows] : 1;
+  if (config[kCfgPrenormInvK] != 0 && k_tile_index == 0 &&
+      accum_tile_base == 0) {
+    const float sum = prenorm_scale_sum(inputs, config);
+    const float inv_k =
+        prenorm_bits_to_float(config[kCfgPrenormInvK]);
+    const float eps =
+        prenorm_bits_to_float(config[kCfgPrenormEps]);
+    config[kCfgPrenormR] =
+        prenorm_float_to_bits(aie::invsqrt(sum * inv_k + eps));
+  }
   if (rows == 1) {
     float* dst = accum + accum_tile_base * kOutputsElems;
     if (clear_accum != 0) clear_accum_tiles(dst, tile_count);

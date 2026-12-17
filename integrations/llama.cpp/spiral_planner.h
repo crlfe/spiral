@@ -52,14 +52,28 @@ struct TrainGeometry {
   int32_t max_col_tiles = 0;
 };
 
+// RMSNorm gain prelude fused into a consuming Q4 matmul. The raw activation
+// and gain are packed per K block; the norm/mul nodes are skipped on the host.
+struct PrenormInfo {
+  bool enabled = false;
+  const ggml_tensor* raw_input = nullptr;
+  const ggml_tensor* gain = nullptr;
+  const ggml_tensor* norm_node = nullptr;
+  const ggml_tensor* mul_node = nullptr;
+  float eps = 0.0f;
+};
+
 // One host-ready train: passive plan data, canonical weight sources, the
 // config buffer contents, and the IO buffer size.
 struct PlannedTrain {
   int32_t node_index = -1;
   std::vector<int32_t> node_indices;
+  std::vector<int32_t> skipped_nodes;
   // Per-wave flag: 1 means the wave reads the previous wave's drained output
   // instead of the host activation input.
   std::vector<uint8_t> wave_chained_input;
+  std::vector<uint8_t> wave_prenorm;
+  PrenormInfo prenorm;
   const ggml_tensor* input_tensor = nullptr;
   TrainGeometry geometry;
   int64_t column_offset = 0;

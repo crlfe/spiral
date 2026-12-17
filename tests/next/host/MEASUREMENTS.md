@@ -300,3 +300,34 @@ earlier score-all row). The new hidden-7680 smoke selects the uneven 8-group
 plan (7 groups with 2 chunks and 1 with 1) and passes with 0.0057 relative
 error; the fixed-64/batch-4 regression asserts the balanced 6-group output-8
 geometry.
+
+### Single-token RMSNorm-gain prelude probe
+
+Build: `python tests/next/host/run_prenorm_smoke.py`, 2026-12-17,
+production-shaped mixed template (groups 8, computes 4, budgets 1024/16/96,
+xclbin `88b85242`). The planner fuses RMSNorm + gain into a single-token Q4_0
+tile when the gain is a contiguous F32 vector along K; gain is packed after
+the activation in the same input object, so `wave_rows` is capped at half the
+input budget.
+
+| property        |                    prenorm |          clean `bd3ca6a8` |
+| :-------------- | -------------------------: | ------------------------: |
+| `.text`         | 16384 B / 16384 B (100.0%) | 14160 B / 16384 B (86.4%) |
+| max stack frame |            4544 B per core |           4544 B per core |
+
+The `1536x512` smoke fixture with a random `1 ± 0.1` gain gives
+`f32_max_abs=2.33`, `f32_max_ref=589.61`, `f32_rel=0.00395`, and
+`f32_rms_rel=0.00412` against the host-normalized bf16 reference. Simulating
+the path shows the dominant error is rounding `x * gain` to bf16 before the
+reciprocal-RMS scale, not the bf16 gain itself; hi/lo gain would not remove
+it. All host smokes and planner tests pass; E2B medium 64-token and long
+4-token greedy outputs match, while medium 128-token greedy diverges only near
+the end.
+
+Paired same-xclbin `llama-bench -p 0 -n 64 -r 3` runs gave prenorm off
+25.81/25.87/26.15 t/s against on 25.49/25.60/25.38 t/s (2-3% slower). Profile
+call 10 summed entry times were 35.53 ms on vs 34.60 ms off while CPU time
+saved only ~0.1 ms, because each compute tile repeats the gain multiply and
+sum of squares. The prenorm decode geometry also halves `wave_rows`, changing
+the weights layout and adding a ~1.7 s repack when a prefill graph follows a
+warm decode plan. Prefill after warmup is unchanged.

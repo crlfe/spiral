@@ -31,6 +31,10 @@ constexpr int kCfgOutputColTiles = 28;
 constexpr int kCfgWaveRows = 29;
 constexpr int kCfgMaxColTiles = 30;
 constexpr int kCfgOutputSlotTiles = 31;
+constexpr int kCfgPrenormEps = 33;
+constexpr int kCfgPrenormSum = 34;
+constexpr int kCfgPrenormR = 35;
+constexpr int kCfgPrenormInvK = 36;
 
 using VecF = aie::vector<float, kTileCols>;
 using VecBf = aie::vector<bfloat16, kTileCols>;

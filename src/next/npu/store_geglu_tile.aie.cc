@@ -1,6 +1,7 @@
 // GEGLU output pass: combine paired gate/up f32 accumulator tiles into one
 // bf16 tile for each activation row. The input accumulation order is
-// [gate, up] per output tile; accumulator tiles are [tile][row][16].
+// [gate, up] per output tile; accumulator tiles are [tile][row][16]. With the
+// prenorm flag set, scale both gate and up by reciprocal RMS first.
 
 #include <stdint.h>
 
@@ -15,6 +16,18 @@ using HalfVecBf = aie::vector<bfloat16, 16>;
 
 constexpr float kGeluC = 0.7978845608028654f;
 constexpr float kGeluA = 0.044715f;
+
+static inline float bits_to_float(int32_t word) {
+  union {
+    int32_t bits;
+    float value;
+  } v{word};
+  return v.value;
+}
+
+static inline float prenorm_scale(int32_t r_word) {
+  return bits_to_float(r_word);
+}
 
 static inline HalfVecBf narrow(const HalfVecF& v) {
   return aie::accum<accfloat, 16>(v).template to_vector<bfloat16>();
@@ -51,10 +64,12 @@ extern "C" void next_store_geglu_tile(const float* accum,
                                       bfloat16* out,
                                       int32_t out_tile_base,
                                       int32_t rows,
-                                      int32_t row_stride_tiles) {
+                                      int32_t row_stride_tiles,
+                                      int32_t r_word) {
   NEXT_TILE_EARLY_RETURN();
   aie::scoped_mode rounding{aie::rounding_mode::conv_even};
   if (rows <= 0) rows = 1;
+  const auto rv = aie::broadcast<float, 16>(prenorm_scale(r_word));
   const int32_t result_tiles = accum_tiles / 2;
   for (int32_t r = 0; r < rows; ++r) {
     for (int32_t t = 0; t < result_tiles; ++t) {
@@ -64,8 +79,10 @@ extern "C" void next_store_geglu_tile(const float* accum,
       const float* up =
           accum +
           ((accum_tile_base + 2 * t + 1) * rows + r) * 16;
-      const HalfVecF gate_v = aie::load_v<16>(gate);
-      const HalfVecF up_v = aie::load_v<16>(up);
+      const HalfVecF gate_v = aie::mul(
+          aie::load_v<16>(gate), rv).template to_vector<float>();
+      const HalfVecF up_v = aie::mul(
+          aie::load_v<16>(up), rv).template to_vector<float>();
       aie::store_v(out + (out_tile_base + r * row_stride_tiles + t) * 16,
                    geglu(gate_v, up_v));
     }
