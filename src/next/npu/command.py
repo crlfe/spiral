@@ -34,7 +34,8 @@ LAYOUT_FIELDS = (
     ("kFormatCode", "format_code", 2),
     ("kTileRows", "tile_rows", 64),
     ("kWaveRows", "wave_rows", None),
-    ("kMaxBatchRows", "batch_rows", 1),
+    ("kDefaultBatchRows", "default_batch_rows", 1),
+    ("kMaxBatchRows", "max_batch_rows", 1),
     ("kInputValueBudget", "input_value_budget", None),
     ("kOutputTileBudget", "output_tile_budget", None),
     ("kAccumTileRowBudget", "accum_tile_row_budget", None),
@@ -200,6 +201,10 @@ def layout_lines(layout: dict) -> list[str]:
             value = layout.get("tile_rows", 64)
         elif key == "output_col_tiles" and key not in layout:
             value = layout.get("col_tiles", 1)
+        elif key == "default_batch_rows" and key not in layout:
+            value = layout.get("batch_rows", 1)
+        elif key == "max_batch_rows" and key not in layout:
+            value = layout.get("max_batch_rows", layout.get("batch_rows", 1))
         elif default is None:
             value = layout[key]
         else:

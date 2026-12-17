@@ -200,6 +200,20 @@ JIT_FILES = tuple(
 )
 
 
+@dataclass(frozen=True)
+class Layout:
+    spec: dict
+    config: DesignConfig
+    max_col_tiles: int
+    wave_rows: int
+    output_col_tiles: int
+    batch_rows: int
+    max_batch_rows: int
+    input_value_budget: int
+    output_tile_budget: int
+    accum_tile_row_budget: int
+
+
 def make_layout(
     groups: int,
     computes: int,
@@ -208,9 +222,21 @@ def make_layout(
     wave_rows: int,
     output_col_tiles: int = 0,
     batch_rows: int = 1,
+    input_value_budget: int = 0,
+    output_tile_budget: int = 0,
+    accum_tile_row_budget: int = 0,
+    max_batch_rows: int = 0,
 ):
-    """Return the resolved layout and design config."""
+    """Resolve physical buffer budgets and fallback geometry.
+
+    The three budgets and max_batch_rows size the compiled buffers and define
+    the planner's runtime geometry limits. Geometry arguments are only
+    fallback defaults; when a budget is omitted it is derived from those
+    fallback geometry values for backward compatibility.
+    """
     spec = FORMATS[format]
+    if max_col_tiles <= 0:
+        raise ValueError("max_col_tiles must be positive")
     wave_rows = wave_rows or spec["wave_rows"]
     if wave_rows % spec["wave_rows"] != 0:
         raise ValueError(
@@ -222,11 +248,36 @@ def make_layout(
         raise ValueError(
             "max_col_tiles must be divisible by output_col_tiles"
         )
-    if batch_rows < 1 or batch_rows > 16:
-        raise ValueError("batch_rows must be in 1..16")
-    input_value_budget = wave_rows * batch_rows
-    output_tile_budget = output_col_tiles * batch_rows
-    accum_tile_row_budget = max_col_tiles * batch_rows
+    if max_batch_rows <= 0:
+        max_batch_rows = batch_rows
+    if max_batch_rows < 1 or max_batch_rows > 16:
+        raise ValueError("max_batch_rows must be in 1..16")
+    if batch_rows < 1 or batch_rows > max_batch_rows:
+        raise ValueError("batch_rows must be in 1..max_batch_rows")
+    if input_value_budget <= 0:
+        input_value_budget = wave_rows * batch_rows
+    if output_tile_budget <= 0:
+        output_tile_budget = output_col_tiles * batch_rows
+    if accum_tile_row_budget <= 0:
+        accum_tile_row_budget = max_col_tiles * batch_rows
+    if input_value_budget % 32 != 0:
+        raise ValueError(
+            "input_value_budget must be a multiple of 32 bf16 values"
+        )
+    if output_tile_budget % 2 != 0:
+        raise ValueError("output_tile_budget must be a multiple of 2 tiles")
+    if accum_tile_row_budget < 1:
+        raise ValueError("accum_tile_row_budget must be positive")
+    if wave_rows * batch_rows > input_value_budget:
+        raise ValueError("fallback wave_rows * batch_rows exceeds input budget")
+    if output_col_tiles * batch_rows > output_tile_budget:
+        raise ValueError(
+            "fallback output_col_tiles * batch_rows exceeds output budget"
+        )
+    if max_col_tiles * batch_rows > accum_tile_row_budget:
+        raise ValueError(
+            "fallback max_col_tiles * batch_rows exceeds accumulator budget"
+        )
     config = DesignConfig(
         groups=groups,
         computes_per_group=computes,
@@ -235,7 +286,18 @@ def make_layout(
         accum_bytes=RING_SLOTS * accum_tile_row_budget * 64,
         config_bytes=CONFIG_LEN * 4,
     )
-    return spec, config, wave_rows, output_col_tiles, batch_rows
+    return Layout(
+        spec=spec,
+        config=config,
+        max_col_tiles=max_col_tiles,
+        wave_rows=wave_rows,
+        output_col_tiles=output_col_tiles,
+        batch_rows=batch_rows,
+        max_batch_rows=max_batch_rows,
+        input_value_budget=input_value_budget,
+        output_tile_budget=output_tile_budget,
+        accum_tile_row_budget=accum_tile_row_budget,
+    )
 
 
 def build(
@@ -248,11 +310,23 @@ def build(
     early_return: bool = False,
     output_col_tiles: int = 0,
     batch_rows: int = 1,
+    input_value_budget: int = 0,
+    output_tile_budget: int = 0,
+    accum_tile_row_budget: int = 0,
+    max_batch_rows: int = 0,
 ):
-    spec, config, _, output_col_tiles, batch_rows = make_layout(
+    layout = make_layout(
         groups, computes, max_col_tiles, format, wave_rows, output_col_tiles,
-        batch_rows
+        batch_rows, input_value_budget, output_tile_budget,
+        accum_tile_row_budget, max_batch_rows
     )
+    spec, config = layout.spec, layout.config
+    max_col_tiles = layout.max_col_tiles
+    wave_rows = layout.wave_rows
+    output_col_tiles = layout.output_col_tiles
+    max_batch_rows = layout.max_batch_rows
+    output_tile_budget = layout.output_tile_budget
+    accum_tile_row_budget = layout.accum_tile_row_budget
     output_chunks = max_col_tiles // output_col_tiles
     if broadcast_all and output_chunks != 1:
         raise ValueError("broadcast_all requires output_col_tiles == max_col_tiles")
@@ -277,7 +351,7 @@ def build(
                 np.ndarray[(sp_w,), np.dtype[np.int32]],
                 np.ndarray[(bc_w,), np.dtype[np.int32]],
                 np.ndarray[(CONFIG_LEN,), np.dtype[np.int32]],
-                np.ndarray[(RING_SLOTS * max_col_tiles * 16 * batch_rows,), np.dtype[np.float32]],
+                np.ndarray[(RING_SLOTS * accum_tile_row_budget * 16,), np.dtype[np.float32]],
                 np.int32,
                 np.int32,
                 np.int32,
@@ -293,7 +367,7 @@ def build(
     store_kernel = iron.ExternalFunction(
         "next_store_tile",
         arg_types=[
-            np.ndarray[(RING_SLOTS * max_col_tiles * 16 * batch_rows,), np.dtype[np.float32]],
+            np.ndarray[(RING_SLOTS * accum_tile_row_budget * 16,), np.dtype[np.float32]],
             np.int32,
             np.int32,
             np.ndarray[(out_w,), np.dtype[np.int32]],
@@ -308,7 +382,7 @@ def build(
     geglu_store_kernel = iron.ExternalFunction(
         "next_store_geglu_tile",
         arg_types=[
-            np.ndarray[(RING_SLOTS * max_col_tiles * 16 * batch_rows,), np.dtype[np.float32]],
+            np.ndarray[(RING_SLOTS * accum_tile_row_budget * 16,), np.dtype[np.float32]],
             np.int32,
             np.int32,
             np.ndarray[(out_w,), np.dtype[np.int32]],
@@ -324,7 +398,7 @@ def build(
     softcap_store_kernel = iron.ExternalFunction(
         "next_store_softcap_tile",
         arg_types=[
-            np.ndarray[(RING_SLOTS * max_col_tiles * 16 * batch_rows,), np.dtype[np.float32]],
+            np.ndarray[(RING_SLOTS * accum_tile_row_budget * 16,), np.dtype[np.float32]],
             np.int32,
             np.int32,
             np.ndarray[(out_w,), np.dtype[np.int32]],
@@ -364,7 +438,7 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
   const int32_t rows = src[{SRC_BATCH_ROWS}];
   dst[{CFG_ROWS}] = rows > 0 ? rows : 1;
   dst[{CFG_CHAINED_INPUT}] = src[{SRC_CHAINED_INPUT}];
-  dst[{CFG_MAX_ROWS}] = {batch_rows};
+  dst[{CFG_MAX_ROWS}] = {max_batch_rows};
   const int32_t output_cols = src[{SRC_OUTPUT_COL_TILES}];
   dst[{CFG_OUTPUT_COL_TILES}] =
       output_cols > 0 ? output_cols : {output_col_tiles};
@@ -373,7 +447,7 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
   const int32_t max_cols = src[{SRC_MAX_COL_TILES}];
   dst[{CFG_MAX_COL_TILES}] =
       max_cols > 0 ? max_cols : {max_col_tiles};
-  dst[{CFG_OUTPUT_SLOT_TILES}] = {output_col_tiles * batch_rows};
+  dst[{CFG_OUTPUT_SLOT_TILES}] = {output_tile_budget};
 }}
 """,
     )
@@ -728,11 +802,16 @@ def train_tile(
     early_return: iron.CompileTime[int] = 0,
     output_col_tiles: iron.CompileTime[int] = 0,
     batch_rows: iron.CompileTime[int] = 1,
+    input_value_budget: iron.CompileTime[int] = 0,
+    output_tile_budget: iron.CompileTime[int] = 0,
+    accum_tile_row_budget: iron.CompileTime[int] = 0,
+    max_batch_rows: iron.CompileTime[int] = 0,
 ):
     return build(
         groups, computes, max_col_tiles, format,
         bool(broadcast_all), wave_rows, bool(early_return),
-        output_col_tiles, batch_rows,
+        output_col_tiles, batch_rows, input_value_budget, output_tile_budget,
+        accum_tile_row_budget, max_batch_rows,
     )
 
 
@@ -747,27 +826,35 @@ def emit(
     early_return: bool = False,
     output_col_tiles: int = 0,
     batch_rows: int = 1,
+    input_value_budget: int = 0,
+    output_tile_budget: int = 0,
+    accum_tile_row_budget: int = 0,
+    max_batch_rows: int = 0,
 ) -> None:
-    spec, config, wave_rows, output_col_tiles, batch_rows = make_layout(
+    layout = make_layout(
         groups, computes, max_col_tiles, format, wave_rows, output_col_tiles,
-        batch_rows
+        batch_rows, input_value_budget, output_tile_budget,
+        accum_tile_row_budget, max_batch_rows
     )
-    output_chunks = max_col_tiles // output_col_tiles
-    spec_obj = train_tile.specialize(
+    spec, config = layout.spec, layout.config
+    max_col_tiles = layout.max_col_tiles
+    wave_rows = layout.wave_rows
+    output_col_tiles = layout.output_col_tiles
+    batch_rows = layout.batch_rows
+    compile_args = dict(
         groups=groups, computes=computes,
         max_col_tiles=max_col_tiles,
         format=format, broadcast_all=int(broadcast_all),
         wave_rows=wave_rows, early_return=int(early_return),
         output_col_tiles=output_col_tiles, batch_rows=batch_rows,
+        input_value_budget=layout.input_value_budget,
+        output_tile_budget=layout.output_tile_budget,
+        accum_tile_row_budget=layout.accum_tile_row_budget,
+        max_batch_rows=layout.max_batch_rows,
     )
+    spec_obj = train_tile.specialize(**compile_args)
     xclbin, _ = spec_obj.compile()
-    words = train_tile.instructions(
-        groups=groups, computes=computes,
-        max_col_tiles=max_col_tiles,
-        format=format, broadcast_all=int(broadcast_all),
-        wave_rows=wave_rows, early_return=int(early_return),
-        output_col_tiles=output_col_tiles, batch_rows=batch_rows,
-    )
+    words = train_tile.instructions(**compile_args)
 
     gh, gp, gw, ge = split_stream(words)
     prelude_entries = patches(gp, "prelude")
@@ -787,15 +874,16 @@ def emit(
             "groups": groups,
             "computes": computes,
             "ring_slots": RING_SLOTS,
-            "col_tiles": max_col_tiles,
-            "output_col_tiles": output_col_tiles,
+            "col_tiles": layout.max_col_tiles,
+            "output_col_tiles": layout.output_col_tiles,
             "format_code": spec["code"],
             "tile_rows": spec["tile_rows"],
-            "wave_rows": wave_rows,
-            "batch_rows": batch_rows,
-            "input_value_budget": wave_rows * batch_rows,
-            "output_tile_budget": output_col_tiles * batch_rows,
-            "accum_tile_row_budget": max_col_tiles * batch_rows,
+            "wave_rows": layout.wave_rows,
+            "default_batch_rows": layout.batch_rows,
+            "max_batch_rows": layout.max_batch_rows,
+            "input_value_budget": layout.input_value_budget,
+            "output_tile_budget": layout.output_tile_budget,
+            "accum_tile_row_budget": layout.accum_tile_row_budget,
             "broadcast_all": int(broadcast_all),
             "max_waves": MAX_WAVES,
             "bc_w": config.input_bcast_words,
@@ -852,11 +940,17 @@ def main(argv=None) -> int:
     parser.add_argument("--early-return", action="store_true")
     parser.add_argument("--output-col-tiles", type=int, default=0)
     parser.add_argument("--batch-rows", type=int, default=1)
+    parser.add_argument("--input-value-budget", type=int, default=0)
+    parser.add_argument("--output-tile-budget", type=int, default=0)
+    parser.add_argument("--accum-tile-row-budget", type=int, default=0)
+    parser.add_argument("--max-batch-rows", type=int, default=0)
     parser.add_argument("--format", choices=sorted(FORMATS), default="q4_0")
     args = parser.parse_args(argv)
     emit(args.out, args.groups, args.computes, args.max_col_tiles,
          args.format, args.broadcast_all, args.wave_rows, args.early_return,
-         args.output_col_tiles, args.batch_rows)
+         args.output_col_tiles, args.batch_rows, args.input_value_budget,
+         args.output_tile_budget, args.accum_tile_row_budget,
+         args.max_batch_rows)
     return 0
 
 
