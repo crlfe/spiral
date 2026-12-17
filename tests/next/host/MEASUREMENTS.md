@@ -216,3 +216,28 @@ Boosting the accumulator budget alone on the batch-4 template (192 tile-rows,
 xclbin `2d6809fb`) was neutral: `tg16` 24.40 ± 0.60 t/s, 175.96 t/s
 320-token, 154.90 t/s 1534-token. Accumulator 96 is already past the threshold
 where FFN chunk selection stops changing, so extra storage buys no work.
+
+### Fixed-budget batch-size sweep
+
+Build: next commit `8133a43`, measured 2026-12-16 on the attached NPU,
+sequential short runs (no soak). All templates used explicit decoupled budgets,
+groups 8, computes 4, mixed format, and input budget 1024. Prompt rates are
+`llama-completion --temp 0 -n 4`; decode is `llama-bench -p 0 -n 16 -r 5`.
+Greedy medium and long outputs were byte-identical to baseline on every
+template.
+
+| output | accum | max rows | xclbin     |       `tg16` |  pp320 | pp1534 |
+| -----: | ----: | -------: | :--------- | -----------: | -----: | -----: |
+|     32 |   192 |        4 | `9058fd69` | 20.40 ± 0.42 | 178.54 | 152.50 |
+|     32 |   192 |        8 | `59cc9f29` | 20.28 ± 0.38 | 210.54 | 193.08 |
+|     64 |   256 |        4 | `5b5bfbf9` | 15.67 ± 0.16 | 130.97 | 117.93 |
+|     64 |   256 |        8 | `09481459` | 15.70 ± 0.07 | 214.58 | 166.37 |
+|     64 |   256 |       16 | `d5e61e19` | 15.49 ± 0.40 | 243.72 | 203.63 |
+
+Holding budgets fixed isolates the batch effect: raising max rows 4 to 8 at
+32/192 lifts the two prefill rates 18% and 27%, while raising max rows 8 to 16
+at 64/256 lifts them 14% and 22%. Decode is unchanged within each fixed-budget
+pair. The larger 64/256 template costs decode throughput (20.3 to 15.6 t/s)
+and changes planner geometry; at batch 4 it selects 16 output columns, which
+leaves fewer active FFN groups and regresses prefill. Batch 16 now builds
+because decoupling keeps the input budget at 1024 and accumulator at 256.
