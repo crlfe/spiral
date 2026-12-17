@@ -262,3 +262,25 @@ groups, while overriding to 8 output columns gives 6 active groups and recovers
 38-43% at 320 tokens and 25-39% at 1534 tokens within the same xclbin. The
 override applies to all trains in the process, so only the prompt-eval rates
 are compared here.
+
+### FFN chain geometry scoring
+
+Build: next commit `521da6f`, measured 2026-12-16 on the attached NPU,
+sequential short runs (no soak; ~few-percent variance). The FFN selector now
+evaluates every feasible `(output_cols, chunks)` pair and prefers more active
+groups, then larger wave rows, wider columns and fewer chunks instead of taking
+the first widest candidate.
+
+| case                        | previous selector | score-all selector |
+| :-------------------------- | ----------------: | -----------------: |
+| fixed-64 / `rows=4`, pp320  |        121.60 t/s |         169.17 t/s |
+| fixed-64 / `rows=4`, pp1534 |        111.86 t/s |         140.85 t/s |
+| production decode `tg16`    |  24.66 ± 0.32 t/s |   25.77 ± 0.48 t/s |
+
+The fixed-64 test used the same `09481459` xclbin and only
+`SPIRAL_NEXT_GEOMETRY=rows=4`; the new selector chose FFN output 8 columns with
+6 active groups instead of 16 columns with 3. Production decode likewise
+switches FFN from 16 columns / 3 groups / wave 1024 to 8 columns / 6 groups /
+wave 512, while batch-4 prefill geometry is unchanged. Greedy medium and long
+outputs remained byte-identical, and `run_row_smoke.py` and
+`run_ffn_smoke.py` passed.
