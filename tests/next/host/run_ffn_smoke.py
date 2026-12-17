@@ -74,6 +74,20 @@ def main() -> int:
     )
     subprocess.run([str(exe), str(case), xclbin], check=True)
 
+    # Hidden 7680 exercises balanced uneven chunk counts across FFN groups.
+    uneven_case = BUILD / "case_7680"
+    subprocess.run(
+        [
+            sys.executable,
+            str(HERE / "gen_ffn_smoke.py"),
+            str(uneven_case),
+            "--hidden",
+            "7680",
+        ],
+        check=True,
+    )
+    subprocess.run([str(exe), str(uneven_case), xclbin], check=True)
+
     # Also exercise multiple GEGLU output chunks per FFN wave group.
     chunk_template = BUILD / "chunk_template"
     subprocess.run(

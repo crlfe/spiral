@@ -551,11 +551,8 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
       return false;
     }
     const int32_t batch_rows = geometry.batch_rows;
-    size_t output_col_tiles =
+    const size_t initial_output_col_tiles =
         static_cast<size_t>(geometry.output_col_tiles);
-    const size_t max_chunks_geglu =
-        static_cast<size_t>(geometry.max_col_tiles) /
-        (2 * output_col_tiles);
     const size_t object_tiles =
         (static_cast<size_t>(cmd::kSpW) * 4) / kTileBytes;
     if (object_tiles == 0) return false;
@@ -565,9 +562,8 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     if (cols % kTileCols != 0) return false;
     const size_t total_hidden_tiles = cols / kTileCols;
     const size_t slots_per_group = ring_slots * computes;
-    size_t chunks_geglu = 0;
     size_t active_groups_geglu = 0;
-    size_t hidden_tiles_per_group = 0;
+    size_t total_chunks_geglu = 0;
     size_t chosen_output_col_tiles = 0;
     const size_t slot_budget_tiles =
         static_cast<size_t>(cmd::kOutputTileBudget);
@@ -579,67 +575,87 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     const size_t slots_per_object =
         static_cast<size_t>(cmd::kInputValueBudget) / slot_budget_values;
     bool have_best = false;
+    size_t best_work = 0;
     size_t best_groups = 0;
     size_t best_wave_rows = 0;
     size_t best_candidate = 0;
-    size_t best_chunks = 0;
-    for (size_t candidate = output_col_tiles; candidate >= 4;
+    for (size_t candidate = initial_output_col_tiles; candidate >= 4;
          candidate -= 4) {
-      if (candidate * 16 * batch_rows > 0 &&
-          candidate * static_cast<size_t>(batch_rows) > slot_budget_tiles) {
+      if (candidate * static_cast<size_t>(batch_rows) > slot_budget_tiles) {
         continue;
       }
-      const size_t candidate_chunks_max =
-          static_cast<size_t>(geometry.max_col_tiles) / (2 * candidate);
-      for (size_t chunks = 1; chunks <= candidate_chunks_max; ++chunks) {
-        const size_t tiles_per_group =
-            chunks * slots_per_group * candidate;
-        if (tiles_per_group == 0 ||
-            total_hidden_tiles % tiles_per_group != 0) {
-          continue;
-        }
-        const size_t groups_needed = total_hidden_tiles / tiles_per_group;
-        if (groups_needed < 1 || groups_needed > groups) continue;
-        size_t wave_rows_candidate = slots_per_object * candidate * 16;
-        if (geometry_override.wave_rows > 0) {
-          wave_rows_candidate =
-              static_cast<size_t>(geometry_override.wave_rows);
-        }
-        if (wave_rows_candidate == 0 ||
-            wave_rows_candidate % tile_rows != 0 ||
-            wave_rows_candidate * static_cast<size_t>(batch_rows) >
-                static_cast<size_t>(cmd::kInputValueBudget)) {
-          continue;
-        }
-        geometry.output_col_tiles = static_cast<int32_t>(candidate);
-        geometry.wave_rows = static_cast<int32_t>(wave_rows_candidate);
-        if (!geometry_fits_budgets(geometry)) continue;
-        const bool better =
-            !have_best || groups_needed > best_groups ||
-            (groups_needed == best_groups &&
-             (wave_rows_candidate > best_wave_rows ||
-              (wave_rows_candidate == best_wave_rows &&
-               (candidate > best_candidate ||
-                (candidate == best_candidate && chunks < best_chunks)))));
-        if (better) {
-          have_best = true;
-          best_groups = groups_needed;
-          best_wave_rows = wave_rows_candidate;
-          best_candidate = candidate;
-          best_chunks = chunks;
-        }
+      const size_t tiles_per_chunk = slots_per_group * candidate;
+      if (tiles_per_chunk == 0 ||
+          total_hidden_tiles % tiles_per_chunk != 0) {
+        continue;
+      }
+      const size_t total_chunks = total_hidden_tiles / tiles_per_chunk;
+      if (total_chunks == 0) continue;
+      const size_t max_groups = std::min(groups, total_chunks);
+      const size_t max_chunks =
+          (total_chunks + max_groups - 1) / max_groups;
+      if (max_chunks == 0 ||
+          2 * candidate * max_chunks >
+              static_cast<size_t>(geometry.max_col_tiles)) {
+        continue;
+      }
+      const size_t active_groups =
+          (total_chunks + max_chunks - 1) / max_chunks;
+      size_t wave_rows_candidate = slots_per_object * candidate * 16;
+      if (geometry_override.wave_rows > 0) {
+        wave_rows_candidate =
+            static_cast<size_t>(geometry_override.wave_rows);
+      }
+      if (wave_rows_candidate == 0 ||
+          wave_rows_candidate % tile_rows != 0 ||
+          wave_rows_candidate * static_cast<size_t>(batch_rows) >
+              static_cast<size_t>(cmd::kInputValueBudget)) {
+        continue;
+      }
+      geometry.output_col_tiles = static_cast<int32_t>(candidate);
+      geometry.wave_rows = static_cast<int32_t>(wave_rows_candidate);
+      if (!geometry_fits_budgets(geometry)) continue;
+      const size_t work_per_group = candidate * max_chunks;
+      const bool better =
+          !have_best || work_per_group < best_work ||
+          (work_per_group == best_work &&
+           (wave_rows_candidate > best_wave_rows ||
+            (wave_rows_candidate == best_wave_rows &&
+             candidate > best_candidate)));
+      if (better) {
+        have_best = true;
+        best_work = work_per_group;
+        best_groups = active_groups;
+        best_wave_rows = wave_rows_candidate;
+        best_candidate = candidate;
       }
     }
     if (!have_best || best_candidate == 0) return false;
     chosen_output_col_tiles = best_candidate;
-    chunks_geglu = best_chunks;
     active_groups_geglu = best_groups;
-    hidden_tiles_per_group = total_hidden_tiles / best_groups;
-    geometry.output_col_tiles = static_cast<int32_t>(chosen_output_col_tiles);
+    const size_t output_col_tiles = chosen_output_col_tiles;
+    total_chunks_geglu = total_hidden_tiles /
+        (slots_per_group * output_col_tiles);
+    std::vector<size_t> geglu_chunks(active_groups_geglu, 0);
+    const size_t base_chunks =
+        total_chunks_geglu / active_groups_geglu;
+    const size_t extra_chunks =
+        total_chunks_geglu % active_groups_geglu;
+    for (size_t g = 0; g < active_groups_geglu; ++g) {
+      geglu_chunks[g] = base_chunks + (g < extra_chunks ? 1 : 0);
+    }
+    std::vector<size_t> geglu_hidden_prefix(active_groups_geglu + 1, 0);
+    std::vector<size_t> geglu_chunk_prefix(active_groups_geglu + 1, 0);
+    for (size_t g = 0; g < active_groups_geglu; ++g) {
+      geglu_chunk_prefix[g + 1] =
+          geglu_chunk_prefix[g] + geglu_chunks[g];
+      geglu_hidden_prefix[g + 1] =
+          geglu_hidden_prefix[g] +
+          geglu_chunks[g] * slots_per_group * output_col_tiles;
+    }
+    if (geglu_hidden_prefix.back() != total_hidden_tiles) return false;
+    geometry.output_col_tiles = static_cast<int32_t>(output_col_tiles);
     geometry.wave_rows = static_cast<int32_t>(best_wave_rows);
-    output_col_tiles = chosen_output_col_tiles;
-    const size_t col_tiles_geglu =
-        2 * output_col_tiles * chunks_geglu;
     if (down_w->ne[0] != gate_w->ne[1] || down_cols % unit_cols != 0) {
       return false;
     }
@@ -677,7 +693,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     const size_t group_output_bytes =
         ring_slots * computes * kOutputBytes;
     const size_t wave0_output_bytes =
-        active_groups_geglu * chunks_geglu * group_output_bytes;
+        total_chunks_geglu * group_output_bytes;
     if (down_input_bytes < wave0_output_bytes) return false;
 
     std::vector<size_t> down_chunks(active_groups_down, 0);
@@ -759,6 +775,8 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     for (size_t g = 0; g < groups; ++g) {
       size_t used_bytes = 0;
       if (g < active_groups_geglu) {
+        const size_t col_tiles_geglu =
+            2 * output_col_tiles * geglu_chunks[g];
         used_bytes += k_tiles_geglu * ring_slots * col_tiles_geglu *
                       kTileBytes;
       }
@@ -789,8 +807,8 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
           g * kConfigBytes, static_cast<size_t>(kConfigBytes)};
       group.input = {0, input_bytes_geglu};
       group.output = {
-          chain_offset + g * chunks_geglu * group_output_bytes,
-          chunks_geglu * group_output_bytes};
+          chain_offset + geglu_chunk_prefix[g] * group_output_bytes,
+          geglu_chunks[g] * group_output_bytes};
     }
     for (size_t g = 0; g < active_groups_down; ++g) {
       Group& group = train.train.waves[1].groups[g];
@@ -803,8 +821,9 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
       train.train.output_spans.push_back(group.output);
     }
     for (size_t g = 0; g < active_groups_geglu; ++g) {
-      write_config(0, g, col_tiles_geglu, 2, chunks_geglu, group_tail_words[g],
-                   k_tiles_geglu, k_objects_geglu, padded_geglu);
+      write_config(
+          0, g, 2 * output_col_tiles * geglu_chunks[g], 2, geglu_chunks[g],
+          group_tail_words[g], k_tiles_geglu, k_objects_geglu, padded_geglu);
     }
     for (size_t g = 0; g < active_groups_down; ++g) {
       write_config(1, g, static_cast<size_t>(down_active[g]), 0,
@@ -817,6 +836,8 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     // (chunk-major, then band-major/compute-minor) maps to contiguous hidden
     // tiles.
     for (size_t g = 0; g < active_groups_geglu; ++g) {
+      const size_t col_tiles_geglu =
+          2 * output_col_tiles * geglu_chunks[g];
       for (size_t band = 0; band < ring_slots; ++band) {
         for (size_t compute = 0; compute < computes; ++compute) {
           for (size_t t = 0; t < col_tiles_geglu; ++t) {
@@ -824,7 +845,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
             const size_t chunk = t / (2 * output_col_tiles);
             const size_t local = (t % (2 * output_col_tiles)) / 2;
             const size_t hidden_tile =
-                g * hidden_tiles_per_group +
+                geglu_hidden_prefix[g] +
                 (chunk * slots_per_group + q) * output_col_tiles + local;
             const ggml_tensor* owner =
                 (t % 2 == 0) ? gate_w : up_w;

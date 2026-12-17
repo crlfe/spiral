@@ -49,6 +49,59 @@ def main() -> int:
         check=True,
     )
     subprocess.run([str(exe)], check=True)
+
+    fixed64 = BUILD / "fixed64"
+    subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "src" / "next" / "build.py"),
+            "--out",
+            str(fixed64),
+            "--groups",
+            "8",
+            "--computes",
+            "4",
+            "--max-col-tiles",
+            "16",
+            "--output-col-tiles",
+            "4",
+            "--wave-rows",
+            "256",
+            "--batch-rows",
+            "4",
+            "--input-value-budget",
+            "1024",
+            "--output-tile-budget",
+            "64",
+            "--accum-tile-row-budget",
+            "256",
+            "--max-batch-rows",
+            "8",
+            "--format",
+            "mixed",
+        ],
+        check=True,
+    )
+    ffn_exe = fixed64 / "planner_ffn_test"
+    subprocess.run(
+        [
+            "clang++",
+            "-O2",
+            "-g",
+            "-std=c++17",
+            f"-I{ROOT / 'src' / 'next' / 'host'}",
+            f"-I{ROOT / 'integrations' / 'llama.cpp'}",
+            f"-I{LLAMA / 'ggml' / 'include'}",
+            f"-I{LLAMA / 'ggml' / 'src'}",
+            f"-I{fixed64}",
+            "-o",
+            str(ffn_exe),
+            str(HERE / "planner_ffn_test.cpp"),
+            str(ROOT / "integrations" / "llama.cpp" / "spiral_planner.cpp"),
+        ],
+        check=True,
+    )
+    subprocess.run([str(ffn_exe)], check=True)
     return 0
 
 
