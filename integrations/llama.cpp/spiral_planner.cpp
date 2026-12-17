@@ -578,6 +578,11 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     }
     const size_t slots_per_object =
         static_cast<size_t>(cmd::kInputValueBudget) / slot_budget_values;
+    bool have_best = false;
+    size_t best_groups = 0;
+    size_t best_wave_rows = 0;
+    size_t best_candidate = 0;
+    size_t best_chunks = 0;
     for (size_t candidate = output_col_tiles; candidate >= 4;
          candidate -= 4) {
       if (candidate * 16 * batch_rows > 0 &&
@@ -609,15 +614,29 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
         geometry.output_col_tiles = static_cast<int32_t>(candidate);
         geometry.wave_rows = static_cast<int32_t>(wave_rows_candidate);
         if (!geometry_fits_budgets(geometry)) continue;
-        chosen_output_col_tiles = candidate;
-        chunks_geglu = chunks;
-        active_groups_geglu = groups_needed;
-        hidden_tiles_per_group = tiles_per_group;
-        break;
+        const bool better =
+            !have_best || groups_needed > best_groups ||
+            (groups_needed == best_groups &&
+             (wave_rows_candidate > best_wave_rows ||
+              (wave_rows_candidate == best_wave_rows &&
+               (candidate > best_candidate ||
+                (candidate == best_candidate && chunks < best_chunks)))));
+        if (better) {
+          have_best = true;
+          best_groups = groups_needed;
+          best_wave_rows = wave_rows_candidate;
+          best_candidate = candidate;
+          best_chunks = chunks;
+        }
       }
-      if (chunks_geglu != 0) break;
     }
-    if (chunks_geglu == 0 || chosen_output_col_tiles == 0) return false;
+    if (!have_best || best_candidate == 0) return false;
+    chosen_output_col_tiles = best_candidate;
+    chunks_geglu = best_chunks;
+    active_groups_geglu = best_groups;
+    hidden_tiles_per_group = total_hidden_tiles / best_groups;
+    geometry.output_col_tiles = static_cast<int32_t>(chosen_output_col_tiles);
+    geometry.wave_rows = static_cast<int32_t>(best_wave_rows);
     output_col_tiles = chosen_output_col_tiles;
     const size_t col_tiles_geglu =
         2 * output_col_tiles * chunks_geglu;
