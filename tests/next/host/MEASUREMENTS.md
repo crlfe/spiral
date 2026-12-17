@@ -284,3 +284,19 @@ switches FFN from 16 columns / 3 groups / wave 1024 to 8 columns / 6 groups /
 wave 512, while batch-4 prefill geometry is unchanged. Greedy medium and long
 outputs remained byte-identical, and `run_row_smoke.py` and
 `run_ffn_smoke.py` passed.
+
+### FFN balanced uneven chunk distribution
+
+Build: next commit `834d14d`, measured 2026-12-16 on the attached NPU,
+short run (no soak). The selector now minimizes work per group with the fewest
+groups that reach that critical path, and supports per-group chunk counts.
+E2B's FFN shapes are hidden 6144 and 12288. Hidden 6144 has 12 chunks at
+output-column width 4, so the best critical path is 2 chunks and 6 balanced
+groups; waking 8 groups cannot lower that path. Hidden 12288 already uses 8
+groups. Production geometry is therefore unchanged; the sanity run gave
+`tg16` 26.82 ± 0.52 t/s, medium-prompt 175.53 t/s prefill and 25.10 t/s
+decode, with byte-identical greedy output (within short-run drift of the
+earlier score-all row). The new hidden-7680 smoke selects the uneven 8-group
+plan (7 groups with 2 chunks and 1 with 1) and passes with 0.0057 relative
+error; the fixed-64/batch-4 regression asserts the balanced 6-group output-8
+geometry.
