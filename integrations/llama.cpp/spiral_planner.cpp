@@ -7,8 +7,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 
 namespace spiral::next {
 namespace {
@@ -24,6 +26,55 @@ constexpr size_t kSourceChainedInput = 89;
 constexpr size_t kSourceOutputColTiles = 90;
 constexpr size_t kSourceWaveRows = 91;
 constexpr size_t kSourceMaxColTiles = 92;
+
+struct GeometryOverride {
+  int32_t batch_rows = 0;
+  int32_t wave_rows = 0;
+  int32_t output_col_tiles = 0;
+  int32_t max_col_tiles = 0;
+};
+
+GeometryOverride read_geometry_override() {
+  GeometryOverride override;
+  const char* raw = std::getenv("SPIRAL_NEXT_GEOMETRY");
+  if (raw == nullptr || *raw == '\0') return override;
+  const char* p = raw;
+  while (*p != '\0') {
+    while (*p == ',' || *p == ' ' || *p == '\t') ++p;
+    if (*p == '\0') break;
+    const char* key = p;
+    while (*p != '\0' && *p != '=' && *p != ',') ++p;
+    const char* key_end = p;
+    while (key_end > key && (key_end[-1] == ' ' || key_end[-1] == '\t')) {
+      --key_end;
+    }
+    if (*p != '=') {
+      while (*p != '\0' && *p != ',') ++p;
+      continue;
+    }
+    ++p;
+    char* end = nullptr;
+    const long value = std::strtol(p, &end, 10);
+    if (end == p) {
+      while (*p != '\0' && *p != ',') ++p;
+      continue;
+    }
+    p = end;
+    while (*p != '\0' && *p != ',') ++p;
+    if (value <= 0) continue;
+    const std::string name(key, key_end);
+    if (name == "rows" || name == "batch_rows") {
+      override.batch_rows = static_cast<int32_t>(value);
+    } else if (name == "wave_rows") {
+      override.wave_rows = static_cast<int32_t>(value);
+    } else if (name == "output_cols" || name == "output_col_tiles") {
+      override.output_col_tiles = static_cast<int32_t>(value);
+    } else if (name == "max_cols" || name == "max_col_tiles") {
+      override.max_col_tiles = static_cast<int32_t>(value);
+    }
+  }
+  return override;
+}
 
 bool same_geometry(const TrainGeometry& a, const TrainGeometry& b) {
   return a.batch_rows == b.batch_rows && a.wave_rows == b.wave_rows &&
@@ -47,11 +98,16 @@ bool geometry_fits_budgets(const TrainGeometry& g) {
 }
 
 TrainGeometry choose_geometry(int32_t tile_rows, int64_t input_rows,
-                              bool allow_batch) {
+                              bool allow_batch,
+                              const GeometryOverride& override =
+                                  GeometryOverride{}) {
   int32_t rows = 1;
   if (allow_batch && input_rows > 1) {
     rows = static_cast<int32_t>(std::min<int64_t>(
         cmd::kMaxBatchRows, input_rows));
+  }
+  if (override.batch_rows > 0 && rows > override.batch_rows) {
+    rows = override.batch_rows;
   }
   const int64_t denominator = rows;
   auto floor_aligned = [&](int64_t budget, int32_t align) -> int32_t {
@@ -59,15 +115,24 @@ TrainGeometry choose_geometry(int32_t tile_rows, int64_t input_rows,
     if (align > 1) value = (value / align) * align;
     return static_cast<int32_t>(std::max<int64_t>(value, align));
   };
-  const int32_t output_col_tiles =
-      floor_aligned(cmd::kOutputTileBudget, 4);
-  const int32_t wave_rows =
+  int32_t output_col_tiles = floor_aligned(cmd::kOutputTileBudget, 4);
+  if (override.output_col_tiles > 0 &&
+      override.output_col_tiles % 4 == 0) {
+    output_col_tiles = override.output_col_tiles;
+  }
+  int32_t wave_rows =
       floor_aligned(cmd::kInputValueBudget, std::max(tile_rows, 1));
+  if (override.wave_rows > 0) {
+    wave_rows = override.wave_rows;
+  }
   const int64_t min_col_cap =
       std::max<int64_t>(32, 2LL * output_col_tiles);
-  const int32_t max_col_tiles = static_cast<int32_t>(std::max<int64_t>(
+  int32_t max_col_tiles = static_cast<int32_t>(std::max<int64_t>(
       1, std::min<int64_t>(min_col_cap,
                            cmd::kAccumTileRowBudget / denominator)));
+  if (override.max_col_tiles > 0) {
+    max_col_tiles = override.max_col_tiles;
+  }
   return TrainGeometry{rows, wave_rows, output_col_tiles, max_col_tiles};
 }
 
@@ -406,6 +471,7 @@ void merge_train(PlannedTrain& a, PlannedTrain& b) {
 
 PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
   PlannedGraph planned;
+  const GeometryOverride geometry_override = read_geometry_override();
   const int32_t group_unit_cols =
       cmd::kComputes * cmd::kRingSlots * kTileCols;
   const int32_t min_col_tiles = 1;
@@ -474,7 +540,8 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     const size_t ring_slots = static_cast<size_t>(cmd::kRingSlots);
     const size_t groups = static_cast<size_t>(cmd::kGroups);
     const size_t unit_cols = computes * ring_slots * kTileCols;
-    TrainGeometry geometry = choose_geometry(tile_rows, input_rows, true);
+    TrainGeometry geometry =
+        choose_geometry(tile_rows, input_rows, true, geometry_override);
     if (!geometry_fits_budgets(geometry) || geometry.wave_rows <= 0 ||
         geometry.wave_rows % tile_rows != 0 ||
         geometry.output_col_tiles <= 0 ||
@@ -528,8 +595,11 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
         }
         const size_t groups_needed = total_hidden_tiles / tiles_per_group;
         if (groups_needed < 1 || groups_needed > groups) continue;
-        const size_t wave_rows_candidate =
-            slots_per_object * candidate * 16;
+        size_t wave_rows_candidate = slots_per_object * candidate * 16;
+        if (geometry_override.wave_rows > 0) {
+          wave_rows_candidate =
+              static_cast<size_t>(geometry_override.wave_rows);
+        }
         if (wave_rows_candidate == 0 ||
             wave_rows_candidate % tile_rows != 0 ||
             wave_rows_candidate * static_cast<size_t>(batch_rows) >
@@ -861,7 +931,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
         (kFormatCode == 0) ? (node_format == 2 ? 64 : 256) : cmd::kTileRows;
     const TrainGeometry geometry = choose_geometry(
         node_tile_rows, input->ne[1] > 0 ? input->ne[1] : 1,
-        node_format == 2);
+        node_format == 2, geometry_override);
     if (!geometry_fits_budgets(geometry) ||
         geometry.wave_rows <= 0 ||
         geometry.wave_rows % node_tile_rows != 0 ||

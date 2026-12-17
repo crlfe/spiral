@@ -6,6 +6,7 @@
 #include "train_template.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <stdexcept>
 #include <vector>
@@ -117,6 +118,19 @@ int main() {
   std::cout << "PASS: planner 1536x512 Q4_0, " << waves << " waves, "
             << active_groups << " active groups, " << train.weights.size()
             << " weight sources\n";
+
+  setenv("SPIRAL_NEXT_GEOMETRY", "wave_rows=128, output_cols=4, max_cols=4",
+         1);
+  const PlannedGraph overridden = planner.plan(graph);
+  unsetenv("SPIRAL_NEXT_GEOMETRY");
+  check(overridden.trains.size() == 1, "override train missing");
+  check(overridden.trains[0].geometry.wave_rows == 128,
+        "override wave_rows ignored");
+  check(overridden.trains[0].geometry.output_col_tiles == 4,
+        "override output_cols ignored");
+  check(overridden.trains[0].geometry.max_col_tiles == 4,
+        "override max_cols ignored");
+  std::cout << "PASS: planner geometry override\n";
 
   // Singleton tiny matmuls are left to host fallback once enough NPU trains
   // amortise the switch, while larger matmuls remain planned.
