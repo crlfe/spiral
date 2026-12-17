@@ -1,4 +1,4 @@
-> Role: reference (numbers). Current as of 2026-12-04. History: `git log -- docs/measurements.md`.
+> Role: reference (numbers). Current as of 2026-12-16. History: `git log -- docs/measurements.md`.
 
 # Measurements
 
@@ -432,6 +432,41 @@ still NPU: the server evaluates each slot's prompt with its own copy of the
 matmul nodes (168 nodes + 34 chains in a ~2k-row graph versus 90 + 15 at one
 slot), so the weight pass is repeated instead of shared. That, plus the 4-row
 tile, is the remaining prefill lever.
+
+### Next backend E2B soak
+
+Build: llama.cpp `d26efdb`, `src/next` commit `dd2be84`, production xclbin
+`bd3ca6a8` (mixed Q4_0/Q6_K, groups 8, computes 4; budgets 1024 input values /
+16 output tiles / 96 accumulator tile-rows; runtime geometry chosen by the
+planner). Measured 2026-12-16 on the configuration baseline. Both runs are
+single-stream with one submission thread.
+
+- **Decode soak** (`tests/bench/soak/soak.py npu 3000`, 3000 greedy tokens):
+  **20.65 t/s**, peak Tctl 72.6 C, peak iGPU 48.0 C, fan 2811/2636 RPM,
+  plateau not reached in 153.3 s, cool-back 110.5 s.
+- **Prefill soak** (`llama-bench -dev Spiral0 -ngl 999 -p 1534 -n 0 -r 20`,
+  default prefill threads): **139.12 ± 0.86 t/s** over 20 repeats; 238.7 s
+  run, peak Tctl 75.8 C, peak iGPU 48.0 C, fan 2822/2629 RPM, plateau not
+  reached in 238.2 s, cool-back 79.4 s.
+
+#### Four parallel decode slots
+
+`llama-batched-bench -dev Spiral0 -ngl 999 -npp 64 -ntg 128 -c 4096 -b 2048
+-ub 512 -fa off`, `SPIRAL_CPU_THREADS=1`, separate fresh process per `npl`.
+Measured 2026-12-16, short runs (not soaks).
+
+|  npl |   T_PP s | S_PP t/s |   T_TG s | S_TG t/s | per-slot t/s | step ms | vs npl=1 |
+| ---: | -------: | -------: | -------: | -------: | -----------: | ------: | -------: |
+|    1 |    0.383 |   167.22 |    5.109 |    25.05 |        25.05 |    39.9 |    1.00x |
+|    4 |    4.225 |    60.60 |   12.406 |    41.27 |        10.32 |    96.9 |    1.65x |
+
+The four-slot decode step is therefore not close to four-row scaling. A short
+4-row decode profile (one `npp 16 -ntg 4 -npl 4` run, one profile call) shows
+the split: FFN chains grew from ~20.1 to ~39.5 ms, the Q6_K output head from
+~5.9 to ~24.0 ms (four serialized single-row passes), the small projection
+entries from ~11.0 to ~15.3 ms, and the single-thread CPU fallback from ~2.4 to
+~12.5 ms. The Q4 multi-row path shares weight unpacking across rows but still
+runs four bf16 row multiplies per tile; the Q6_K head kernel is single-row only.
 
 ## 3. Fixed program (`src/program`)
 
