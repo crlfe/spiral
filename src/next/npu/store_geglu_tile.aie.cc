@@ -1,7 +1,6 @@
 // GEGLU output pass: combine paired gate/up f32 accumulator tiles into one
 // bf16 tile for each activation row. The input accumulation order is
-// [gate, up] per output tile; accumulator tiles are [tile][row][16]. With the
-// prenorm flag set, scale both gate and up by reciprocal RMS first.
+// [gate, up] per output tile; accumulator tiles are [tile][row][16].
 
 #include <stdint.h>
 
@@ -56,8 +55,6 @@ NEXT_STORE_FN void next_store_geglu_tile(const float* accum,
   using namespace spiral::next::tile;
   const int32_t rows = config[kCfgRows] > 0 ? config[kCfgRows] : 1;
   const int32_t row_stride_tiles = config[kCfgOutputColTiles];
-  const auto rv = aie::broadcast<float, 16>(
-      bits_to_float(config[kCfgPrenormR]));
   const int32_t result_tiles = accum_tiles / 2;
   for (int32_t r = 0; r < rows; ++r) {
     for (int32_t t = 0; t < result_tiles; ++t) {
@@ -67,10 +64,8 @@ NEXT_STORE_FN void next_store_geglu_tile(const float* accum,
       const float* up =
           accum +
           ((accum_tile_base + 2 * t + 1) * rows + r) * 16;
-      const HalfVecF gate_v = aie::mul(
-          aie::load_v<16>(gate), rv).template to_vector<float>();
-      const HalfVecF up_v = aie::mul(
-          aie::load_v<16>(up), rv).template to_vector<float>();
+      const HalfVecF gate_v = aie::load_v<16>(gate);
+      const HalfVecF up_v = aie::load_v<16>(up);
       aie::store_v(out + (r * row_stride_tiles + t) * 16,
                    geglu(gate_v, up_v));
     }

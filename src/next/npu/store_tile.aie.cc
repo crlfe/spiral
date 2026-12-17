@@ -1,6 +1,6 @@
 // Common compute-tile output pass: convert f32 accumulator tiles to bf16.
 // Accumulators are tile-major [tile][row][16]; output slots are row-major
-// [row][tile][16]. With the prenorm flag set, multiply by reciprocal RMS.
+// [row][tile][16].
 
 #include <stdint.h>
 
@@ -19,8 +19,6 @@ NEXT_STORE_FN void next_store_tile(const float* accum,
   using namespace spiral::next::tile;
   const int32_t rows = config[kCfgRows] > 0 ? config[kCfgRows] : 1;
   const int32_t row_stride_tiles = config[kCfgOutputColTiles];
-  const auto rv = aie::broadcast<float, kOutputsElems>(
-      bits_to_float(config[kCfgPrenormR]));
   for (int32_t r = 0; r < rows; ++r) {
     for (int32_t t = 0; t < tile_count; ++t) {
       const float* src =
@@ -28,9 +26,7 @@ NEXT_STORE_FN void next_store_tile(const float* accum,
           ((accum_tile_base + t) * rows + r) * kOutputsElems;
       bfloat16* dst =
           out + (r * row_stride_tiles + t) * kOutputsElems;
-      const auto scaled =
-          aie::mul(aie::load_v<kOutputsElems>(src), rv);
-      aie::store_v(dst, scaled.template to_vector<bfloat16>());
+      aie::store_v(dst, to_bf16(aie::load_v<kOutputsElems>(src)));
     }
   }
 }

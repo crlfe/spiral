@@ -63,7 +63,7 @@ from design import (  # noqa: E402
 )
 
 MAX_WAVES = 16
-CONFIG_LEN = 48
+CONFIG_LEN = 32
 
 # Broadcast config object layout. The common fields occupy the first 16 words
 # in the same order as the per-compute config so next_config_copy can copy
@@ -123,17 +123,11 @@ CFG_OUTPUT_COL_TILES = 28
 CFG_WAVE_ROWS = 29
 CFG_MAX_COL_TILES = 30
 CFG_OUTPUT_SLOT_TILES = 31
-CFG_PRENORM_EPS = 33
-CFG_PRENORM_SUM = 34
-CFG_PRENORM_R = 35
-CFG_PRENORM_INV_K = 36
 SRC_BATCH_ROWS = 88
 SRC_CHAINED_INPUT = 89
 SRC_OUTPUT_COL_TILES = 90
 SRC_WAVE_ROWS = 91
 SRC_MAX_COL_TILES = 92
-SRC_PRENORM_EPS = 94
-SRC_PRENORM_INV_K = 95
 
 Q4_0_TILE_SOURCE = NPU_DIR / "q4_0_tile.aie.cc"
 TILE_DISPATCH_SOURCE = NPU_DIR / "tile_dispatch.aie.cc"
@@ -449,10 +443,6 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
   dst[{CFG_WAVE_ROWS}] = src[{SRC_WAVE_ROWS}];
   dst[{CFG_MAX_COL_TILES}] = src[{SRC_MAX_COL_TILES}];
   dst[{CFG_OUTPUT_SLOT_TILES}] = {output_tile_budget};
-  dst[{CFG_PRENORM_EPS}] = src[{SRC_PRENORM_EPS}];
-  dst[{CFG_PRENORM_INV_K}] = src[{SRC_PRENORM_INV_K}];
-  dst[{CFG_PRENORM_SUM}] = 0;
-  dst[{CFG_PRENORM_R}] = 0x3f800000;
 }}
 """,
     )

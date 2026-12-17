@@ -42,10 +42,6 @@ constexpr int kCfgOutputSlotTiles = 31;
 constexpr int kCfgEpilogue = 13;
 constexpr int kCfgSoftcap = 14;
 constexpr int kCfgSoftinv = 15;
-constexpr int kCfgPrenormEps = 33;
-constexpr int kCfgPrenormSum = 34;
-constexpr int kCfgPrenormR = 35;
-constexpr int kCfgPrenormInvK = 36;
 
 using VecF = aie::vector<float, kTileCols>;
 using VecBf = aie::vector<bfloat16, kTileCols>;

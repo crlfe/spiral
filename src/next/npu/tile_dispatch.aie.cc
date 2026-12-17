@@ -21,7 +21,7 @@ extern "C" void next_tile_dispatch(const uint8_t* packed,
                                    int32_t k_tile_index,
                                    int32_t clear_accum) {
   if (config[0] == 2) {
-    q4_0_tile(packed, inputs, const_cast<int32_t*>(config), accum,
+    q4_0_tile(packed, inputs, config, accum,
               accum_tile_base, tile_count, k_tile_index, clear_accum);
   } else if (config[0] == 14) {
     q6_k_tile(packed, inputs, config, accum, accum_tile_base, tile_count,
