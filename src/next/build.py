@@ -27,9 +27,20 @@ import numpy as np
 from aie import iron
 from aie.dialects import arith
 from aie.dialects._arith_enum_gen import CmpIPredicate
+from aie.dialects.scf import IfOp
+from aie.dialects.scf import yield_ as scf_yield
 from aie.helpers.taplib import TensorAccessPattern
-from aie.ir import IndexType, IntegerType
-from aie.iron.controlflow import else_, if_, range_ as iron_range_
+from aie.ir import InsertionPoint, IntegerType
+from aie.iron.controlflow import (
+    else_,
+    if_,
+)
+from aie.iron.controlflow import (
+    range_ as iron_range_,
+)
+from aie.iron.controlflow import (
+    yield_ as iron_yield,
+)
 
 HERE = Path(__file__).resolve().parent
 NPU_DIR = HERE / "npu"
@@ -125,8 +136,10 @@ SRC_PRENORM_EPS = 94
 SRC_PRENORM_INV_K = 95
 
 Q4_0_TILE_SOURCE = NPU_DIR / "q4_0_tile.aie.cc"
+TILE_DISPATCH_SOURCE = NPU_DIR / "tile_dispatch.aie.cc"
 Q6_K_TILE_SOURCE = NPU_DIR / "q6_k_tile.aie.cc"
 STORE_TILE_SOURCE = NPU_DIR / "store_tile.aie.cc"
+STORE_DISPATCH_SOURCE = NPU_DIR / "store_dispatch.aie.cc"
 STORE_GEGLU_SOURCE = NPU_DIR / "store_geglu_tile.aie.cc"
 STORE_SOFTCAP_SOURCE = NPU_DIR / "store_softcap_tile.aie.cc"
 TILE_COMMON_HEADER = NPU_DIR / "tile_common.aie.h"
@@ -192,6 +205,8 @@ JIT_FILES = tuple(
     dict.fromkeys(
         [
             STORE_TILE_SOURCE,
+            STORE_DISPATCH_SOURCE,
+            TILE_DISPATCH_SOURCE,
             STORE_GEGLU_SOURCE,
             STORE_SOFTCAP_SOURCE,
             *STORE_TILE_HEADERS,
@@ -369,55 +384,39 @@ def build(
         )
 
     kernels = [make_kernel(kernel) for kernel in spec["kernels"]]
+    if format == "mixed":
+        kernels = [
+            iron.ExternalFunction(
+                "next_tile_dispatch",
+                arg_types=[
+                    np.ndarray[(sp_w,), np.dtype[np.int32]],
+                    np.ndarray[(bc_w,), np.dtype[np.int32]],
+                    np.ndarray[(CONFIG_LEN,), np.dtype[np.int32]],
+                    np.ndarray[
+                        (RING_SLOTS * accum_tile_row_budget * 16,),
+                        np.dtype[np.float32],
+                    ],
+                    np.int32,
+                    np.int32,
+                    np.int32,
+                    np.int32,
+                ],
+                include_dirs=[str(SRC_ROOT)],
+                source_file=str(TILE_DISPATCH_SOURCE),
+            )
+        ]
     store_flags = ["-DNEXT_EARLY_RETURN=1"] if early_return else None
     store_kernel = iron.ExternalFunction(
-        "next_store_tile",
+        "next_store_dispatch",
         arg_types=[
             np.ndarray[(RING_SLOTS * accum_tile_row_budget * 16,), np.dtype[np.float32]],
+            np.ndarray[(CONFIG_LEN,), np.dtype[np.int32]],
             np.int32,
             np.int32,
             np.ndarray[(out_w,), np.dtype[np.int32]],
-            np.int32,
-            np.int32,
-            np.int32,
-            np.int32,
         ],
         include_dirs=[str(SRC_ROOT)],
-        source_file=str(STORE_TILE_SOURCE),
-        compile_flags=store_flags,
-    )
-    geglu_store_kernel = iron.ExternalFunction(
-        "next_store_geglu_tile",
-        arg_types=[
-            np.ndarray[(RING_SLOTS * accum_tile_row_budget * 16,), np.dtype[np.float32]],
-            np.int32,
-            np.int32,
-            np.ndarray[(out_w,), np.dtype[np.int32]],
-            np.int32,
-            np.int32,
-            np.int32,
-            np.int32,
-        ],
-        include_dirs=[str(SRC_ROOT)],
-        source_file=str(STORE_GEGLU_SOURCE),
-        compile_flags=store_flags,
-    )
-
-    softcap_store_kernel = iron.ExternalFunction(
-        "next_store_softcap_tile",
-        arg_types=[
-            np.ndarray[(RING_SLOTS * accum_tile_row_budget * 16,), np.dtype[np.float32]],
-            np.int32,
-            np.int32,
-            np.ndarray[(out_w,), np.dtype[np.int32]],
-            np.int32,
-            np.int32,
-            np.int32,
-            np.int32,
-            np.int32,
-        ],
-        include_dirs=[str(SRC_ROOT)],
-        source_file=str(STORE_SOFTCAP_SOURCE),
+        source_file=str(STORE_DISPATCH_SOURCE),
         compile_flags=store_flags,
     )
 
@@ -443,18 +442,12 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
   dst[{CFG_SPLIT_WORDS}] = src[{SRC_GROUP_TAIL_WORDS} + group];
   dst[{CFG_COL_TILES}] = src[{SRC_GROUP_COL_TILES} + group];
   dst[{CFG_ACTIVE_CHUNKS}] = src[{SRC_GROUP_ACTIVE_CHUNKS} + group];
-  const int32_t rows = src[{SRC_BATCH_ROWS}];
-  dst[{CFG_ROWS}] = rows > 0 ? rows : 1;
+  dst[{CFG_ROWS}] = src[{SRC_BATCH_ROWS}];
   dst[{CFG_CHAINED_INPUT}] = src[{SRC_CHAINED_INPUT}];
   dst[{CFG_MAX_ROWS}] = {max_batch_rows};
-  const int32_t output_cols = src[{SRC_OUTPUT_COL_TILES}];
-  dst[{CFG_OUTPUT_COL_TILES}] =
-      output_cols > 0 ? output_cols : {output_col_tiles};
-  const int32_t wave = src[{SRC_WAVE_ROWS}];
-  dst[{CFG_WAVE_ROWS}] = wave > 0 ? wave : {wave_rows};
-  const int32_t max_cols = src[{SRC_MAX_COL_TILES}];
-  dst[{CFG_MAX_COL_TILES}] =
-      max_cols > 0 ? max_cols : {max_col_tiles};
+  dst[{CFG_OUTPUT_COL_TILES}] = src[{SRC_OUTPUT_COL_TILES}];
+  dst[{CFG_WAVE_ROWS}] = src[{SRC_WAVE_ROWS}];
+  dst[{CFG_MAX_COL_TILES}] = src[{SRC_MAX_COL_TILES}];
   dst[{CFG_OUTPUT_SLOT_TILES}] = {output_tile_budget};
   dst[{CFG_PRENORM_EPS}] = src[{SRC_PRENORM_EPS}];
   dst[{CFG_PRENORM_INV_K}] = src[{SRC_PRENORM_INV_K}];
@@ -465,8 +458,7 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
     )
 
     def compute(ctx: ComputeContext, split_receive, config_copy,
-                store_kernel, geglu_store_kernel, softcap_store_kernel,
-                kernel0, kernel1=None):
+                store_kernel, kernel0, kernel1=None):
         config_obj = ctx.input_bcast[0]
         config_obj.cons.acquire(1)
         config_copy(config_obj.buf, ctx.config)
@@ -477,7 +469,6 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
         one_i32 = arith.constant(i32, 1)
         two_i32 = arith.constant(i32, 2)
         three_i32 = arith.constant(i32, 3)
-        rows_value = ctx.config[CFG_ROWS]
         out_col_tiles_value = ctx.config[CFG_OUTPUT_COL_TILES]
         max_col_tiles_value = ctx.config[CFG_MAX_COL_TILES]
         band_bases = [zero_i32]
@@ -486,37 +477,23 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                 arith.muli(arith.constant(i32, band), max_col_tiles_value)
             )
 
-        def invoke(kernel, packed, act_buf, band, first, tiles,
+        def invoke(kernel, packed, act_buf, band_offset, first, tiles,
                    k_index, clear):
             kernel(
                 packed,
                 act_buf,
                 ctx.config,
                 ctx.accum,
-                arith.addi(band_bases[band], first),
+                arith.addi(band_offset, first),
                 tiles,
                 k_index,
                 clear,
             )
 
-        fmt_value = (
-            ctx.config[CFG_FORMAT] if format == "mixed" else None
-        )
-
-        def invoke_any(packed, act_buf, band, first, tiles,
+        def invoke_any(packed, act_buf, band_offset, first, tiles,
                        k_index, clear):
-            if format == "mixed":
-                with if_(
-                    arith.cmpi(CmpIPredicate.eq, fmt_value, two_i32)
-                ) as branch:
-                    invoke(kernel0, packed, act_buf, band, first, tiles,
-                           k_index, clear)
-                with else_(branch):
-                    invoke(kernel1, packed, act_buf, band, first, tiles,
-                           k_index, clear)
-            else:
-                invoke(kernel0, packed, act_buf, band, first, tiles,
-                       k_index, clear)
+            invoke(kernel0, packed, act_buf, band_offset, first, tiles,
+                   k_index, clear)
 
         full_obj_tiles = ctx.config[CFG_FULL_OBJECT_TILES]
         full_obj_words = ctx.config[CFG_FULL_OBJECT_WORDS]
@@ -533,7 +510,6 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
         tail_obj_words = ctx.config[CFG_TAIL_OBJECT_WORDS]
         col_tiles = ctx.config[CFG_COL_TILES]
         clear_base = ctx.config[CFG_CLEAR]
-        write_base = ctx.config[CFG_WRITE]
         last_block = arith.subi(block_count, one_i32)
         last_obj = arith.subi(object_count, one_i32)
 
@@ -557,170 +533,119 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                 last_this,
                 zero_i32,
             )
-            with if_(arith.cmpi(CmpIPredicate.sgt, k_this, zero_i32)):
-                with if_(arith.cmpi(CmpIPredicate.sgt, object_count, zero_i32)):
-                    for k_local in iron_range_(k_this):
-                        k_i = arith.index_cast(i32, k_local)
-                        global_k = arith.addi(k_start, k_i)
-                        clear = arith.select(
-                            arith.cmpi(CmpIPredicate.eq, global_k, zero_i32),
-                            clear_base,
-                            zero_i32,
+            for k_local in iron_range_(k_this):
+                k_i = arith.index_cast(i32, k_local)
+                global_k = arith.addi(k_start, k_i)
+                clear = arith.select(
+                    arith.cmpi(CmpIPredicate.eq, global_k, zero_i32),
+                    clear_base,
+                    zero_i32,
+                )
+                for band_local in iron_range_(RING_SLOTS):
+                    band_offset = arith.muli(
+                        arith.index_cast(i32, band_local),
+                        max_col_tiles_value,
+                    )
+                    for pair in iron_range_(object_pairs):
+                        p2 = arith.muli(
+                            arith.index_cast(i32, pair), two_i32
                         )
-                        for band in range(RING_SLOTS):
-                            for pair in iron_range_(object_pairs):
-                                p2 = arith.muli(
-                                    arith.index_cast(i32, pair), two_i32
-                                )
-                                first2, live2, words2 = object_params(p2)
-                                p3 = arith.addi(p2, one_i32)
-                                first3, live3, words3 = object_params(p3)
-                                split_receive.start(0, words2)
-                                split_receive.start(1, words3)
-                                packed0 = split_receive.take(0)
-                                invoke_any(packed0, act_buf, band,
-                                           first2, live2, k_i, clear)
-                                split_receive.release(0)
-                                packed1 = split_receive.take(1)
-                                invoke_any(packed1, act_buf, band,
-                                           first3, live3, k_i, clear)
-                                split_receive.release(1)
-                            with if_(
-                                arith.cmpi(
-                                    CmpIPredicate.ne, object_odd, zero_i32
-                                )
-                            ):
-                                split_receive.start(0, tail_obj_words)
-                                packed = split_receive.take(0)
-                                invoke_any(packed, act_buf, band,
-                                           tail_obj_first, tail_obj_tiles,
-                                           k_i, clear)
-                                split_receive.release(0)
+                        first2, live2, words2 = object_params(p2)
+                        p3 = arith.addi(p2, one_i32)
+                        first3, live3, words3 = object_params(p3)
+                        split_receive.start(0, words2)
+                        split_receive.start(1, words3)
+                        packed0 = split_receive.take(0)
+                        invoke_any(packed0, act_buf, band_offset,
+                                   first2, live2, k_i, clear)
+                        split_receive.release(0)
+                        packed1 = split_receive.take(1)
+                        invoke_any(packed1, act_buf, band_offset,
+                                   first3, live3, k_i, clear)
+                        split_receive.release(1)
+                    with if_(
+                        arith.cmpi(
+                            CmpIPredicate.ne, object_odd, zero_i32
+                        )
+                    ):
+                        split_receive.start(0, tail_obj_words)
+                        packed = split_receive.take(0)
+                        invoke_any(packed, act_buf, band_offset,
+                                   tail_obj_first, tail_obj_tiles,
+                                   k_i, clear)
+                        split_receive.release(0)
 
         def consume_activation_blocks():
-            for pair in iron_range_(block_pairs):
-                b0 = arith.muli(arith.index_cast(i32, pair), two_i32)
-                slot1 = ctx.input_bcast[1]
-                slot1.cons.acquire(1)
-                process_block(b0, slot1.buf)
-                slot1.prod.release(1)
-                slot0 = ctx.input_bcast[0]
-                slot0.cons.acquire(1)
-                process_block(arith.addi(b0, one_i32), slot0.buf)
-                slot0.prod.release(1)
-            # The stream closes with one pad slot in slot 1.
-            pad_slot = ctx.input_bcast[1]
-            pad_slot.cons.acquire(1)
-            pad_slot.prod.release(1)
+            slot0, slot1 = ctx.input_bcast
+            buf0, buf1 = slot0.buf.op, slot1.buf.op
+            total_blocks = arith.muli(block_pairs, two_i32)
+            # The stream starts on slot 1 after config used slot 0, alternates
+            # on each block, and closes with one pad slot back in slot 1.
+            slot1.cons.acquire(1)
+            for block_local, carried, _ in iron_range_(
+                total_blocks, iter_args=[buf1]
+            ):
+                block_i = arith.index_cast(i32, block_local)
+                process_block(block_i, carried[0])
+                slot1_turn = arith.cmpi(
+                    CmpIPredicate.eq,
+                    arith.remui(block_i, two_i32),
+                    zero_i32,
+                )
+                handoff = IfOp(slot1_turn, [buf1.type], has_else=True)
+                with InsertionPoint(handoff.then_block):
+                    slot1.prod.release(1)
+                    slot0.cons.acquire(1)
+                    scf_yield([buf0])
+                with InsertionPoint(handoff.else_block):
+                    slot0.prod.release(1)
+                    slot1.cons.acquire(1)
+                    scf_yield([buf1])
+                iron_yield([handoff.results[0]])
+            slot1.prod.release(1)
 
-        active = arith.cmpi(CmpIPredicate.sgt, object_count, zero_i32)
         consume_activation_blocks()
-        prenorm_r_value = ctx.config[CFG_PRENORM_R]
-        with if_(active):
-            with if_(
+        tail_words = ctx.config[CFG_SPLIT_WORDS]
+        with if_(
+            arith.andi(
                 arith.cmpi(
                     CmpIPredicate.ne,
                     ctx.config[CFG_FINAL_WAVE],
                     zero_i32,
+                ),
+                arith.cmpi(CmpIPredicate.sgt, tail_words, zero_i32),
+            )
+        ):
+            split_receive.start(0, tail_words)
+            tail_packed = split_receive.take(0)
+            split_receive.release(0)
+        epilogue = ctx.config[CFG_EPILOGUE]
+        active_chunks = ctx.config[CFG_ACTIVE_CHUNKS]
+        chunk_step = arith.select(
+            arith.cmpi(CmpIPredicate.eq, epilogue, two_i32),
+            arith.muli(two_i32, out_col_tiles_value),
+            out_col_tiles_value,
+        )
+        for chunk in iron_range_(active_chunks):
+            chunk_i = arith.index_cast(i32, chunk)
+            chunk_first = arith.muli(chunk_i, chunk_step)
+            remaining = arith.subi(col_tiles, chunk_first)
+            tiles_this_chunk = arith.select(
+                arith.cmpi(CmpIPredicate.slt, remaining, chunk_step),
+                remaining,
+                chunk_step,
+            )
+            for band in range(RING_SLOTS):
+                out_slot = ctx.output[band]
+                out_slot.prod.acquire(1)
+                store_kernel(
+                    ctx.accum,
+                    ctx.config,
+                    arith.addi(band_bases[band], chunk_first),
+                    tiles_this_chunk,
+                    out_slot.buf,
                 )
-            ):
-                tail_words = ctx.config[CFG_SPLIT_WORDS]
-                with if_(arith.cmpi(CmpIPredicate.sgt, tail_words, zero_i32)):
-                    split_receive.start(0, tail_words)
-                    tail_packed = split_receive.take(0)
-                    split_receive.release(0)
-            epilogue = ctx.config[CFG_EPILOGUE]
-            with if_(arith.cmpi(CmpIPredicate.eq, epilogue, two_i32)) as geglu_branch:
-                geglu_chunks = ctx.config[CFG_ACTIVE_CHUNKS]
-                geglu_step = arith.muli(two_i32, out_col_tiles_value)
-                for chunk in iron_range_(geglu_chunks):
-                    chunk_i = arith.index_cast(i32, chunk)
-                    chunk_first = arith.muli(chunk_i, geglu_step)
-                    for band in range(RING_SLOTS):
-                        out_slot = ctx.output[band]
-                        out_slot.prod.acquire(1)
-                        with if_(arith.cmpi(CmpIPredicate.ne, write_base, zero_i32)):
-                            geglu_store_kernel(
-                                ctx.accum,
-                                arith.addi(band_bases[band], chunk_first),
-                                geglu_step,
-                                out_slot.buf,
-                                zero_i32,
-                                rows_value,
-                                out_col_tiles_value,
-                                prenorm_r_value,
-                            )
-                        out_slot.cons.release(1)
-            with else_(geglu_branch):
-                with if_(
-                    arith.cmpi(CmpIPredicate.eq, epilogue, three_i32)
-                ) as softcap_branch:
-                    active_chunks = ctx.config[CFG_ACTIVE_CHUNKS]
-                    for chunk in iron_range_(active_chunks):
-                        chunk_i = arith.index_cast(i32, chunk)
-                        chunk_first = arith.muli(
-                            chunk_i, out_col_tiles_value
-                        )
-                        remaining = arith.subi(col_tiles, chunk_first)
-                        tiles_this_chunk = arith.select(
-                            arith.cmpi(CmpIPredicate.slt, remaining,
-                                       out_col_tiles_value),
-                            remaining,
-                            out_col_tiles_value,
-                        )
-                        for band in range(RING_SLOTS):
-                            out_slot = ctx.output[band]
-                            out_slot.prod.acquire(1)
-                            with if_(arith.cmpi(CmpIPredicate.ne, write_base,
-                                                zero_i32)):
-                                softcap_store_kernel(
-                                    ctx.accum,
-                                    arith.addi(
-                                        band_bases[band],
-                                        chunk_first,
-                                    ),
-                                    tiles_this_chunk,
-                                    out_slot.buf,
-                                    zero_i32,
-                                    ctx.config[CFG_SOFTCAP],
-                                    ctx.config[CFG_SOFTINV],
-                                    rows_value,
-                                    out_col_tiles_value,
-                                )
-                            out_slot.cons.release(1)
-                with else_(softcap_branch):
-                    active_chunks = ctx.config[CFG_ACTIVE_CHUNKS]
-                    for chunk in iron_range_(active_chunks):
-                        chunk_i = arith.index_cast(i32, chunk)
-                        chunk_first = arith.muli(
-                            chunk_i, out_col_tiles_value
-                        )
-                        remaining = arith.subi(col_tiles, chunk_first)
-                        tiles_this_chunk = arith.select(
-                            arith.cmpi(CmpIPredicate.slt, remaining,
-                                       out_col_tiles_value),
-                            remaining,
-                            out_col_tiles_value,
-                        )
-                        for band in range(RING_SLOTS):
-                            out_slot = ctx.output[band]
-                            out_slot.prod.acquire(1)
-                            with if_(arith.cmpi(CmpIPredicate.ne, write_base,
-                                                zero_i32)):
-                                store_kernel(
-                                    ctx.accum,
-                                    arith.addi(
-                                        band_bases[band],
-                                        chunk_first,
-                                    ),
-                                    tiles_this_chunk,
-                                    out_slot.buf,
-                                    zero_i32,
-                                    rows_value,
-                                    out_col_tiles_value,
-                                    prenorm_r_value,
-                                )
-                            out_slot.cons.release(1)
+                out_slot.cons.release(1)
 
     def control(ctx: ControlContext, buf, split, config):
         def tap(total: int, offset: int, length: int) -> TensorAccessPattern:
@@ -797,8 +722,7 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
             np.ndarray[(config_words,), np.dtype[np.int32]],
         ],
         compute,
-        [config_kernel, store_kernel, geglu_store_kernel,
-         softcap_store_kernel, *kernels],
+        [config_kernel, store_kernel, *kernels],
     )
 
 

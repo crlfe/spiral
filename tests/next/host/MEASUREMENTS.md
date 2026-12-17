@@ -305,14 +305,14 @@ geometry.
 
 Build: `python tests/next/host/run_prenorm_smoke.py`, 2026-12-17,
 production-shaped mixed template (groups 8, computes 4, budgets 1024/16/96,
-xclbin `88b85242`). The planner fuses RMSNorm + gain into a single-token Q4_0
+xclbin `b014b006`). The planner fuses RMSNorm + gain into a single-token Q4_0
 tile when the gain is a contiguous F32 vector along K; gain is packed after
 the activation in the same input object, so `wave_rows` is capped at half the
 input budget.
 
 | property        |                    prenorm |          clean `bd3ca6a8` |
 | :-------------- | -------------------------: | ------------------------: |
-| `.text`         | 16384 B / 16384 B (100.0%) | 14160 B / 16384 B (86.4%) |
+| `.text`         |  12416 B / 16384 B (75.8%) | 14160 B / 16384 B (86.4%) |
 | max stack frame |            4544 B per core |           4544 B per core |
 
 The `1536x512` smoke fixture with a random `1 ± 0.1` gain gives

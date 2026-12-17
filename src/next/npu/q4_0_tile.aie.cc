@@ -33,8 +33,6 @@ using spiral::next::q4_0_mv::Acc;
 using spiral::next::q4_0_mv::Bf16;
 using spiral::next::q4_0_mv::Bf32;
 
-constexpr int32_t kFormatQ4_0 = 2;
-
 static_assert(spiral::next::q4_0_mv::kTileRows == 64,
               "Q4_0 tile rows changed");
 
@@ -154,7 +152,7 @@ static inline __attribute__((always_inline)) const bfloat16* activation_ptr(
 
 }  // namespace
 
-extern "C" void q4_0_tile(const uint8_t* packed,
+NEXT_TILE_FN void q4_0_tile(const uint8_t* packed,
                           const uint16_t* inputs,
                           int32_t* config,
                           float* accum,
@@ -162,7 +160,6 @@ extern "C" void q4_0_tile(const uint8_t* packed,
                           int32_t tile_count,
                           int32_t k_tile_index,
                           int32_t clear_accum) {
-  if (config[0] != kFormatQ4_0) return;
   NEXT_TILE_EARLY_RETURN();
   aie::scoped_mode rounding{aie::rounding_mode::conv_even};
   const int32_t rows = config[kCfgRows] > 0 ? config[kCfgRows] : 1;

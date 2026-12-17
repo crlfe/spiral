@@ -178,9 +178,10 @@ in the commit.
 - **Fusing one-token RMSNorm+gain into the `src/next` Q4_0 tile.** Packing
   gain beside the activation halves `wave_rows` and makes every compute tile
   repeat the gain multiply and square sum; with 70 sites skipped it was 2-3%
-  slower in paired decode runs and reached 16384/16384 B `.text`. Bf16 gain
-  error is ~0.4% RMS relative and dominated by rounding `x * gain` to bf16
-  before output scaling, so hi/lo gain does not remove it.
+  slower in paired decode runs and reached 12416/16384 B `.text` after
+  control-size cleanup. Bf16 gain error is ~0.4% RMS relative and dominated by
+  rounding `x * gain` to bf16 before output scaling, so hi/lo gain does not
+  remove it.
 - **Chaining `MUL_MAT`s across intervening ops.** Correct in isolation, wrong
   in the model: the scheduler aliases compute buffers by graph-order lifetime,
   so computing a later matmul early clobbers a gap tensor.

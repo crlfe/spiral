@@ -17,7 +17,6 @@ namespace {
 using spiral::next::tile::kOutputsElems;
 using spiral::next::tile::kTileCols;
 
-constexpr int32_t kFormatQ6K = 14;
 constexpr int kTileRows = 256;
 constexpr int kPackedTileBytes = spiral::quants::q6_k::kPackedTransportTileBytes;
 
@@ -25,7 +24,7 @@ static_assert(kTileRows == spiral::quants::q6_k::kTransportTileRows);
 
 }  // namespace
 
-extern "C" void q6_k_tile(const uint8_t* packed,
+NEXT_TILE_FN void q6_k_tile(const uint8_t* packed,
                           const uint16_t* inputs,
                           const int32_t* config,
                           float* accum,
@@ -33,7 +32,6 @@ extern "C" void q6_k_tile(const uint8_t* packed,
                           int32_t tile_count,
                           int32_t k_tile_index,
                           int32_t clear_accum) {
-  if (config[0] != kFormatQ6K) return;
   NEXT_TILE_EARLY_RETURN();
 
   aie::scoped_mode rounding{aie::rounding_mode::conv_even};
