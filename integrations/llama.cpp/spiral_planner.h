@@ -72,7 +72,6 @@ struct PlannedTrain {
   // Per-wave flag: 1 means the wave reads the previous wave's drained output
   // instead of the host activation input.
   std::vector<uint8_t> wave_chained_input;
-  std::vector<uint8_t> wave_prenorm;
   PrenormInfo prenorm;
   const ggml_tensor* input_tensor = nullptr;
   TrainGeometry geometry;

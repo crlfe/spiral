@@ -26,8 +26,6 @@ constexpr size_t kSourceChainedInput = 89;
 constexpr size_t kSourceOutputColTiles = 90;
 constexpr size_t kSourceWaveRows = 91;
 constexpr size_t kSourceMaxColTiles = 92;
-constexpr size_t kSourcePrenormEps = 94;
-constexpr size_t kSourcePrenormInvK = 95;
 
 struct PrenormMatch {
   const ggml_tensor* raw_input = nullptr;
@@ -163,8 +161,7 @@ bool geometry_fits_budgets(const TrainGeometry& g) {
 TrainGeometry choose_geometry(int32_t tile_rows, int64_t input_rows,
                               bool allow_batch,
                               const GeometryOverride& override =
-                                  GeometryOverride{},
-                              bool reserve_gain = false) {
+                                  GeometryOverride{}) {
   int32_t rows = 1;
   if (allow_batch && input_rows > 1) {
     rows = static_cast<int32_t>(std::min<int64_t>(
@@ -184,10 +181,8 @@ TrainGeometry choose_geometry(int32_t tile_rows, int64_t input_rows,
       override.output_col_tiles % 4 == 0) {
     output_col_tiles = override.output_col_tiles;
   }
-  const int64_t wave_budget =
-      reserve_gain ? cmd::kInputValueBudget / 2 : cmd::kInputValueBudget;
   int32_t wave_rows =
-      floor_aligned(wave_budget, std::max(tile_rows, 1));
+      floor_aligned(cmd::kInputValueBudget, std::max(tile_rows, 1));
   if (override.wave_rows > 0) {
     wave_rows = override.wave_rows;
   }
@@ -618,15 +613,10 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     bool prenorm_candidate =
         gate_in == up_in &&
         match_prenorm_input(gate_in, gate_w->ne[0], prenorm_match);
-    TrainGeometry geometry = choose_geometry(
-        tile_rows, input_rows, true, geometry_override, prenorm_candidate);
-    if (prenorm_candidate &&
-        (geometry.batch_rows != 1 ||
-         2 * static_cast<size_t>(geometry.wave_rows) >
-             static_cast<size_t>(cmd::kInputValueBudget))) {
+    TrainGeometry geometry =
+        choose_geometry(tile_rows, input_rows, true, geometry_override);
+    if (prenorm_candidate && geometry.batch_rows != 1) {
       prenorm_candidate = false;
-      geometry = choose_geometry(
-          tile_rows, input_rows, true, geometry_override, false);
     }
     if (!geometry_fits_budgets(geometry) || geometry.wave_rows <= 0 ||
         geometry.wave_rows % tile_rows != 0 ||
@@ -695,10 +685,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
       if (wave_rows_candidate == 0 ||
           wave_rows_candidate % tile_rows != 0 ||
           wave_rows_candidate * static_cast<size_t>(batch_rows) >
-              static_cast<size_t>(cmd::kInputValueBudget) ||
-          (prenorm_candidate &&
-           2 * wave_rows_candidate >
-               static_cast<size_t>(cmd::kInputValueBudget))) {
+              static_cast<size_t>(cmd::kInputValueBudget)) {
         continue;
       }
       geometry.output_col_tiles = static_cast<int32_t>(candidate);
@@ -847,15 +834,6 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
           static_cast<uint32_t>(geometry.wave_rows);
       config_words[base + kSourceMaxColTiles] =
           static_cast<uint32_t>(geometry.max_col_tiles);
-      if (prenorm_candidate && wave == 0) {
-        uint32_t eps_bits = 0;
-        const float inv_k = 1.0f / static_cast<float>(rows);
-        uint32_t inv_k_bits = 0;
-        std::memcpy(&eps_bits, &prenorm_match.eps, sizeof(eps_bits));
-        std::memcpy(&inv_k_bits, &inv_k, sizeof(inv_k_bits));
-        config_words[base + kSourcePrenormEps] = eps_bits;
-        config_words[base + kSourcePrenormInvK] = inv_k_bits;
-      }
     };
 
     const size_t slot_bytes = static_cast<size_t>(cmd::kSpW) * 4;
@@ -865,7 +843,6 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     train.node_indices = {node_index, node_index + 1, node_index + 2,
                           node_index + 3};
     train.wave_chained_input = {0, 1};
-    train.wave_prenorm = {static_cast<uint8_t>(prenorm_candidate ? 1 : 0), 0};
     if (prenorm_candidate) {
       train.prenorm.enabled = true;
       train.prenorm.raw_input = prenorm_match.raw_input;
@@ -1082,15 +1059,9 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
         match_prenorm_input(input, weight->ne[0], prenorm_match);
     TrainGeometry geometry = choose_geometry(
         node_tile_rows, input->ne[1] > 0 ? input->ne[1] : 1,
-        node_format == 2, geometry_override, prenorm_candidate);
-    if (prenorm_candidate &&
-        (geometry.batch_rows != 1 ||
-         2 * static_cast<size_t>(geometry.wave_rows) >
-             static_cast<size_t>(cmd::kInputValueBudget))) {
+        node_format == 2, geometry_override);
+    if (prenorm_candidate && geometry.batch_rows != 1) {
       prenorm_candidate = false;
-      geometry = choose_geometry(
-          node_tile_rows, input->ne[1] > 0 ? input->ne[1] : 1,
-          node_format == 2, geometry_override, false);
     }
     if (!geometry_fits_budgets(geometry) ||
         geometry.wave_rows <= 0 ||
@@ -1308,8 +1279,6 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
       train.active_col_tiles = active;
       const size_t local_phases = pcount;
       const size_t local_waves_total = local_phases;
-      train.wave_prenorm.assign(
-          local_waves_total, static_cast<uint8_t>(prenorm_candidate ? 1 : 0));
       train.train.weights.resize(cmd::kGroups);
       std::vector<uint32_t> group_tail_words(active.size(), 0);
       size_t weight_offset = 0;
@@ -1435,15 +1404,6 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
             train.config_words[base + kSourceMaxColTiles] =
                 static_cast<uint32_t>(geometry.max_col_tiles);
             set_group_schedule(base, g, active[g]);
-          }
-          if (prenorm_candidate) {
-            uint32_t eps_bits = 0;
-            uint32_t inv_k_bits = 0;
-            const float inv_k = 1.0f / static_cast<float>(rows);
-            std::memcpy(&eps_bits, &prenorm_match.eps, sizeof(eps_bits));
-            std::memcpy(&inv_k_bits, &inv_k, sizeof(inv_k_bits));
-            train.config_words[base + kSourcePrenormEps] = eps_bits;
-            train.config_words[base + kSourcePrenormInvK] = inv_k_bits;
           }
           (void)spec;
         }
@@ -1752,13 +1712,6 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     } else {
       train.prenorm = PrenormInfo{};
       train.skipped_nodes.clear();
-      train.wave_prenorm.assign(train.train.waves.size(), 0);
-      for (size_t base = 0; base < train.config_words.size();
-           base += static_cast<size_t>(cmd::kBcW)) {
-        if (base + kSourcePrenormInvK >= train.config_words.size()) break;
-        train.config_words[base + kSourcePrenormEps] = 0;
-        train.config_words[base + kSourcePrenormInvK] = 0;
-      }
     }
   }
   return planned;

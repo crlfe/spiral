@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
@@ -505,9 +506,6 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
       return false;
     }
     if (chunk.planned.prenorm.enabled != prenorm) return false;
-    if (prenorm && chunk.planned.wave_prenorm != planned0.wave_prenorm) {
-      return false;
-    }
   }
   if (prenorm && (batch_rows != 1 || total_rows != 1)) return false;
 
@@ -596,11 +594,6 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
   std::vector<uint8_t> chained = planned0.wave_chained_input;
   if (chained.empty()) chained.assign(waves_count, 0);
   if (chained.size() != waves_count) return false;
-  std::vector<uint8_t> wave_prenorm;
-  if (prenorm) {
-    wave_prenorm = planned0.wave_prenorm;
-    if (wave_prenorm.size() != waves_count) return false;
-  }
   for (const Chunk& chunk : entry.chunks) {
     if (chunk.planned.train.waves.size() != waves_count) return false;
     if (!chunk.planned.train.wave_k_tiles.empty() &&
@@ -638,18 +631,15 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
 
   std::vector<uint16_t> activation(
       static_cast<size_t>(rows) * static_cast<size_t>(batch_rows), 0);
-  std::vector<uint16_t> gain_bits;
   if (prenorm) {
     if (gain_tensor == nullptr || gain_tensor->data == nullptr ||
         gain_tensor->type != GGML_TYPE_F32 ||
         gain_tensor->ne[0] != rows) {
       return false;
     }
-    gain_bits.resize(static_cast<size_t>(rows));
-    ggml_fp32_to_bf16_row_ref(
-        reinterpret_cast<const float*>(gain_tensor->data),
-        reinterpret_cast<ggml_bf16_t*>(gain_bits.data()), rows);
   }
+  std::vector<float> normalized_f32;
+  if (prenorm) normalized_f32.resize(static_cast<size_t>(rows));
   std::vector<std::vector<uint8_t>> packed_waves;
   packed_waves.reserve(waves_count);
   for (size_t wave = 0; wave < waves_count; ++wave) {
@@ -673,12 +663,52 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
         const auto* base = static_cast<const uint8_t*>(primary_src1->data);
         const auto* src = reinterpret_cast<const float*>(
             base + source_row * primary_src1->nb[1]);
-        ggml_fp32_to_bf16_row_ref(
-            src, reinterpret_cast<ggml_bf16_t*>(dst), rows);
+        if (prenorm) {
+          const auto* gain =
+              reinterpret_cast<const float*>(gain_tensor->data);
+          double sum = 0.0;
+          for (int64_t i = 0; i < rows; ++i) {
+            sum += static_cast<double>(src[i]) * static_cast<double>(src[i]);
+          }
+          const float mean = static_cast<float>(sum / rows);
+          const float scale =
+              1.0f / std::sqrt(mean + planned0.prenorm.eps);
+          for (int64_t i = 0; i < rows; ++i) {
+            normalized_f32[static_cast<size_t>(i)] =
+                src[i] * scale * gain[i];
+          }
+          ggml_fp32_to_bf16_row_ref(
+              normalized_f32.data(), reinterpret_cast<ggml_bf16_t*>(dst),
+              rows);
+        } else {
+          ggml_fp32_to_bf16_row_ref(
+              src, reinterpret_cast<ggml_bf16_t*>(dst), rows);
+        }
       } else if (primary_src1->type == GGML_TYPE_BF16) {
         const auto* base = static_cast<const uint8_t*>(primary_src1->data);
-        std::memcpy(dst, base + source_row * primary_src1->nb[1],
-                    static_cast<size_t>(rows) * 2);
+        const auto* src = reinterpret_cast<const ggml_bf16_t*>(
+            base + source_row * primary_src1->nb[1]);
+        if (prenorm) {
+          const auto* gain =
+              reinterpret_cast<const float*>(gain_tensor->data);
+          double sum = 0.0;
+          for (int64_t i = 0; i < rows; ++i) {
+            const float x = ggml_bf16_to_fp32(src[i]);
+            sum += static_cast<double>(x) * static_cast<double>(x);
+          }
+          const float mean = static_cast<float>(sum / rows);
+          const float scale =
+              1.0f / std::sqrt(mean + planned0.prenorm.eps);
+          for (int64_t i = 0; i < rows; ++i) {
+            normalized_f32[static_cast<size_t>(i)] =
+                ggml_bf16_to_fp32(src[i]) * scale * gain[i];
+          }
+          ggml_fp32_to_bf16_row_ref(
+              normalized_f32.data(), reinterpret_cast<ggml_bf16_t*>(dst),
+              rows);
+        } else {
+          std::memcpy(dst, src, static_cast<size_t>(rows) * 2);
+        }
       } else {
         return false;
       }
@@ -687,12 +717,6 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
     for (size_t wave = 0; wave < waves_count; ++wave) {
       std::fill(packed_waves[wave].begin(), packed_waves[wave].end(), 0);
       if (chained[wave]) continue;
-      const bool wave_has_prenorm =
-          prenorm && wave_prenorm[wave] != 0;
-      if (wave_has_prenorm) {
-        const size_t object_values = input_object_bytes / 2;
-        if (2 * wave_rows > object_values) return false;
-      }
       const size_t k_objects = wave_input_bytes[wave] / input_object_bytes;
       for (size_t obj = 0; obj < k_objects; ++obj) {
         const size_t k_start = obj * step_rows_per_object;
@@ -710,12 +734,6 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
           uint16_t* dst = object + static_cast<size_t>(rb) * wave_rows;
           pack_input(src, static_cast<size_t>(rows),
                      k_start * step_rows, rows_this, dst);
-        }
-        if (wave_has_prenorm) {
-          if (wave_rows + rows_this > input_object_bytes / 2) return false;
-          std::memcpy(object + wave_rows,
-                      gain_bits.data() + k_start * step_rows,
-                      rows_this * sizeof(uint16_t));
         }
       }
     }
