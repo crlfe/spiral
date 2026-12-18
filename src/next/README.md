@@ -115,3 +115,25 @@ reads a block of scales and another of values from each block of quantized
 weights. It unpacks the weights into another buffer that has a fixed maximum
 size, but the matrix dimensions of that buffer depend on the particular
 quantization format.
+
+## Attention integrations hooks
+
+The decode attention path adds a persistent host-cache BO and per-wave
+config/command hooks to the fixed template:
+
+- runtime buffers: `buf`, `split`, `config`, `cache`, then scalar `position`;
+  `cache` is arg 6 and `position` is arg 7 for `MLIR_AIE`.
+- `Runner` owns the 32 MiB host-only cache BO and exposes one-time
+  `write_cache` / final `read_cache`; decode submits never sync it.
+- `Runner::submit` patches source config word 9 (`SRC/CFG_TOKEN_POSITION`)
+  into every group config block before upload.
+- per-compute config words 32..41 carry attention head dim, window, max keys,
+  cache base, scale/gain/eps bits, flags, and rows per cache object.
+- `WaveKind` distinguishes matmul, preprocess, and attention waves; matmul
+  waves are unchanged and cache patch kinds are reserved for the new chunks.
+
+Host helpers shared by the planner/backend live in `src/next/host/`:
+`cache_layout.h` (partitioned row-interleaved cache geometry),
+`attention_config.h` (config word packing), and `rope_table.h` (pair-split
+BF16 cos/sin table generation). Device kernels live in
+`src/next/npu/head_preprocess.aie.cc` and `attention_stream.aie.cc`.
