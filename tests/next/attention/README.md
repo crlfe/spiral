@@ -292,6 +292,24 @@ preprocess `1312 B` and write `416 B`, the one-dimension add-on is `5760 B`,
 leaving `192 B` of the `5952 B` reserve. A production kernel still needs
 runtime `head_dim` selection so SWA and dense share one compiled copy.
 
+`stream_attention_probe.py` validates the row-streaming Option B kernel.
+Each cache object is row-interleaved `[K D | V D]`, one key per object at
+`D=512` (2 KiB) or two keys per object at `D=256` (also 2 KiB), matching the
+existing 2 KiB broadcast slot. One streamed `fill` feeds all rows through a
+depth-2 ObjectFifo; the compute kernel performs per-key online softmax with
+conditional accumulator rescale and accepts runtime `head_dim`, scale, and
+rows-per-object config. Both fixtures match the existing tile kernel exactly:
+`rel=0.007269` SWA (1 and 2 rows/object) and `rel=0.006430` dense. Single-tile
+serials are `~3.8 ms` SWA and `~19.8 ms` dense; this is a correctness/size
+probe, not the 32-tile production topology.
+
+The streaming op is one compiled kernel for both dims: `.text` is `3664 B`
+(`2880 B` body + `784 B` `fast_exp`), `368 B` smaller than the 16-key tile
+op because it removes the score array and valid-tail mask. With write (`416 B`)
+and dynamic head preprocess (`1312 B`) the add-on is `5392 B`, leaving
+`560 B` of the `5952 B` reserve. Attention state `(16 + D)` f32 fits inside the
+existing `4096 B` `accum` buffer during attention waves.
+
 ## Open items before integration
 
 - Confirm dense `rope_freqs.weight` application against a real CPU dump.
@@ -299,6 +317,6 @@ runtime `head_dim` selection so SWA and dense share one compiled copy.
   submissions without CPU `sync` or cache flush.
 - Confirm BF16 K/V cache policy and attention tolerance against
   `FLASH_ATTN_EXT`.
-- Wire the fused train/planner path: persistent cache BO in the runner,
-  runtime-head-dim attention kernel (to avoid duplicate SWA/dense copies),
-  pair-split Q/K projection packing, and dense/train dispatch integration.
+- Wire the row-streaming attention kernel and its cache/Q/preprocess command
+  chunks into the production template and planner/backend, including
+  pair-split Q/K projection packing and per-token cache offsets/counts.
