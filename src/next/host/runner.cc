@@ -114,6 +114,7 @@ struct Runner::Impl {
   xrt::xclbin xclbin;
   std::unique_ptr<xrt::hw_context> context;
   std::unique_ptr<xrt::kernel> kernel;
+  std::shared_ptr<xrt::bo> cache;
   std::mutex pool_mutex;
   std::vector<std::unique_ptr<BufferSlot>> slots;
 
@@ -122,6 +123,9 @@ struct Runner::Impl {
     device.register_xclbin(xclbin);
     context = std::make_unique<xrt::hw_context>(device, xclbin.get_uuid());
     kernel = std::make_unique<xrt::kernel>(*context, "MLIR_AIE");
+    cache = std::make_shared<xrt::bo>(
+        device, static_cast<size_t>(cmd::kCacheWords) * 4,
+        xrt::bo::flags::host_only, kernel->group_id(6));
   }
 
   static void ensure_bo(std::shared_ptr<xrt::bo>& bo, size_t& capacity,
@@ -524,6 +528,37 @@ TrainWeights Runner::prepare(const Train& train, const WeightSource* sources,
   return weights;
 }
 
+size_t Runner::cache_bytes() const {
+  using namespace spiral::next::cmd;
+  return static_cast<size_t>(kCacheWords) * 4;
+}
+
+void Runner::write_cache(const void* source, size_t bytes, size_t offset) {
+  if (source == nullptr && bytes != 0) {
+    throw std::runtime_error("missing cache source");
+  }
+  if (offset > cache_bytes() || bytes > cache_bytes() - offset) {
+    throw std::runtime_error("cache write outside persistent cache BO");
+  }
+  if (bytes == 0) return;
+  auto* mapped = impl_->cache->map<uint8_t*>();
+  std::memcpy(mapped + offset, source, bytes);
+  impl_->cache->sync(XCL_BO_SYNC_BO_TO_DEVICE, bytes, offset);
+}
+
+void Runner::read_cache(void* dest, size_t bytes, size_t offset) {
+  if (dest == nullptr && bytes != 0) {
+    throw std::runtime_error("missing cache destination");
+  }
+  if (offset > cache_bytes() || bytes > cache_bytes() - offset) {
+    throw std::runtime_error("cache read outside persistent cache BO");
+  }
+  if (bytes == 0) return;
+  impl_->cache->sync(XCL_BO_SYNC_BO_FROM_DEVICE, bytes, offset);
+  auto* mapped = impl_->cache->map<const uint8_t*>();
+  std::memcpy(dest, mapped + offset, bytes);
+}
+
 TrainTicket Runner::submit(const Train& train, const TrainWeights& weights,
                            const HostBuffers& buffers) {
   using namespace spiral::next::cmd;
@@ -610,6 +645,7 @@ TrainTicket Runner::submit(const Train& train, const TrainWeights& weights,
   run->set_arg(3, *slot.io);
   run->set_arg(4, *weights.impl_->bo);
   run->set_arg(5, *slot.config);
+  run->set_arg(6, *impl_->cache);
   run->start();
   ticket_impl->timings.start_us = elapsed_us(start);
   ticket_impl->run = std::move(run);

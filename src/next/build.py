@@ -136,6 +136,7 @@ STORE_TILE_SOURCE = NPU_DIR / "store_tile.aie.cc"
 STORE_DISPATCH_SOURCE = NPU_DIR / "store_dispatch.aie.cc"
 STORE_GEGLU_SOURCE = NPU_DIR / "store_geglu_tile.aie.cc"
 STORE_SOFTCAP_SOURCE = NPU_DIR / "store_softcap_tile.aie.cc"
+CACHE_WORDS = 8 * 1024 * 1024  # persistent host cache BO capacity (32 MiB)
 TILE_COMMON_HEADER = NPU_DIR / "tile_common.aie.h"
 Q4_0_HEADERS = (
     TILE_COMMON_HEADER,
@@ -637,7 +638,7 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                 )
                 out_slot.cons.release(1)
 
-    def control(ctx: ControlContext, buf, split, config):
+    def control(ctx: ControlContext, buf, split, config, cache):
         def tap(total: int, offset: int, length: int) -> TensorAccessPattern:
             return TensorAccessPattern([total], offset, [length], [1])
 
@@ -710,6 +711,7 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
             np.ndarray[(buf_words,), np.dtype[np.int32]],
             np.ndarray[(split_words,), np.dtype[np.int32]],
             np.ndarray[(config_words,), np.dtype[np.int32]],
+            np.ndarray[(CACHE_WORDS,), np.dtype[np.int32]],
         ],
         compute,
         [config_kernel, store_kernel, *kernels],
@@ -818,6 +820,7 @@ def emit(
             "bc_w": config.input_bcast_words,
             "sp_w": config.input_split_words,
             "out_w": config.output_words,
+            "cache_words": CACHE_WORDS,
             "buf_words": (
                 groups
                 * MAX_WAVES

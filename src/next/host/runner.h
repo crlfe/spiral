@@ -122,6 +122,13 @@ class Runner {
   // Wait for a submitted train, sync outputs, and fill the ticket's timings.
   void wait(TrainTicket& ticket);
 
+  // Persistent host cache BO shared across train submissions. The device
+  // accesses it as a runtime buffer argument; CPU access is only for the
+  // prefill handoff or final inspection, never during decode submits.
+  size_t cache_bytes() const;
+  void write_cache(const void* source, size_t bytes, size_t offset = 0);
+  void read_cache(void* dest, size_t bytes, size_t offset = 0);
+
  private:
   struct Impl;
   std::shared_ptr<Impl> impl_;

@@ -46,6 +46,7 @@ LAYOUT_FIELDS = (
     ("kOutW", "out_w", None),
     ("kBufWords", "buf_words", None),
     ("kSplitWords", "split_words", None),
+    ("kCacheWords", "cache_words", None),
 )
 
 
