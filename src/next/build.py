@@ -922,6 +922,7 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                          ctx.accum, four, zero, ctx.config)
         objects = ctx.config[CFG_ATTN_OBJECTS]
         tail_rows = ctx.config[CFG_ATTN_TAIL_ROWS]
+        base_rows = ctx.config[CFG_ATTN_ROWS_PER_OBJ]
         last_object = arith.subi(objects, one)
         for obj in iron_range_(objects):
             obj_i = arith.index_cast(i32, obj)
@@ -929,19 +930,20 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                 CmpIPredicate.eq, arith.remui(obj_i, two), zero)
             is_last = arith.cmpi(CmpIPredicate.eq, obj_i, last_object)
             has_tail = arith.cmpi(CmpIPredicate.eq, tail_rows, one)
-            mode = arith.select(arith.andi(is_last, has_tail), three, zero)
+            row_count = arith.select(
+                arith.andi(is_last, has_tail), one, base_rows)
             with if_(is_even):
                 slot = slots[1]
                 slot.cons.acquire(1)
                 attention_kernel(ctx.attn_scratch, q_off, slot.buf,
-                                 ctx.accum, mode, zero, ctx.config)
+                                 ctx.accum, zero, row_count, ctx.config)
                 slot.prod.release(1)
             with if_(arith.cmpi(CmpIPredicate.ne,
                                 arith.remui(obj_i, two), zero)):
                 slot = slots[0]
                 slot.cons.acquire(1)
                 attention_kernel(ctx.attn_scratch, q_off, slot.buf,
-                                 ctx.accum, mode, zero, ctx.config)
+                                 ctx.accum, zero, row_count, ctx.config)
                 slot.prod.release(1)
         even_objects = arith.cmpi(
             CmpIPredicate.eq, arith.andi(objects, one), zero)
@@ -951,30 +953,27 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
             pad_slot.prod.release(1)
 
         chain = ctx.config[CFG_ATTN_CHAIN]
-        with if_(arith.cmpi(CmpIPredicate.eq, chain, zero)):
-            attention_kernel(ctx.attn_scratch, q_off, slots[0].buf,
-                             ctx.accum, one, zero, ctx.config)
         with if_(arith.cmpi(CmpIPredicate.ne, chain, zero)):
             attention_kernel(ctx.attn_scratch, q_off, slots[0].buf,
                              ctx.accum, two, zero, ctx.config)
-            with if_(arith.cmpi(CmpIPredicate.ne, chain, three)):
-                attention_kernel(ctx.attn_scratch, q_off, slots[0].buf,
-                                 ctx.accum, one, zero, ctx.config)
-            with if_(arith.cmpi(CmpIPredicate.eq, chain, three)):
-                attention_write_kernel(ctx.accum, ctx.attn_scratch, q_off,
-                                       ctx.config)
-                for chunk in range(2):
-                    out_slot = ctx.output[chunk]
-                    out_slot.prod.acquire(1)
-                    copy_scratch_to_ring(
-                        ctx.attn_scratch,
-                        out_slot.buf,
-                        arith.constant(
-                            i32, ATTN_Q_OFF_WORDS + chunk * out_w),
-                        zero,
-                        arith.constant(i32, out_w),
-                    )
-                    out_slot.cons.release(1)
+        with if_(arith.cmpi(CmpIPredicate.ne, chain, three)):
+            attention_kernel(ctx.attn_scratch, q_off, slots[0].buf,
+                             ctx.accum, one, zero, ctx.config)
+        with if_(arith.cmpi(CmpIPredicate.eq, chain, three)):
+            attention_write_kernel(ctx.accum, ctx.attn_scratch, q_off,
+                                   ctx.config)
+            for chunk in range(2):
+                out_slot = ctx.output[chunk]
+                out_slot.prod.acquire(1)
+                copy_scratch_to_ring(
+                    ctx.attn_scratch,
+                    out_slot.buf,
+                    arith.constant(
+                        i32, ATTN_Q_OFF_WORDS + chunk * out_w),
+                    zero,
+                    arith.constant(i32, out_w),
+                )
+                out_slot.cons.release(1)
 
     if attention_ready:
         def compute(ctx: ComputeContext, split_receive, config_copy,

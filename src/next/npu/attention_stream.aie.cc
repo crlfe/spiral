@@ -135,6 +135,32 @@ static inline void recv_step(float* state, int head_dim) {
 }
 }  // namespace
 
+#ifdef ATTN_PROD_SCRATCH
+// Production calls pass an explicit row count and never use the old reset-
+// inside-stream flag: the worker resets once with mode 4 before streaming.
+static inline void stream_attention_state(const bfloat16* q,
+                                          const bfloat16* kv, float* state,
+                                          int32_t mode, int32_t rows_arg,
+                                          const int32_t* cfg) {
+  const int head_dim = cfg[ATTN_CFG_HEAD_DIM];
+  const float scale = bits_to_float(cfg[ATTN_CFG_SCALE]);
+  if (mode == 4) {
+    reset_state(state, head_dim);
+  } else if (mode == 0) {
+    stream_rows(q, kv, state, head_dim, scale, rows_arg, 0);
+  } else if (mode == 1) {
+    send_step(state, head_dim);
+  } else {
+    recv_step(state, head_dim);
+  }
+}
+
+extern "C" void decode_stream_attention_state_op(
+    const bfloat16* scratch, int32_t q_off, const bfloat16* kv,
+    float* state, int32_t mode, int32_t rows_arg, const int32_t* cfg) {
+  stream_attention_state(scratch + q_off, kv, state, mode, rows_arg, cfg);
+}
+#else
 static inline void stream_attention_state(const bfloat16* q,
                                           const bfloat16* kv, float* state,
                                           int32_t mode, int32_t reset_flag,
@@ -153,13 +179,6 @@ static inline void stream_attention_state(const bfloat16* q,
   }
 }
 
-#ifdef ATTN_PROD_SCRATCH
-extern "C" void decode_stream_attention_state_op(
-    const bfloat16* scratch, int32_t q_off, const bfloat16* kv,
-    float* state, int32_t mode, int32_t reset_flag, const int32_t* cfg) {
-  stream_attention_state(scratch + q_off, kv, state, mode, reset_flag, cfg);
-}
-#else
 extern "C" void decode_stream_attention_state_op(const bfloat16* q,
                                                  const bfloat16* kv,
                                                  float* state,
