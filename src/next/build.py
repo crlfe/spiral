@@ -63,7 +63,7 @@ from design import (  # noqa: E402
 )
 
 MAX_WAVES = 16
-CONFIG_LEN = 32
+CONFIG_LEN = 48
 
 # Broadcast config object layout. The common fields occupy the first 16 words
 # in the same order as the per-compute config so next_config_copy can copy
@@ -124,11 +124,31 @@ CFG_OUTPUT_COL_TILES = 28
 CFG_WAVE_ROWS = 29
 CFG_MAX_COL_TILES = 30
 CFG_OUTPUT_SLOT_TILES = 31
+CFG_ATTN_HEAD_DIM = 32
+CFG_ATTN_WINDOW = 33
+CFG_ATTN_MAX_KEYS = 34
+CFG_ATTN_CACHE_BASE = 35
+CFG_ATTN_SCALE_BITS = 36
+CFG_ATTN_Q_GAIN_BITS = 37
+CFG_ATTN_K_GAIN_BITS = 38
+CFG_ATTN_EPS_BITS = 39
+CFG_ATTN_FLAGS = 40
+CFG_ATTN_ROWS_PER_OBJ = 41
 SRC_BATCH_ROWS = 88
 SRC_CHAINED_INPUT = 89
 SRC_OUTPUT_COL_TILES = 90
 SRC_WAVE_ROWS = 91
 SRC_MAX_COL_TILES = 92
+SRC_ATTN_HEAD_DIM = 96
+SRC_ATTN_WINDOW = 97
+SRC_ATTN_MAX_KEYS = 98
+SRC_ATTN_CACHE_BASE = 99
+SRC_ATTN_SCALE_BITS = 100
+SRC_ATTN_Q_GAIN_BITS = 101
+SRC_ATTN_K_GAIN_BITS = 102
+SRC_ATTN_EPS_BITS = 103
+SRC_ATTN_FLAGS = 104
+SRC_ATTN_ROWS_PER_OBJ = 105
 # Word 9 of the common block is free and copied verbatim by next_config_copy.
 # Runner patches it per submit from HostBuffers.position for attention waves.
 SRC_TOKEN_POSITION = 9
@@ -448,6 +468,16 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
   dst[{CFG_WAVE_ROWS}] = src[{SRC_WAVE_ROWS}];
   dst[{CFG_MAX_COL_TILES}] = src[{SRC_MAX_COL_TILES}];
   dst[{CFG_OUTPUT_SLOT_TILES}] = {output_tile_budget};
+  dst[{CFG_ATTN_HEAD_DIM}] = src[{SRC_ATTN_HEAD_DIM}];
+  dst[{CFG_ATTN_WINDOW}] = src[{SRC_ATTN_WINDOW}];
+  dst[{CFG_ATTN_MAX_KEYS}] = src[{SRC_ATTN_MAX_KEYS}];
+  dst[{CFG_ATTN_CACHE_BASE}] = src[{SRC_ATTN_CACHE_BASE}];
+  dst[{CFG_ATTN_SCALE_BITS}] = src[{SRC_ATTN_SCALE_BITS}];
+  dst[{CFG_ATTN_Q_GAIN_BITS}] = src[{SRC_ATTN_Q_GAIN_BITS}];
+  dst[{CFG_ATTN_K_GAIN_BITS}] = src[{SRC_ATTN_K_GAIN_BITS}];
+  dst[{CFG_ATTN_EPS_BITS}] = src[{SRC_ATTN_EPS_BITS}];
+  dst[{CFG_ATTN_FLAGS}] = src[{SRC_ATTN_FLAGS}];
+  dst[{CFG_ATTN_ROWS_PER_OBJ}] = src[{SRC_ATTN_ROWS_PER_OBJ}];
 }}
 """,
     )
