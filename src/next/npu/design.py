@@ -5,6 +5,7 @@ from functools import partial
 from typing import NamedTuple
 
 import numpy as np
+from ml_dtypes import bfloat16
 from aie.dialects._aie_enum_gen import AIETileType, DMAChannelDir
 from aie.ir import Module
 from aie.iron import (
@@ -88,6 +89,7 @@ class DesignConfig:
     output_bytes: int = 1 * 1024
     accum_bytes: int = 0
     config_bytes: int = 0
+    attn_scratch_bytes: int = 0
 
     def __post_init__(self):
         if self.groups < 1:
@@ -102,7 +104,12 @@ class DesignConfig:
             "output_bytes",
         ):
             self._assert_positive_multiple(name, 64)
-        for name in ("accum_bytes", "config_bytes", "compute_split_bytes"):
+        for name in (
+            "accum_bytes",
+            "config_bytes",
+            "compute_split_bytes",
+            "attn_scratch_bytes",
+        ):
             value = getattr(self, name)
             if value < 0 or value % 64:
                 raise ValueError(f"{name}={value} must be zero or a multiple of 64")
@@ -159,6 +166,7 @@ class ComputeContext(NamedTuple):
     output: Ring
     accum: Buffer | None
     config: Buffer | None
+    attn_scratch: Buffer | None = None
 
 
 def _make_pinned_streams(config: DesignConfig):
@@ -244,6 +252,13 @@ class Design:
             ]
             for g in range(self.config.groups)
         ]
+        self._ct_attn = [
+            [
+                _make_attn_scratch(f"g{g}_ct{c}", self._tiles[g].cts[c], config)
+                for c in range(self.config.computes_per_group)
+            ]
+            for g in range(self.config.groups)
+        ]
 
     def build(self, control_fn, control_args, compute_fn, compute_args) -> Module:
         """Build the fixed design with ``compute_fn`` shared by every group."""
@@ -299,31 +314,34 @@ class Design:
             # itself ignores them and uses the receive object.
             return _compute(args[0], _receive, *args[1 : 1 + _nargs])
 
-        workers = [
-            Worker(
-                partial(
-                    compute_body,
-                    _compute=compute_fn,
-                    _receive=self._ct_receives[g][c],
-                    _nargs=len(compute_args),
-                ),
-                [
-                    ComputeContext(
-                        input_bcast=rings.input_bcast,
-                        output=rings.output,
-                        accum=self._ct_accums[g][c],
-                        config=self._ct_configs[g][c],
-                    ),
-                    *compute_args,
-                    routing,
-                    *self._ct_receives[g][c].device_args(),
-                ],
-                tile=ct,
-                stack_size=8192,
-            )
-            for g in range(self.config.groups)
-            for c, (ct, rings) in enumerate(zip(self._tiles[g].cts, self._ct_rings[g]))
-        ]
+        workers = []
+        for g in range(self.config.groups):
+            for c, (ct, rings) in enumerate(zip(self._tiles[g].cts, self._ct_rings[g])):
+                attn = self._ct_attn[g][c]
+                workers.append(
+                    Worker(
+                        partial(
+                            compute_body,
+                            _compute=compute_fn,
+                            _receive=self._ct_receives[g][c],
+                            _nargs=len(compute_args),
+                        ),
+                        [
+                            ComputeContext(
+                                input_bcast=rings.input_bcast,
+                                output=rings.output,
+                                accum=self._ct_accums[g][c],
+                                config=self._ct_configs[g][c],
+                                attn_scratch=attn,
+                            ),
+                            *compute_args,
+                            routing,
+                            *self._ct_receives[g][c].device_args(),
+                        ],
+                        tile=ct,
+                        stack_size=8192,
+                    )
+                )
 
         # Cascade chains run east across groups, one chain per compute index.
         for g in range(self.config.groups - 1):
@@ -445,6 +463,18 @@ def _make_config(name: str, tile: Tile, config: DesignConfig) -> Buffer:
         type=np.ndarray[(config.config_bytes // 4,), np.dtype[np.int32]],
         tile=tile,
         name=name,
+    )
+
+
+def _make_attn_scratch(name: str, tile: Tile, config: DesignConfig):
+    if not config.attn_scratch_bytes:
+        return None
+    return Buffer(
+        type=np.ndarray[
+            (config.attn_scratch_bytes // 2,), np.dtype[bfloat16]
+        ],
+        tile=tile,
+        name=f"{name}_attn_scratch",
     )
 
 

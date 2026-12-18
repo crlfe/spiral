@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+from ml_dtypes import bfloat16
 from aie import iron
 from aie.dialects import arith
 from aie.dialects._arith_enum_gen import CmpIPredicate
@@ -52,6 +53,7 @@ from command import (  # noqa: E402
     assemble,
     patches,
     split_stream,
+    split_stream_attention,
     write_header,
 )
 from design import (  # noqa: E402
@@ -63,7 +65,7 @@ from design import (  # noqa: E402
 )
 
 MAX_WAVES = 16
-CONFIG_LEN = 48
+CONFIG_LEN = 64
 
 # Broadcast config object layout. The common fields occupy the first 16 words
 # in the same order as the per-compute config so next_config_copy can copy
@@ -134,6 +136,15 @@ CFG_ATTN_K_GAIN_BITS = 38
 CFG_ATTN_EPS_BITS = 39
 CFG_ATTN_FLAGS = 40
 CFG_ATTN_ROWS_PER_OBJ = 41
+CFG_ATTN_INV_DIM_BITS = 42
+CFG_WAVE_KIND = 43
+CFG_ATTN_GROUP = 44
+CFG_ATTN_COMPUTE = 45
+CFG_ATTN_HEAD = 46
+CFG_ATTN_CHAIN = 47
+CFG_ATTN_KEYS = 48
+CFG_ATTN_OBJECTS = 49
+CFG_ATTN_TAIL_ROWS = 50
 SRC_BATCH_ROWS = 88
 SRC_CHAINED_INPUT = 89
 SRC_OUTPUT_COL_TILES = 90
@@ -149,6 +160,11 @@ SRC_ATTN_K_GAIN_BITS = 102
 SRC_ATTN_EPS_BITS = 103
 SRC_ATTN_FLAGS = 104
 SRC_ATTN_ROWS_PER_OBJ = 105
+SRC_ATTN_INV_DIM_BITS = 106
+SRC_ATTN_KEYS = 107
+SRC_ATTN_OBJECTS = 108
+SRC_ATTN_TAIL_ROWS = 109
+SRC_WAVE_KIND = 93
 # Word 9 of the common block is free and copied verbatim by next_config_copy.
 # Runner patches it per submit from HostBuffers.position for attention waves.
 SRC_TOKEN_POSITION = 9
@@ -160,6 +176,24 @@ STORE_TILE_SOURCE = NPU_DIR / "store_tile.aie.cc"
 STORE_DISPATCH_SOURCE = NPU_DIR / "store_dispatch.aie.cc"
 STORE_GEGLU_SOURCE = NPU_DIR / "store_geglu_tile.aie.cc"
 STORE_SOFTCAP_SOURCE = NPU_DIR / "store_softcap_tile.aie.cc"
+HEAD_PREPROCESS_SOURCE = NPU_DIR / "head_preprocess.aie.cc"
+ATTENTION_STREAM_SOURCE = NPU_DIR / "attention_stream.aie.cc"
+ATTENTION_WRITE_SOURCE = NPU_DIR / "attention_write.aie.cc"
+ATTN_MAX_DIM = 512
+ATTN_HEADS = 8
+ATTN_RAW_ELEMS = (ATTN_HEADS + 2) * ATTN_MAX_DIM
+ATTN_ROPE_ELEMS = ATTN_MAX_DIM
+ATTN_Q_ELEMS = ATTN_HEADS * ATTN_MAX_DIM
+ATTN_KV_ELEMS = 2 * ATTN_MAX_DIM
+ATTN_RAW_OFF = 0
+ATTN_ROPE_OFF = ATTN_RAW_ELEMS
+ATTN_Q_OFF = ATTN_ROPE_OFF + ATTN_ROPE_ELEMS
+ATTN_KV_OFF = ATTN_Q_OFF + ATTN_Q_ELEMS
+ATTN_SCRATCH_ELEMS = ATTN_KV_OFF + ATTN_KV_ELEMS
+ATTN_RAW_OFF_WORDS = ATTN_RAW_OFF // 2
+ATTN_ROPE_OFF_WORDS = ATTN_ROPE_OFF // 2
+ATTN_Q_OFF_WORDS = ATTN_Q_OFF // 2
+ATTN_KV_OFF_WORDS = ATTN_KV_OFF // 2
 CACHE_WORDS = 8 * 1024 * 1024  # persistent host cache BO capacity (32 MiB)
 TILE_COMMON_HEADER = NPU_DIR / "tile_common.aie.h"
 Q4_0_HEADERS = (
@@ -228,6 +262,9 @@ JIT_FILES = tuple(
             TILE_DISPATCH_SOURCE,
             STORE_GEGLU_SOURCE,
             STORE_SOFTCAP_SOURCE,
+            HEAD_PREPROCESS_SOURCE,
+            ATTENTION_STREAM_SOURCE,
+            ATTENTION_WRITE_SOURCE,
             *STORE_TILE_HEADERS,
             *(
                 path
@@ -252,6 +289,8 @@ class Layout:
     input_value_budget: int
     output_tile_budget: int
     accum_tile_row_budget: int
+    attention_ready: bool = False
+    attn_scratch_bytes: int = 0
 
 
 def make_layout(
@@ -318,6 +357,18 @@ def make_layout(
         raise ValueError(
             "fallback max_col_tiles * batch_rows exceeds accumulator budget"
         )
+    bc_words = (input_value_budget * 2) // 4
+    out_words = (output_tile_budget * 32) // 4
+    attention_ready = (
+        groups == 8
+        and computes == 4
+        and bc_words == computes * out_words
+        and bc_words == 512
+        and out_words == 128
+    )
+    attn_scratch_bytes = (
+        ATTN_SCRATCH_ELEMS * 2 if attention_ready else 0
+    )
     config = DesignConfig(
         groups=groups,
         computes_per_group=computes,
@@ -325,6 +376,7 @@ def make_layout(
         output_bytes=output_tile_budget * 32,
         accum_bytes=RING_SLOTS * accum_tile_row_budget * 64,
         config_bytes=CONFIG_LEN * 4,
+        attn_scratch_bytes=attn_scratch_bytes,
     )
     return Layout(
         spec=spec,
@@ -337,6 +389,8 @@ def make_layout(
         input_value_budget=input_value_budget,
         output_tile_budget=output_tile_budget,
         accum_tile_row_budget=accum_tile_row_budget,
+        attention_ready=attention_ready,
+        attn_scratch_bytes=attn_scratch_bytes,
     )
 
 
@@ -439,6 +493,91 @@ def build(
         compile_flags=store_flags,
     )
 
+    attention_ready = layout.attention_ready
+    if attention_ready:
+        scratch_elems = layout.attn_scratch_bytes // 2
+        accum_elems = RING_SLOTS * accum_tile_row_budget * 16
+        scratch_ty = np.ndarray[(scratch_elems,), np.dtype[bfloat16]]
+        cfg_ty = np.ndarray[(CONFIG_LEN,), np.dtype[np.int32]]
+        state_ty = np.ndarray[(accum_elems,), np.dtype[np.float32]]
+        ring_ty = np.ndarray[(bc_w,), np.dtype[np.int32]]
+        out_ty = np.ndarray[(out_w,), np.dtype[np.int32]]
+        preprocess_kernel = iron.ExternalFunction(
+            "decode_head_preprocess",
+            arg_types=[
+                scratch_ty,
+                np.int32,
+                np.int32,
+                np.int32,
+                np.int32,
+                cfg_ty,
+            ],
+            include_dirs=[str(SRC_ROOT), str(NPU_DIR)],
+            source_file=str(HEAD_PREPROCESS_SOURCE),
+            compile_flags=[
+                "-DATTN_PROD_SCRATCH=1",
+                "-DATTN_CFG_HEAD_DIM=32",
+                "-DATTN_CFG_INV_DIM=42",
+                "-DATTN_CFG_Q_GAIN=37",
+                "-DATTN_CFG_K_GAIN=38",
+                "-DATTN_EPS=1.0e-6f",
+            ],
+        )
+        attention_kernel = iron.ExternalFunction(
+            "decode_stream_attention_state_op",
+            arg_types=[
+                scratch_ty,
+                np.int32,
+                ring_ty,
+                state_ty,
+                np.int32,
+                np.int32,
+                cfg_ty,
+            ],
+            include_dirs=[str(SRC_ROOT), str(NPU_DIR)],
+            source_file=str(ATTENTION_STREAM_SOURCE),
+            compile_flags=[
+                "-DATTN_PROD_SCRATCH=1",
+                "-DATTN_CFG_HEAD_DIM=32",
+                "-DATTN_CFG_SCALE=36",
+                "-DATTN_CFG_ROWS=41",
+            ],
+        )
+        attention_write_kernel = iron.ExternalFunction(
+            "decode_stream_attention_write",
+            arg_types=[state_ty, scratch_ty, np.int32, cfg_ty],
+            include_dirs=[str(SRC_ROOT), str(NPU_DIR)],
+            source_file=str(ATTENTION_WRITE_SOURCE),
+            compile_flags=[
+                "-DATTN_CFG_HEAD_DIM=32",
+            ],
+        )
+
+        def make_copy(name, src_type, dst_type):
+            return iron.ExternalFunction(
+                name,
+                arg_types=[src_type, dst_type, np.int32, np.int32, np.int32],
+                source_string=f"""
+#include <stdint.h>
+extern "C" void {name}(const void* src, void* dst, int32_t src_off,
+                       int32_t dst_off, int32_t words) {{
+  const uint32_t* s = reinterpret_cast<const uint32_t*>(src) + src_off;
+  uint32_t* d = reinterpret_cast<uint32_t*>(dst) + dst_off;
+  for (int32_t i = 0; i < words; ++i) d[i] = s[i];
+}}
+""",
+            )
+
+        copy_ring_to_scratch = make_copy(
+            "next_copy_ring_to_scratch", ring_ty, scratch_ty
+        )
+        copy_scratch_to_ring = make_copy(
+            "next_copy_scratch_to_ring", scratch_ty, out_ty
+        )
+    else:
+        preprocess_kernel = attention_kernel = attention_write_kernel = None
+        copy_ring_to_scratch = copy_scratch_to_ring = None
+
     config_kernel = iron.ExternalFunction(
         "next_config_copy",
         arg_types=[
@@ -451,6 +590,7 @@ def build(
 #include <stdint.h>
 extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
   const int32_t group = static_cast<int32_t>(aie::tile::current().id().col);
+  const int32_t row = static_cast<int32_t>(aie::tile::current().id().row);
   aie::store_v(dst, aie::load_v<16>(src));
   dst[{CFG_OBJECT_COUNT}] = src[{SRC_GROUP_OBJECT_COUNT} + group];
   dst[{CFG_OBJECT_PAIRS}] = src[{SRC_GROUP_OBJECT_PAIRS} + group];
@@ -478,17 +618,26 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
   dst[{CFG_ATTN_EPS_BITS}] = src[{SRC_ATTN_EPS_BITS}];
   dst[{CFG_ATTN_FLAGS}] = src[{SRC_ATTN_FLAGS}];
   dst[{CFG_ATTN_ROWS_PER_OBJ}] = src[{SRC_ATTN_ROWS_PER_OBJ}];
+  dst[{CFG_ATTN_INV_DIM_BITS}] = src[{SRC_ATTN_INV_DIM_BITS}];
+  dst[{CFG_WAVE_KIND}] = src[{SRC_WAVE_KIND}];
+  dst[{CFG_ATTN_GROUP}] = group;
+  dst[{CFG_ATTN_COMPUTE}] = row;
+  dst[{CFG_ATTN_HEAD}] = ((group >> 2) << 2) | row;
+  dst[{CFG_ATTN_CHAIN}] = group & 3;
+  dst[{CFG_ATTN_KEYS}] = src[{SRC_ATTN_KEYS}];
+  dst[{CFG_ATTN_OBJECTS}] = src[{SRC_ATTN_OBJECTS}];
+  dst[{CFG_ATTN_TAIL_ROWS}] = src[{SRC_ATTN_TAIL_ROWS}];
 }}
 """,
     )
 
-    def compute(ctx: ComputeContext, split_receive, config_copy,
-                store_kernel, kernel0, kernel1=None):
+    def emit_config_copy(ctx, config_copy):
         config_obj = ctx.input_bcast[0]
         config_obj.cons.acquire(1)
         config_copy(config_obj.buf, ctx.config)
         config_obj.prod.release(1)
 
+    def emit_matmul(ctx, split_receive, store_kernel, kernel0, kernel1):
         i32 = IntegerType.get_signless(32)
         zero_i32 = arith.constant(i32, 0)
         one_i32 = arith.constant(i32, 1)
@@ -672,6 +821,205 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                 )
                 out_slot.cons.release(1)
 
+    def emit_preprocess(ctx, preprocess_kernel, copy_ring_to_scratch,
+                        copy_scratch_to_ring):
+        i32 = IntegerType.get_signless(32)
+        zero = arith.constant(i32, 0)
+        one = arith.constant(i32, 1)
+        slots = ctx.input_bcast
+        raw_slot_order = [slots[1], slots[0], slots[1], slots[0], slots[1]]
+        for index, slot in enumerate(raw_slot_order):
+            slot.cons.acquire(1)
+            copy_ring_to_scratch(
+                slot.buf,
+                ctx.attn_scratch,
+                zero,
+                arith.constant(i32, ATTN_RAW_OFF_WORDS + index * bc_w),
+                arith.constant(i32, bc_w),
+            )
+            slot.prod.release(1)
+        rope_slot = slots[0]
+        rope_slot.cons.acquire(1)
+        copy_ring_to_scratch(
+            rope_slot.buf,
+            ctx.attn_scratch,
+            zero,
+            arith.constant(i32, ATTN_ROPE_OFF_WORDS),
+            arith.constant(i32, bc_w),
+        )
+        rope_slot.prod.release(1)
+        pad_slot = slots[1]
+        pad_slot.cons.acquire(1)
+        pad_slot.prod.release(1)
+
+        preprocess_kernel(
+            ctx.attn_scratch,
+            arith.constant(i32, ATTN_RAW_OFF),
+            arith.constant(i32, ATTN_ROPE_OFF),
+            arith.constant(i32, ATTN_Q_OFF),
+            arith.constant(i32, ATTN_KV_OFF),
+            ctx.config,
+        )
+        head = ctx.config[CFG_ATTN_HEAD]
+        head_dim = ctx.config[CFG_ATTN_HEAD_DIM]
+        head_words = arith.shrui(head_dim, one)
+        base_word = arith.addi(
+            arith.constant(i32, ATTN_Q_OFF_WORDS),
+            arith.muli(head, head_words),
+        )
+        for chunk in range(2):
+            out_slot = ctx.output[chunk]
+            out_slot.prod.acquire(1)
+            src_word = arith.addi(
+                base_word, arith.constant(i32, chunk * out_w))
+            copy_scratch_to_ring(
+                ctx.attn_scratch, out_slot.buf, src_word, zero,
+                arith.constant(i32, out_w),
+            )
+            out_slot.cons.release(1)
+
+        flags = ctx.config[CFG_ATTN_FLAGS]
+        with if_(arith.cmpi(CmpIPredicate.ne,
+                            arith.andi(flags, one), zero)):
+            compute_index = ctx.config[CFG_ATTN_COMPUTE]
+            kv_rel = arith.muli(compute_index, arith.constant(i32, out_w))
+            with if_(arith.cmpi(CmpIPredicate.slt, kv_rel, head_dim)):
+                kv_word = arith.addi(
+                    arith.constant(i32, ATTN_KV_OFF_WORDS), kv_rel)
+                out_slot = ctx.output[0]
+                out_slot.prod.acquire(1)
+                copy_scratch_to_ring(
+                    ctx.attn_scratch, out_slot.buf, kv_word, zero,
+                    arith.constant(i32, out_w),
+                )
+                out_slot.cons.release(1)
+
+    def emit_attention(ctx, attention_kernel, attention_write_kernel,
+                       copy_ring_to_scratch, copy_scratch_to_ring):
+        i32 = IntegerType.get_signless(32)
+        zero = arith.constant(i32, 0)
+        one = arith.constant(i32, 1)
+        two = arith.constant(i32, 2)
+        three = arith.constant(i32, 3)
+        four = arith.constant(i32, 4)
+        q_off = arith.constant(i32, ATTN_Q_OFF)
+        slots = ctx.input_bcast
+        compute_index = ctx.config[CFG_ATTN_COMPUTE]
+        slice_word = arith.muli(compute_index, arith.constant(i32, out_w))
+        for chunk in range(2):
+            slot = slots[1] if chunk == 0 else slots[0]
+            slot.cons.acquire(1)
+            copy_ring_to_scratch(
+                slot.buf,
+                ctx.attn_scratch,
+                slice_word,
+                arith.constant(
+                    i32, ATTN_Q_OFF_WORDS + chunk * out_w),
+                arith.constant(i32, out_w),
+            )
+            slot.prod.release(1)
+        attention_kernel(ctx.attn_scratch, q_off, slots[0].buf,
+                         ctx.accum, four, zero, ctx.config)
+        objects = ctx.config[CFG_ATTN_OBJECTS]
+        tail_rows = ctx.config[CFG_ATTN_TAIL_ROWS]
+        last_object = arith.subi(objects, one)
+        for obj in iron_range_(objects):
+            obj_i = arith.index_cast(i32, obj)
+            is_even = arith.cmpi(
+                CmpIPredicate.eq, arith.remui(obj_i, two), zero)
+            is_last = arith.cmpi(CmpIPredicate.eq, obj_i, last_object)
+            has_tail = arith.cmpi(CmpIPredicate.eq, tail_rows, one)
+            mode = arith.select(arith.andi(is_last, has_tail), three, zero)
+            with if_(is_even):
+                slot = slots[1]
+                slot.cons.acquire(1)
+                attention_kernel(ctx.attn_scratch, q_off, slot.buf,
+                                 ctx.accum, mode, zero, ctx.config)
+                slot.prod.release(1)
+            with if_(arith.cmpi(CmpIPredicate.ne,
+                                arith.remui(obj_i, two), zero)):
+                slot = slots[0]
+                slot.cons.acquire(1)
+                attention_kernel(ctx.attn_scratch, q_off, slot.buf,
+                                 ctx.accum, mode, zero, ctx.config)
+                slot.prod.release(1)
+        even_objects = arith.cmpi(
+            CmpIPredicate.eq, arith.andi(objects, one), zero)
+        with if_(even_objects):
+            pad_slot = slots[1]
+            pad_slot.cons.acquire(1)
+            pad_slot.prod.release(1)
+
+        chain = ctx.config[CFG_ATTN_CHAIN]
+        with if_(arith.cmpi(CmpIPredicate.eq, chain, zero)):
+            attention_kernel(ctx.attn_scratch, q_off, slots[0].buf,
+                             ctx.accum, one, zero, ctx.config)
+        with if_(arith.cmpi(CmpIPredicate.ne, chain, zero)):
+            attention_kernel(ctx.attn_scratch, q_off, slots[0].buf,
+                             ctx.accum, two, zero, ctx.config)
+            with if_(arith.cmpi(CmpIPredicate.ne, chain, three)):
+                attention_kernel(ctx.attn_scratch, q_off, slots[0].buf,
+                                 ctx.accum, one, zero, ctx.config)
+            with if_(arith.cmpi(CmpIPredicate.eq, chain, three)):
+                attention_write_kernel(ctx.accum, ctx.attn_scratch, q_off,
+                                       ctx.config)
+                for chunk in range(2):
+                    out_slot = ctx.output[chunk]
+                    out_slot.prod.acquire(1)
+                    copy_scratch_to_ring(
+                        ctx.attn_scratch,
+                        out_slot.buf,
+                        arith.constant(
+                            i32, ATTN_Q_OFF_WORDS + chunk * out_w),
+                        zero,
+                        arith.constant(i32, out_w),
+                    )
+                    out_slot.cons.release(1)
+
+    if attention_ready:
+        def compute(ctx: ComputeContext, split_receive, config_copy,
+                    store_kernel, kernel0, preprocess_kernel, attention_kernel,
+                    attention_write_kernel, copy_ring_to_scratch,
+                    copy_scratch_to_ring, kernel1=None):
+            emit_config_copy(ctx, config_copy)
+            i32 = IntegerType.get_signless(32)
+            one = arith.constant(i32, 1)
+            two = arith.constant(i32, 2)
+            three = arith.constant(i32, 3)
+            mode = ctx.config[CFG_WAVE_KIND]
+            with if_(arith.cmpi(CmpIPredicate.slt, mode, one)):
+                emit_matmul(ctx, split_receive, store_kernel, kernel0, kernel1)
+            with if_(arith.cmpi(CmpIPredicate.eq, mode, one)):
+                emit_preprocess(ctx, preprocess_kernel, copy_ring_to_scratch,
+                                copy_scratch_to_ring)
+            with if_(arith.cmpi(CmpIPredicate.eq, mode, two)):
+                emit_attention(ctx, attention_kernel, attention_write_kernel,
+                               copy_ring_to_scratch, copy_scratch_to_ring)
+            with if_(arith.cmpi(CmpIPredicate.eq, mode, three)):
+                pad_slot = ctx.input_bcast[1]
+                pad_slot.cons.acquire(1)
+                pad_slot.prod.release(1)
+
+        compute_args = [
+            config_kernel,
+            store_kernel,
+            kernels[0],
+            preprocess_kernel,
+            attention_kernel,
+            attention_write_kernel,
+            copy_ring_to_scratch,
+            copy_scratch_to_ring,
+        ]
+        if len(kernels) > 1:
+            compute_args.append(kernels[1])
+    else:
+        def compute(ctx: ComputeContext, split_receive, config_copy,
+                    store_kernel, kernel0, kernel1=None):
+            emit_config_copy(ctx, config_copy)
+            emit_matmul(ctx, split_receive, store_kernel, kernel0, kernel1)
+
+        compute_args = [config_kernel, store_kernel, *kernels]
+
     def control(ctx: ControlContext, buf, split, config, cache, position):
         def tap(total: int, offset: int, length: int) -> TensorAccessPattern:
             return TensorAccessPattern([total], offset, [length], [1])
@@ -737,6 +1085,94 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                 task,
             )
         task.finish()
+        if not broadcast_all:
+            attn_io_words = 2 * computes * out_w
+            pre_task = iron.TaskGroup()
+            for g in range(groups):
+                fill(
+                    ctx.groups[g].input_bcast,
+                    config,
+                    config_words,
+                    g * bc_w,
+                    bc_w,
+                    pre_task,
+                )
+                fill(
+                    ctx.groups[g].input_bcast,
+                    buf,
+                    buf_words,
+                    g * 6 * bc_w,
+                    6 * bc_w,
+                    pre_task,
+                )
+                drain(
+                    ctx.groups[g].output,
+                    buf,
+                    buf_words,
+                    g * output_chunks * out_stride,
+                    attn_io_words,
+                    pre_task,
+                )
+                drain(
+                    ctx.groups[g].output,
+                    cache,
+                    CACHE_WORDS,
+                    g * bc_w,
+                    bc_w,
+                    pre_task,
+                )
+                fill(
+                    ctx.groups[g].input_bcast,
+                    buf,
+                    buf_words,
+                    0,
+                    bc_w,
+                    pre_task,
+                )
+            pre_task.finish()
+            att_task = iron.TaskGroup()
+            for g in range(groups):
+                fill(
+                    ctx.groups[g].input_bcast,
+                    config,
+                    config_words,
+                    g * bc_w,
+                    bc_w,
+                    att_task,
+                )
+                fill(
+                    ctx.groups[g].input_bcast,
+                    buf,
+                    buf_words,
+                    g * 6 * bc_w,
+                    attn_io_words,
+                    att_task,
+                )
+                fill(
+                    ctx.groups[g].input_bcast,
+                    cache,
+                    CACHE_WORDS,
+                    g * bc_w,
+                    bc_w,
+                    att_task,
+                )
+                fill(
+                    ctx.groups[g].input_bcast,
+                    cache,
+                    CACHE_WORDS,
+                    g * bc_w,
+                    bc_w,
+                    att_task,
+                )
+                drain(
+                    ctx.groups[g].output,
+                    buf,
+                    buf_words,
+                    g * output_chunks * out_stride,
+                    attn_io_words,
+                    att_task,
+                )
+            att_task.finish()
         split_task.finish()
 
     return design.build(
@@ -749,7 +1185,7 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
             np.int32,
         ],
         compute,
-        [config_kernel, store_kernel, *kernels],
+        compute_args,
     )
 
 
@@ -822,19 +1258,44 @@ def emit(
     xclbin, _ = spec_obj.compile()
     words = train_tile.instructions(**compile_args)
 
-    gh, gp, gw, ge = split_stream(words)
-    prelude_entries = patches(gp, "prelude")
     if broadcast_all:
+        gh, gp, gw, ge = split_stream(words)
+        prelude_entries = patches(gp, "prelude")
         group_entries = patches(gw, "broadcast_all")
+        preprocess_entries = None
+        attention_entries = None
+        gpre = []
+        gatt = []
+        one = assemble(gh, [gp, gw, ge], [len(gp), len(gw), len(ge)])
+        chunks = (
+            ("prelude", gp),
+            ("group", gw),
+            ("preprocess", gpre),
+            ("attention", gatt),
+            ("epilogue", ge),
+        )
     else:
+        gh, gp, gw, gpre, gatt, ge = split_stream_attention(words, groups)
+        prelude_entries = patches(gp, "prelude")
         group_entries = patches(gw, "group", ("config", "input", "out"))
-
-    one = assemble(gh, [gp, gw, ge], [len(gp), len(gw), len(ge)])
+        preprocess_entries = patches(gpre, "preprocess")
+        attention_entries = patches(gatt, "attention")
+        one = assemble(
+            gh,
+            [gp, gw, gpre, gatt, ge],
+            [len(gp), len(gw), len(gpre), len(gatt), len(ge)],
+        )
+        chunks = (
+            ("prelude", gp),
+            ("group", gw),
+            ("preprocess", gpre),
+            ("attention", gatt),
+            ("epilogue", ge),
+        )
     if not np.array_equal(one, words):
         raise RuntimeError("train rebuild is not exact")
 
     out.mkdir(parents=True, exist_ok=True)
-    chunks = (("prelude", gp), ("group", gw), ("epilogue", ge))
     table = {
         "layout": {
             "groups": groups,
@@ -876,6 +1337,8 @@ def emit(
         "chunks": {
             "prelude": {"ops": len(gp)},
             "group": {"ops": len(gw)},
+            "preprocess": {"ops": len(gpre)},
+            "attention": {"ops": len(gatt)},
             "all": {"ops": 0},
             "epilogue": {"ops": len(ge)},
         },
@@ -888,6 +1351,8 @@ def emit(
         prelude_entries,
         group_entries,
         [],
+        preprocess_entries,
+        attention_entries,
     )
     (out / "xclbin.txt").write_text(str(xclbin) + "\n")
     print(f"wrote {out / 'train_template.h'}")

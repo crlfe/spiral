@@ -18,6 +18,11 @@ inline constexpr int kSrcAttnKNormGainBits = 102;
 inline constexpr int kSrcAttnEpsBits = 103;
 inline constexpr int kSrcAttnFlags = 104;
 inline constexpr int kSrcAttnRowsPerObj = 105;
+inline constexpr int kSrcAttnInvDimBits = 106;
+inline constexpr int kSrcAttnKeys = 107;
+inline constexpr int kSrcAttnObjects = 108;
+inline constexpr int kSrcAttnTailRows = 109;
+inline constexpr int kSrcWaveKind = 93;
 
 inline constexpr uint32_t kAttnFlagHasKvWrite = 1u << 0;
 inline constexpr uint32_t kAttnFlagDense = 1u << 1;

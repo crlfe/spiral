@@ -21,6 +21,8 @@
 #include <vector>
 
 #include "next/q4_0_nmajor.h"
+#include "next/host/attention_config.h"
+#include "next/host/cache_layout.h"
 #include "quants/q6_k/repack.h"
 #include "train_template.h"
 
@@ -76,6 +78,95 @@ const Group& group_at(const Wave& wave, int g) {
     throw std::runtime_error("group index outside wave");
   }
   return wave.groups[g];
+}
+
+uint32_t config_word(const HostBuffers& buffers, const Group& group,
+                     int word) {
+  if (buffers.configs == nullptr) {
+    throw std::runtime_error("attention wave needs config source data");
+  }
+  if ((group.config.offset & 3u) != 0 ||
+      static_cast<size_t>(word + 1) * 4 > group.config.bytes ||
+      group.config.offset + static_cast<size_t>(word + 1) * 4 >
+          buffers.configs_bytes) {
+    throw std::runtime_error("config span is too small for attention fields");
+  }
+  const auto* words = reinterpret_cast<const uint32_t*>(
+      static_cast<const uint8_t*>(buffers.configs) + group.config.offset);
+  return words[word];
+}
+
+int32_t config_i32(const HostBuffers& buffers, const Group& group,
+                   int word) {
+  return static_cast<int32_t>(config_word(buffers, group, word));
+}
+
+struct AttnGroupInfo {
+  CacheLayerGeometry geom;
+  int32_t cache_base = 0;
+  uint32_t flags = 0;
+  int32_t rows_per_object = 1;
+};
+
+AttnGroupInfo read_attn_info(const HostBuffers& buffers, const Group& group) {
+  using namespace spiral::next;
+  AttnGroupInfo info;
+  info.geom.head_dim = config_i32(buffers, group, kSrcAttnHeadDim);
+  info.geom.window = config_i32(buffers, group, kSrcAttnWindow);
+  info.geom.max_keys = config_i32(buffers, group, kSrcAttnMaxKeys);
+  info.cache_base = config_i32(buffers, group, kSrcAttnCacheBase);
+  info.flags = config_word(buffers, group, kSrcAttnFlags);
+  info.rows_per_object = config_i32(buffers, group, kSrcAttnRowsPerObj);
+  if (info.rows_per_object <= 0) info.rows_per_object = 1;
+  return info;
+}
+
+struct CacheTransfer {
+  size_t offset_words = 0;
+  size_t length_words = 0;
+};
+
+CacheTransfer cache_attention_fill(const HostBuffers& buffers,
+                                   const Group& group, int partition,
+                                   int slot_words, bool pad) {
+  using namespace spiral::next;
+  const AttnGroupInfo info = read_attn_info(buffers, group);
+  const int valid = cache_valid_keys(buffers.position, info.geom);
+  const int keys = cache_partition_keys(valid, partition, 4);
+  const int objects =
+      (keys + info.rows_per_object - 1) / info.rows_per_object;
+  const int object_words = info.geom.head_dim * info.rows_per_object;
+  if (object_words != slot_words) {
+    throw std::runtime_error(
+        "attention cache object does not match broadcast ring slot");
+  }
+  CacheTransfer out;
+  const bool need_pad = (objects % 2) == 0;
+  if (pad) {
+    if (!need_pad) return out;
+    out.offset_words =
+        cache_partition_base_words(info.cache_base, partition, info.geom, 4);
+    out.length_words = static_cast<size_t>(object_words);
+    return out;
+  }
+  out.offset_words =
+      cache_partition_base_words(info.cache_base, partition, info.geom, 4);
+  out.length_words = static_cast<size_t>(objects) * object_words;
+  return out;
+}
+
+CacheTransfer cache_preprocess_append(const HostBuffers& buffers,
+                                      const Group& group) {
+  using namespace spiral::next;
+  const AttnGroupInfo info = read_attn_info(buffers, group);
+  CacheTransfer out;
+  if ((info.flags & kAttnFlagHasKvWrite) == 0) return out;
+  const int slot = cache_slot(buffers.position, info.geom);
+  out.offset_words =
+      cache_row_offset_words(info.cache_base, slot, info.geom, 4);
+  out.length_words =
+      static_cast<size_t>(cache_row_words(info.geom.head_dim));
+  return out;
 }
 
 }  // namespace
@@ -168,7 +259,8 @@ struct Runner::Impl {
 
   BufferSlot& slot(size_t index) { return *slots[index]; }
 
-  std::vector<uint32_t> build_command(const Train& train) const {
+  std::vector<uint32_t> build_command(const Train& train,
+                                      const HostBuffers& buffers) const {
     using namespace spiral::next::cmd;
     if (train.waves.empty()) throw std::runtime_error("train has no waves");
     if (train.weights.size() != kGroups) {
@@ -185,15 +277,35 @@ struct Runner::Impl {
       patch_word(words, 4 + patch.offset_word, span.offset);
     }
 
+    uint32_t op_count = kPreludeOps;
     for (const Wave& wave : train.waves) {
-      if (wave.kind != WaveKind::matmul) {
-        throw std::runtime_error(
-            "wave kind has no command chunk template yet");
-      }
       const size_t chunk_offset = words.size();
-      words.insert(words.end(), kGroup, kGroup + sizeof(kGroup) / 4);
-      for (const Patch& patch : kGroupPatches) {
+      const Patch* patches = kGroupPatches;
+      size_t patch_count = sizeof(kGroupPatches) / sizeof(kGroupPatches[0]);
+      if (wave.kind == WaveKind::matmul) {
+        words.insert(words.end(), kGroup, kGroup + sizeof(kGroup) / 4);
+        op_count += kGroupOps;
+      } else if (wave.kind == WaveKind::preprocess) {
+        words.insert(words.end(), kPreprocess,
+                     kPreprocess + sizeof(kPreprocess) / 4);
+        patches = kPreprocessPatches;
+        patch_count =
+            sizeof(kPreprocessPatches) / sizeof(kPreprocessPatches[0]);
+        op_count += kPreprocessOps;
+      } else if (wave.kind == WaveKind::attention) {
+        words.insert(words.end(), kAttention,
+                     kAttention + sizeof(kAttention) / 4);
+        patches = kAttentionPatches;
+        patch_count =
+            sizeof(kAttentionPatches) / sizeof(kAttentionPatches[0]);
+        op_count += kAttentionOps;
+      } else {
+        throw std::runtime_error("unknown wave kind");
+      }
+      for (size_t pi = 0; pi < patch_count; ++pi) {
+        const Patch& patch = patches[pi];
         const Group& group = group_at(wave, patch.group);
+        Span dynamic_span;
         const Span* span = nullptr;
         if (patch.kind == kConfig) {
           span = &group.config;
@@ -205,18 +317,39 @@ struct Runner::Impl {
           span = &group_at(wave, 0).input;
         } else if (patch.kind == kOut) {
           span = &group.output;
+        } else if (patch.kind == kCacheOutput) {
+          const CacheTransfer tr = cache_preprocess_append(buffers, group);
+          dynamic_span.offset = tr.offset_words * 4;
+          dynamic_span.bytes = tr.length_words * 4;
+          span = &dynamic_span;
+        } else if (patch.kind == kCacheInput) {
+          const int partition = patch.group % 4;
+          const CacheTransfer tr = cache_attention_fill(
+              buffers, group, partition, kBcW, false);
+          dynamic_span.offset = tr.offset_words * 4;
+          dynamic_span.bytes = tr.length_words * 4;
+          span = &dynamic_span;
+        } else if (patch.kind == kCachePad) {
+          const int partition = patch.group % 4;
+          const CacheTransfer tr = cache_attention_fill(
+              buffers, group, partition, kBcW, true);
+          dynamic_span.offset = tr.offset_words * 4;
+          dynamic_span.bytes = tr.length_words * 4;
+          span = &dynamic_span;
+        } else if (patch.kind == kPad) {
+          continue;
         } else {
           continue;
         }
-        check_bytes_for_bd(*span, "group span");
+        if (span->bytes != 0) check_bytes_for_bd(*span, "group span");
         patch_word(words, chunk_offset + patch.length_word, span->bytes / 4);
         patch_word(words, chunk_offset + patch.offset_word, span->offset);
       }
     }
 
     words.insert(words.end(), kEpilogue, kEpilogue + sizeof(kEpilogue) / 4);
-    words[2] = static_cast<uint32_t>(
-        kPreludeOps + train.waves.size() * kGroupOps + kEpilogueOps);
+    op_count += kEpilogueOps;
+    words[2] = op_count;
     words[3] = static_cast<uint32_t>(4 * words.size());
     return words;
   }
@@ -572,7 +705,7 @@ TrainTicket Runner::submit(const Train& train, const TrainWeights& weights,
   auto ticket_impl = std::make_unique<TrainTicket::Impl>();
   ticket_impl->start = Clock::now();
 
-  std::vector<uint32_t> command = impl_->build_command(train);
+  std::vector<uint32_t> command = impl_->build_command(train, buffers);
   ticket_impl->timings.build_us = elapsed_us(ticket_impl->start);
 
   size_t io_end = 0;
@@ -649,6 +782,31 @@ TrainTicket Runner::submit(const Train& train, const TrainWeights& weights,
         }
         cfg_words[group.config.offset / 4 + 9] =
             static_cast<uint32_t>(buffers.position);
+      }
+      if (wave.kind == WaveKind::attention) {
+        for (size_t g = 0; g < wave.groups.size(); ++g) {
+          const Group& group = wave.groups[g];
+          if (group.config.bytes < 110 * 4 ||
+              group.config.offset + 110 * 4 > config_end ||
+              (group.config.offset & 3u) != 0) {
+            throw std::runtime_error("attention config span is too small");
+          }
+          const AttnGroupInfo info = read_attn_info(buffers, group);
+          const int valid = cache_valid_keys(buffers.position, info.geom);
+          const int partition = static_cast<int>(g % 4);
+          const int keys = cache_partition_keys(valid, partition, 4);
+          const int objects =
+              (keys + info.rows_per_object - 1) / info.rows_per_object;
+          const int tail_rows =
+              keys == 0 ? 0
+                        : (keys % info.rows_per_object == 0
+                               ? info.rows_per_object
+                               : keys % info.rows_per_object);
+          uint32_t* words = cfg_words + group.config.offset / 4;
+          words[kSrcAttnKeys] = static_cast<uint32_t>(keys);
+          words[kSrcAttnObjects] = static_cast<uint32_t>(objects);
+          words[kSrcAttnTailRows] = static_cast<uint32_t>(tail_rows);
+        }
       }
     }
   }

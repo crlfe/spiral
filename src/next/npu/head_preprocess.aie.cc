@@ -1,8 +1,21 @@
 #include <stdint.h>
 #include <aie_api/aie.hpp>
+#include "scalar_f32.aie.h"
 
 #ifndef ATTN_EPS
 #define ATTN_EPS 1.0e-6f
+#endif
+#ifndef ATTN_CFG_HEAD_DIM
+#define ATTN_CFG_HEAD_DIM 0
+#endif
+#ifndef ATTN_CFG_INV_DIM
+#define ATTN_CFG_INV_DIM 1
+#endif
+#ifndef ATTN_CFG_Q_GAIN
+#define ATTN_CFG_Q_GAIN 2
+#endif
+#ifndef ATTN_CFG_K_GAIN
+#define ATTN_CFG_K_GAIN 3
 #endif
 
 namespace {
@@ -61,28 +74,21 @@ static inline void norm_copy(const bfloat16* src, float scale,
     aie::store_v(dst + d, y);
   }
 }
-}  // namespace
 
-// cfg: [head_dim, float_bits(inv_dim), float_bits(q_gain),
-//       float_bits(k_gain)]
-extern "C" void decode_head_preprocess(const bfloat16* raw_qkv,
-                                       const bfloat16* rope_cs,
-                                       bfloat16* q_out,
-                                       bfloat16* kv_out,
-                                       const int32_t* cfg) {
+static inline void preprocess_rows(const bfloat16* raw_qkv,
+                                   const bfloat16* rope_cs,
+                                   bfloat16* q_out, bfloat16* kv_out,
+                                   int head_dim, float inv_dim,
+                                   float q_gain, float k_gain) {
   const auto prev_rounding = aie::swap_rounding(aie::rounding_mode::conv_even);
-  const int head_dim = cfg[0];
   const int half = head_dim >> 1;
-  const float inv_dim = bits_to_float(cfg[1]);
-  const float q_gain = bits_to_float(cfg[2]);
-  const float k_gain = bits_to_float(cfg[3]);
   constexpr int kRows = 10;  // 8 Q heads, shared K, shared V
   #pragma unroll 1
   for (int h = 0; h < kRows; ++h) {
     const bfloat16* src = raw_qkv + h * head_dim;
     const float gain = h < 8 ? q_gain : (h == 8 ? k_gain : 1.0f);
-    const float mean = sum_sq_bf16(src, head_dim) * inv_dim;
-    const float scale = aie::invsqrt(mean + ATTN_EPS) * gain;
+    const float mean = next_smul(sum_sq_bf16(src, head_dim), inv_dim);
+    const float scale = next_smul(aie::invsqrt(mean + ATTN_EPS), gain);
     if (h == 9) {
       norm_copy(src, scale, head_dim, kv_out + head_dim);
     } else {
@@ -92,3 +98,31 @@ extern "C" void decode_head_preprocess(const bfloat16* raw_qkv,
   }
   aie::set_rounding(prev_rounding);
 }
+}  // namespace
+
+#ifdef ATTN_PROD_SCRATCH
+extern "C" void decode_head_preprocess(bfloat16* scratch, int32_t raw_off,
+                                       int32_t rope_off, int32_t q_off,
+                                       int32_t kv_off, const int32_t* cfg) {
+  const int head_dim = cfg[ATTN_CFG_HEAD_DIM];
+  preprocess_rows(scratch + raw_off, scratch + rope_off, scratch + q_off,
+                  scratch + kv_off, head_dim,
+                  bits_to_float(cfg[ATTN_CFG_INV_DIM]),
+                  bits_to_float(cfg[ATTN_CFG_Q_GAIN]),
+                  bits_to_float(cfg[ATTN_CFG_K_GAIN]));
+}
+#else
+// cfg: [head_dim, float_bits(inv_dim), float_bits(q_gain),
+//       float_bits(k_gain)]
+extern "C" void decode_head_preprocess(const bfloat16* raw_qkv,
+                                       const bfloat16* rope_cs,
+                                       bfloat16* q_out,
+                                       bfloat16* kv_out,
+                                       const int32_t* cfg) {
+  const int head_dim = cfg[ATTN_CFG_HEAD_DIM];
+  preprocess_rows(raw_qkv, rope_cs, q_out, kv_out, head_dim,
+                  bits_to_float(cfg[ATTN_CFG_INV_DIM]),
+                  bits_to_float(cfg[ATTN_CFG_Q_GAIN]),
+                  bits_to_float(cfg[ATTN_CFG_K_GAIN]));
+}
+#endif
