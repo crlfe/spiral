@@ -631,6 +631,23 @@ TrainTicket Runner::submit(const Train& train, const TrainWeights& weights,
   std::memset(slot.config->map<void*>(), 0, config_end);
   std::memcpy(slot.config->map<void*>(), buffers.configs,
               std::min(buffers.configs_bytes, config_end));
+  // Patch the token position into every group's common config block after
+  // the static plan is copied; next_config_copy selects it per compute tile.
+  // Source word 9 is reserved for SRC_TOKEN_POSITION.
+  {
+    auto* cfg_words = slot.config->map<uint32_t*>();
+    for (const Wave& wave : train.waves) {
+      for (const Group& group : wave.groups) {
+        if (group.config.bytes < 40 ||
+            group.config.offset + 40 > config_end ||
+            (group.config.offset & 3u) != 0) {
+          continue;
+        }
+        cfg_words[group.config.offset / 4 + 9] =
+            static_cast<uint32_t>(buffers.position);
+      }
+    }
+  }
   slot.config->sync(XCL_BO_SYNC_BO_TO_DEVICE);
 
   std::memcpy(slot.insts->map<void*>(), command.data(), command.size() * 4);

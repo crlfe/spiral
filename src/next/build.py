@@ -105,6 +105,7 @@ CFG_BLOCK_PAIRS = 8
 CFG_LAST_BLOCK_K = 10
 CFG_LAST_K_TOTAL = 11
 CFG_OBJECT_COUNT = 16
+CFG_TOKEN_POSITION = 9
 CFG_OBJECT_PAIRS = 17
 CFG_OBJECT_ODD = 18
 CFG_TAIL_OBJECT_FIRST = 19
@@ -128,6 +129,9 @@ SRC_CHAINED_INPUT = 89
 SRC_OUTPUT_COL_TILES = 90
 SRC_WAVE_ROWS = 91
 SRC_MAX_COL_TILES = 92
+# Word 9 of the common block is free and copied verbatim by next_config_copy.
+# Runner patches it per submit from HostBuffers.position for attention waves.
+SRC_TOKEN_POSITION = 9
 
 Q4_0_TILE_SOURCE = NPU_DIR / "q4_0_tile.aie.cc"
 TILE_DISPATCH_SOURCE = NPU_DIR / "tile_dispatch.aie.cc"
