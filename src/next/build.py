@@ -638,7 +638,7 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                 )
                 out_slot.cons.release(1)
 
-    def control(ctx: ControlContext, buf, split, config, cache):
+    def control(ctx: ControlContext, buf, split, config, cache, position):
         def tap(total: int, offset: int, length: int) -> TensorAccessPattern:
             return TensorAccessPattern([total], offset, [length], [1])
 
@@ -712,6 +712,7 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
             np.ndarray[(split_words,), np.dtype[np.int32]],
             np.ndarray[(config_words,), np.dtype[np.int32]],
             np.ndarray[(CACHE_WORDS,), np.dtype[np.int32]],
+            np.int32,
         ],
         compute,
         [config_kernel, store_kernel, *kernels],

@@ -30,6 +30,8 @@ struct HostBuffers {
   size_t configs_bytes = 0;
   void* io = nullptr;
   size_t io_bytes = 0;
+  // Current decode token position for attention cache/ring/valid-count logic.
+  int32_t position = 0;
 };
 
 // Prepared train weights: per-group weight spans, already repacked from the

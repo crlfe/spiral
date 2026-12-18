@@ -646,6 +646,7 @@ TrainTicket Runner::submit(const Train& train, const TrainWeights& weights,
   run->set_arg(4, *weights.impl_->bo);
   run->set_arg(5, *slot.config);
   run->set_arg(6, *impl_->cache);
+  run->set_arg(7, buffers.position);
   run->start();
   ticket_impl->timings.start_us = elapsed_us(start);
   ticket_impl->run = std::move(run);
