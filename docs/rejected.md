@@ -175,6 +175,20 @@ in the commit.
 
 ## llama.cpp backend
 
+- **Two-tile GEGLU chunks for hidden-6144 FFN.** The chained down wave
+  indexes wave-0 output slots as `output_col_tiles / 4`, so one slot must
+  produce at least 64 hidden values (four 16-column output tiles). Dropping
+  `output_col_tiles` to 2 breaks the chain (smoke relative error 1.79). Keep
+  FFN `output_col_tiles` a multiple of 4.
+- **Offloading the 35 small output projections to CPU.** Selectively moving
+  singleton Q4_0 `K > N >= 1024` matmuls to the CPU fallback regressed
+  single-stream `tg64` from 22.36/22.36 to 20.64/20.32 t/s: the CPU Q4 cost
+  and serialization outweigh the saved NPU entry launches.
+- **Six-tile GEGLU chunks with a Q4_0 chained-block reader.** Supporting
+  non-multiple-of-4 FFN output slots needs a second Q4 input path; keeping the
+  normal kernel unchanged required a separate `q4_0_tile_chain6` kernel that
+  added ~3.4 KB of `.text` (10432 -> 13840 B). The hidden-6144 layers gained
+  only ~4% (~0.3 ms/token overall), so the program-memory cost is not worth it.
 - **Fusing one-token RMSNorm+gain into the `src/next` Q4_0 tile.** Packing
   gain beside the activation halves `wave_rows` and makes every compute tile
   repeat the gain multiply and square sum; with 70 sites skipped it was 2-3%
