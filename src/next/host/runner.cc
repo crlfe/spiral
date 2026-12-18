@@ -186,6 +186,10 @@ struct Runner::Impl {
     }
 
     for (const Wave& wave : train.waves) {
+      if (wave.kind != WaveKind::matmul) {
+        throw std::runtime_error(
+            "wave kind has no command chunk template yet");
+      }
       const size_t chunk_offset = words.size();
       words.insert(words.end(), kGroup, kGroup + sizeof(kGroup) / 4);
       for (const Patch& patch : kGroupPatches) {

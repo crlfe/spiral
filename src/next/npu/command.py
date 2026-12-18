@@ -21,6 +21,8 @@ PATCH_KINDS = (
     ("input", "kInput"),
     ("all_config", "kAllConfig"),
     ("all_input", "kAllInput"),
+    ("cache_input", "kCacheInput"),
+    ("cache_output", "kCacheOutput"),
 )
 KINDS = {name: index for index, (name, _) in enumerate(PATCH_KINDS)}
 
