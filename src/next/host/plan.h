@@ -57,9 +57,19 @@ struct Group {
   Span output;                  // in the combined broadcast/output buffer
 };
 
+// Command stream pattern used for one wave. Matmul waves consume the existing
+// group weight/activation streams; attention waves will select dedicated
+// preprocess and cache-stream chunks in the fixed template.
+enum class WaveKind : uint8_t {
+  matmul = 0,
+  preprocess = 1,
+  attention = 2,
+};
+
 // One scheduling frontier. The vector is indexed by physical group, so its
 // position is the group index; inactive groups have empty spans.
 struct Wave {
+  WaveKind kind = WaveKind::matmul;
   std::vector<Group> groups;
 };
 
