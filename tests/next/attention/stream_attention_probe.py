@@ -21,7 +21,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 import cache_recurrence_probe as rec  # noqa: E402
 
-OPS_SOURCE = HERE / "stream_attention_ops.aie.cc"
+OPS_SOURCE = HERE.parents[2] / "src" / "next" / "npu" / "attention_stream.aie.cc"
 WRITE_SOURCE = HERE / "decode_attention_probe.aie.cc"
 HEADS = rec.HEADS
 TILE_KEYS = rec.TILE_KEYS

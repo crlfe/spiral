@@ -21,7 +21,7 @@ if str(HERE) not in sys.path:
 
 import cache_recurrence_probe as rec  # noqa: E402
 
-PRE_SOURCE = HERE / "head_preprocess_ops.aie.cc"
+PRE_SOURCE = HERE.parents[2] / "src" / "next" / "npu" / "head_preprocess.aie.cc"
 HEADS = rec.HEADS
 MAX_DIM = 512
 

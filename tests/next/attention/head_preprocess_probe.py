@@ -14,7 +14,7 @@ from aie.iron.device import NPU2, AIETileType, Tile
 from ml_dtypes import bfloat16
 
 HERE = Path(__file__).resolve().parent
-SOURCE = HERE / "head_preprocess_ops.aie.cc"
+SOURCE = HERE.parents[2] / "src" / "next" / "npu" / "head_preprocess.aie.cc"
 HEADS = 8
 MAX_DIM = 512
 
