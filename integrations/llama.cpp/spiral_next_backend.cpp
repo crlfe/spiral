@@ -865,17 +865,24 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
           }
           factors = static_cast<const float*>(rope->src[2]->data);
         }
-        const size_t rope_bytes =
-            static_cast<size_t>(ai.head_dim) * sizeof(uint16_t);
-        if (ai.rope_offset_bytes + rope_bytes > chunk.io.size()) {
-          return false;
-        }
+        if (ai.head_dim <= 0 || ai.head_dim > 512) return false;
+        uint16_t rope_table[512];
         spiral::next::fill_rope_table_bf16(
             static_cast<float>(attention_position), freq_base, ai.head_dim,
-            factors,
-            reinterpret_cast<uint16_t*>(
-                chunk.io.data() + ai.rope_offset_bytes),
-            freq_scale);
+            factors, rope_table, freq_scale);
+        const size_t slot_stride_bytes =
+            static_cast<size_t>(spiral::next::cmd::kOutW) * 4;
+        const size_t valid_words =
+            static_cast<size_t>(spiral::next::cmd::kOutW) / 2;
+        const size_t rope_words = static_cast<size_t>(ai.head_dim) / 2;
+        for (size_t w = 0; w < rope_words; ++w) {
+          const size_t slot = w / valid_words;
+          const size_t in_slot = w % valid_words;
+          const size_t off =
+              ai.rope_offset_bytes + slot * slot_stride_bytes + in_slot * 4;
+          if (off + 4 > chunk.io.size()) return false;
+          std::memcpy(chunk.io.data() + off, rope_table + 2 * w, 4);
+        }
         const size_t gain_bytes =
             static_cast<size_t>(ai.head_dim) * 2 * 2;
         if (ai.gains_offset_bytes + gain_bytes > chunk.io.size()) {

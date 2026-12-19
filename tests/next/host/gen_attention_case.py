@@ -15,8 +15,11 @@ GROUPS = 8
 COMPUTES = 4
 OUT_W = 128
 Q_OBJ_WORDS = 2 * COMPUTES * OUT_W
-PREPROC_PAYLOAD_WORDS = 6 * BC_W  # 5 raw slots + 1 rope slot
-Q_SCRATCH0_WORD = PREPROC_PAYLOAD_WORDS
+SLAB_WORDS = 2 * COMPUTES * OUT_W  # one group output slab: 8 slots x 128 words
+SLAB_COUNT = 6
+SLAB_REGION_WORDS = SLAB_COUNT * SLAB_WORDS
+SLAB_STREAM_WORDS = SLAB_COUNT * 8 * (OUT_W // 2)
+Q_SCRATCH0_WORD = SLAB_REGION_WORDS
 Q_SCRATCH1_WORD = Q_SCRATCH0_WORD + Q_OBJ_WORDS
 OUT0_WORD = Q_SCRATCH1_WORD + Q_OBJ_WORDS
 OUT1_WORD = OUT0_WORD + Q_OBJ_WORDS
@@ -162,15 +165,31 @@ def main() -> int:
     w /= w.sum(axis=1, keepdims=True)
     expected_out = (w @ vf).astype(np.float32)
 
-    # IO layout.
+    # IO layout: six slabs. Each slab has 8 output slots of 128 words; the
+    # preprocess tap gathers the first 64 words of every slot into a dense
+    # stream, so raw payload words go to the valid prefix of each slot.
     io_words = np.zeros(IO_WORDS, dtype=np.uint32)
-    io_bf = io_words.view(np.uint16)
-    # Raw payload: 5 slots (10*MAX_DIM bf16 capacity = 5120 bf16) then rope.
-    raw_off = 0
-    io_bf[raw_off : raw_off + raw_bits.size] = raw_bits
-    rope_off = 5 * BC_W * 2  # 5120 bf16
-    io_bf[rope_off : rope_off + D] = cs_bits
+    stream_bytes = np.zeros(SLAB_STREAM_WORDS * 4, dtype=np.uint8)
+    raw_nbytes = raw_bits.size * 2
+    raw_u8 = raw_bits.tobytes()
+    stream_bytes[:raw_nbytes] = np.frombuffer(raw_u8, dtype=np.uint8)
+    rope_word_off = 5 * 8 * (OUT_W // 2) * 4
+    cs_u8 = cs_bits.tobytes()
+    stream_bytes[rope_word_off : rope_word_off + cs_bits.size * 2] = (
+        np.frombuffer(cs_u8, dtype=np.uint8)
+    )
+    stream_words = stream_bytes.view(np.uint32)
+    valid_words = OUT_W // 2
+    slab_stream_words = 8 * valid_words
+    for wi in range(SLAB_STREAM_WORDS):
+        slab = wi // slab_stream_words
+        in_slab = wi % slab_stream_words
+        out_slot = in_slab // valid_words
+        word = in_slab % valid_words
+        dst_word = slab * SLAB_WORDS + out_slot * OUT_W + word
+        io_words[dst_word] = stream_words[wi]
     gain_off = GAINS_WORD * 2
+    io_bf = io_words.view(np.uint16)
     q_gain_bits = np.full(D, bf16_round([q_gain])[0], dtype=np.uint16)
     k_gain_bits = np.full(D, bf16_round([k_gain])[0], dtype=np.uint16)
     io_bf[gain_off : gain_off + D] = q_gain_bits

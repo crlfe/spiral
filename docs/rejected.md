@@ -207,6 +207,10 @@ in the commit.
   then gives every Q4_0/Q6_K matmul to ROCm, so the run measures the iGPU.
 - **More `SPIRAL_CPU_THREADS`.** Thread overhead across ~900 fallback calls per
   token outweighs the faster tanh; one thread is the default.
+- **Per-head preprocess specialization.** Computing only a tile's assigned head
+  and K/V row in `head_preprocess.aie.cc` left the preprocess wave at
+  ~131-134 us (transport/lock bound) while adding code; keep the shared 10-row
+  kernel.
 - **A local async mode** showed no gain and is not kept.
 - **The old `fw/` bf16 packer and its 2048x2048 packing path** are gone; the
   backend calls `Program::prepare` and must not resurrect them.

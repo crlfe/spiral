@@ -494,3 +494,67 @@ output byte-identical to CPU:
 | NPU before        | 131.97 ms (45.47 tok/s) | 2864.78 ms (21.99 tok/s) |
 | NPU split dense Q | 121.20 ms (49.50 tok/s) | 2743.37 ms (22.96 tok/s) |
 | CPU               |  26.47 ms (226.7 tok/s) | 1385.40 ms (45.47 tok/s) |
+
+## QKV slab-strided preprocess fill
+
+Measured 2026-12-19 on the attached NPU. Each QKV matmul group is active-8 and
+writes one 4096 B slab (8 output slots x 128 words) of which the first 64
+words per slot carry Q/K/V data. The preprocess input fill uses a rank-3 TAP
+(`sizes [6, 8, 64]`, `strides [1024, 128, 1]` words) to gather six slabs into
+the dense preprocess stream: D=256 uses 2 Q slabs, 1 KV slab, 2 padding slabs
+and 1 RoPE slab; D=512 uses 4 Q slabs, 1 KV slab and 1 RoPE slab. RoPE is
+host-filled strided into the RoPE slab, and only that slab is uploaded from
+the host in the planner path.
+
+Build (`run_attention_test.py` geometry, cache hash
+`cad21e7f0d25676d9b85e805`; mixed overlay template cache hash
+`05750e27e83fe0908cf904e0`):
+
+| property                           |                            value |
+| :--------------------------------- | -------------------------------: |
+| attention compute-tile `.text`     |             15,584 B of 16,384 B |
+| attention free program memory      |                            800 B |
+| `decode_head_preprocess_gain`      |                          1,552 B |
+| preprocess stack frame             |                            576 B |
+| max tile stack frame (`q4_0_tile`) |                          4,544 B |
+| mixed resident `.text`             |             11,232 B of 11,392 B |
+| mixed resident headroom            |                            160 B |
+| attention fixture errors           | SWA 0.0118383 / dense 0.00790373 |
+
+`run_smoke.py`, `run_attention_test.py`, `run_mixed_smoke.py`, and
+`SPIRAL_OVERLAY_REPS=5 python tests/next/host/run_overlay_test.py` pass.
+
+Shared SWA wave replay medians (`SPIRAL_NEXT_PROFILE_WAVES=1
+SPIRAL_NEXT_PROFILE=1`, 32 shared-layer entries across two calls):
+
+| wave       | this build | previous |
+| :--------- | ---------: | -------: |
+| QKV        |   170.4 us |   240 us |
+| preprocess |   131.4 us |   132 us |
+| attention  |   107.4 us |   108 us |
+| O          |   118.8 us |   118 us |
+
+Fused attention entry medians (`SPIRAL_NEXT_PROFILE=1`, call 9 decode):
+
+| layer                       | this build | previous |
+| :-------------------------- | ---------: | -------: |
+| SWA D=256 attention train   |   352.1 us |   426 us |
+| dense D=512 attention train |   392.0 us |   465 us |
+
+The preprocess kernel stays the shared 10-row implementation; per-head
+specialization left the preprocess wave unchanged at ~131-134 us while adding
+code (`docs/rejected.md`).
+
+End-to-end E2B Q4_0, `-n 64 -p "The capital of France is"`, three runs, all
+64-token greedy outputs byte-identical to CPU:
+
+| metric (ms)       |   run 1 |   run 2 |   run 3 |  median |
+| :---------------- | ------: | ------: | ------: | ------: |
+| prompt eval (6)   |  113.41 |  106.60 |  116.89 |  113.41 |
+| eval (63 runs)    | 2580.94 | 2582.86 | 2613.31 | 2582.86 |
+
+All times are milliseconds; median prompt eval is 52.90 tok/s and median eval
+is 24.39 tok/s.
+
+Compared with the previous mixed-template run (121.20 ms prompt eval,
+2743.37 ms eval), the 64-token eval improves from 22.96 to 24.39 tok/s.

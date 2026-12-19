@@ -1166,13 +1166,19 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                     bc_w,
                     pre_task,
                 )
-                fill(
-                    ctx.groups[g].input_bcast,
-                    buf,
-                    buf_words,
+                # Gather the valid 64-word slot prefixes of six 4096 B slabs.
+                slab_words = RING_SLOTS * computes * out_w
+                input_tap = TensorAccessPattern(
+                    [buf_words],
                     g * 6 * bc_w,
-                    6 * bc_w,
-                    pre_task,
+                    [6, RING_SLOTS * computes, out_w // 2],
+                    [slab_words, out_w, 1],
+                )
+                ctx.groups[g].input_bcast.fill(
+                    buf,
+                    tap=input_tap,
+                    group=pre_task,
+                    wait=True,
                 )
                 drain(
                     ctx.groups[g].output,

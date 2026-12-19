@@ -870,6 +870,9 @@ TrainTicket Runner::submit(const Train& train, const TrainWeights& weights,
   if (train.attention_gains.bytes != 0) {
     input_spans.push_back(train.attention_gains);
   }
+  if (train.attention_host_upload.bytes != 0) {
+    input_spans.push_back(train.attention_host_upload);
+  }
   for (const Wave& wave : train.waves) {
     if (wave.groups.size() != kGroups) {
       throw std::runtime_error(
@@ -902,6 +905,15 @@ TrainTicket Runner::submit(const Train& train, const TrainWeights& weights,
     }
     io_end = std::max(io_end, train.attention_gains.offset +
                                   train.attention_gains.bytes);
+  }
+  if (train.attention_host_upload.bytes != 0) {
+    if (train.attention_host_upload.offset +
+            train.attention_host_upload.bytes > buffers.io_bytes) {
+      throw std::runtime_error(
+          "attention host upload span outside io buffer");
+    }
+    io_end = std::max(io_end, train.attention_host_upload.offset +
+                                  train.attention_host_upload.bytes);
   }
   if (io_end == 0) io_end = kBcW * 4;
   if (io_end % 4 != 0) throw std::runtime_error("io buffer not aligned");
