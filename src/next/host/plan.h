@@ -70,6 +70,9 @@ enum class WaveKind : uint8_t {
 // position is the group index; inactive groups have empty spans.
 struct Wave {
   WaveKind kind = WaveKind::matmul;
+  // Weight format code for matmul waves (2 = Q4_0, 14 = Q6_K); 0 lets the
+  // runner fall back to source config word 0 for legacy hand-built waves.
+  int32_t format = 0;
   std::vector<Group> groups;
 };
 

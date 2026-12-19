@@ -206,6 +206,8 @@ struct Runner::Impl {
   std::unique_ptr<xrt::hw_context> context;
   std::unique_ptr<xrt::kernel> kernel;
   std::shared_ptr<xrt::bo> cache;
+  std::shared_ptr<xrt::bo> program;
+  int loaded_format = -1;
   std::mutex pool_mutex;
   std::vector<std::unique_ptr<BufferSlot>> slots;
 
@@ -217,6 +219,17 @@ struct Runner::Impl {
     cache = std::make_shared<xrt::bo>(
         device, static_cast<size_t>(cmd::kCacheWords) * 4,
         xrt::bo::flags::host_only, kernel->group_id(6));
+    if constexpr (cmd::kOverlayEnabled) {
+      program = std::make_shared<xrt::bo>(
+          device, static_cast<size_t>(cmd::kOverlayProgramWords) * 4,
+          xrt::bo::flags::host_only, kernel->group_id(7));
+      auto* words = program->map<uint32_t*>();
+      static_assert(sizeof(cmd::kOverlayStreams) ==
+                        static_cast<size_t>(cmd::kOverlayProgramWords) * 4,
+                    "overlay stream header size mismatch");
+      std::memcpy(words, cmd::kOverlayStreams, sizeof(cmd::kOverlayStreams));
+      program->sync(XCL_BO_SYNC_BO_TO_DEVICE);
+    }
   }
 
   static void ensure_bo(std::shared_ptr<xrt::bo>& bo, size_t& capacity,
@@ -259,15 +272,23 @@ struct Runner::Impl {
 
   BufferSlot& slot(size_t index) { return *slots[index]; }
 
-  std::vector<uint32_t> build_command(const Train& train,
-                                      const HostBuffers& buffers) const {
+  struct BuiltCommand {
+    std::vector<uint32_t> words;
+    std::vector<size_t> overlay_config_words;
+    int loaded_format = -1;
+  };
+
+  BuiltCommand build_command(const Train& train, const HostBuffers& buffers,
+                             int loaded_format) const {
     using namespace spiral::next::cmd;
     if (train.waves.empty()) throw std::runtime_error("train has no waves");
     if (train.weights.size() != kGroups) {
       throw std::runtime_error("train does not have one weight span per group");
     }
 
-    std::vector<uint32_t> words(kHeader, kHeader + sizeof(kHeader) / 4);
+    BuiltCommand built;
+    std::vector<uint32_t>& words = built.words;
+    words.assign(kHeader, kHeader + sizeof(kHeader) / 4);
     words.insert(words.end(), kPrelude, kPrelude + sizeof(kPrelude) / 4);
     for (const Patch& patch : kPreludePatches) {
       if (patch.kind != kSplit) continue;
@@ -278,7 +299,65 @@ struct Runner::Impl {
     }
 
     uint32_t op_count = kPreludeOps;
+    int next_format = loaded_format;
     for (const Wave& wave : train.waves) {
+      if constexpr (kOverlayEnabled) {
+        if (wave.kind == WaveKind::matmul) {
+          int32_t format = wave.format;
+          if (format == 0) {
+            if (wave.groups.empty()) {
+              throw std::runtime_error("matmul wave has no groups");
+            }
+            format = config_i32(buffers, wave.groups[0], 0);
+          }
+          if (format != 2 && format != 14) {
+            throw std::runtime_error(
+                "overlay template does not support weight format");
+          }
+          if (format != next_format) {
+            const uint32_t* image =
+                format == 2 ? kOverlayQ4 : kOverlayQ6;
+            const size_t image_words =
+                format == 2
+                    ? sizeof(kOverlayQ4) / sizeof(kOverlayQ4[0])
+                    : sizeof(kOverlayQ6) / sizeof(kOverlayQ6[0]);
+            const size_t overlay_offset = words.size();
+            words.insert(words.end(), image, image + image_words);
+            op_count += format == 2 ? kOverlayQ4Ops : kOverlayQ6Ops;
+            const Patch* opatches =
+                format == 2 ? kOverlayQ4Patches : kOverlayQ6Patches;
+            const size_t opatch_count =
+                format == 2 ? kOverlayQ4PatchCount : kOverlayQ6PatchCount;
+            const size_t stream_offset_words =
+                format == 2 ? 0u : static_cast<size_t>(kOverlayStreamWords);
+            for (size_t pi = 0; pi < opatch_count; ++pi) {
+              const Patch& patch = opatches[pi];
+              const Group& group = group_at(wave, patch.group);
+              Span span;
+              if (group.config.bytes != 0) {
+                span.offset = stream_offset_words * 4;
+                span.bytes = static_cast<size_t>(kOverlayStreamWords) * 4;
+              }
+              check_bytes_for_bd(span, "overlay span");
+              patch_word(words, overlay_offset + patch.length_word,
+                         span.bytes / 4);
+              patch_word(words, overlay_offset + patch.offset_word,
+                         span.offset);
+              if (group.config.bytes != 0) {
+                if (group.config.bytes <
+                        static_cast<size_t>(kSrcOverlayGate + 1) * 4 ||
+                    (group.config.offset & 3u) != 0) {
+                  throw std::runtime_error(
+                      "matmul config span is too small for overlay gate");
+                }
+                built.overlay_config_words.push_back(
+                    group.config.offset / 4 + kSrcOverlayGate);
+              }
+            }
+            next_format = format;
+          }
+        }
+      }
       const size_t chunk_offset = words.size();
       const Patch* patches = kGroupPatches;
       size_t patch_count = sizeof(kGroupPatches) / sizeof(kGroupPatches[0]);
@@ -369,7 +448,8 @@ struct Runner::Impl {
     op_count += kEpilogueOps;
     words[2] = op_count;
     words[3] = static_cast<uint32_t>(4 * words.size());
-    return words;
+    built.loaded_format = next_format;
+    return built;
   }
 };
 
@@ -723,7 +803,9 @@ TrainTicket Runner::submit(const Train& train, const TrainWeights& weights,
   auto ticket_impl = std::make_unique<TrainTicket::Impl>();
   ticket_impl->start = Clock::now();
 
-  std::vector<uint32_t> command = impl_->build_command(train, buffers);
+  Runner::Impl::BuiltCommand built =
+      impl_->build_command(train, buffers, impl_->loaded_format);
+  std::vector<uint32_t>& command = built.words;
   ticket_impl->timings.build_us = elapsed_us(ticket_impl->start);
 
   size_t io_end = 0;
@@ -793,6 +875,14 @@ TrainTicket Runner::submit(const Train& train, const TrainWeights& weights,
     auto* cfg_words = slot.config->map<uint32_t*>();
     for (const Wave& wave : train.waves) {
       for (const Group& group : wave.groups) {
+        if (group.config.bytes >=
+                static_cast<size_t>(kSrcOverlayGate + 1) * 4 &&
+            group.config.offset +
+                    static_cast<size_t>(kSrcOverlayGate + 1) * 4 <=
+                config_end &&
+            (group.config.offset & 3u) == 0) {
+          cfg_words[group.config.offset / 4 + kSrcOverlayGate] = 0;
+        }
         if (group.config.bytes < 40 ||
             group.config.offset + 40 > config_end ||
             (group.config.offset & 3u) != 0) {
@@ -827,6 +917,12 @@ TrainTicket Runner::submit(const Train& train, const TrainWeights& weights,
         }
       }
     }
+    for (const size_t word_index : built.overlay_config_words) {
+      if (word_index * 4 + 4 > config_end) {
+        throw std::runtime_error("overlay config word outside config span");
+      }
+      cfg_words[word_index] = 1;
+    }
   }
   slot.config->sync(XCL_BO_SYNC_BO_TO_DEVICE);
 
@@ -843,8 +939,15 @@ TrainTicket Runner::submit(const Train& train, const TrainWeights& weights,
   run->set_arg(4, *weights.impl_->bo);
   run->set_arg(5, *slot.config);
   run->set_arg(6, *impl_->cache);
-  run->set_arg(7, buffers.position);
+  if constexpr (kOverlayEnabled) {
+    run->set_arg(7, *impl_->program);
+  } else {
+    run->set_arg(7, buffers.position);
+  }
   run->start();
+  if constexpr (kOverlayEnabled) {
+    impl_->loaded_format = built.loaded_format;
+  }
   ticket_impl->timings.start_us = elapsed_us(start);
   ticket_impl->run = std::move(run);
   ticket_impl->io_bo = slot.io;

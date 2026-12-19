@@ -367,3 +367,34 @@ memtile output ring return to their starting slot after the wave. Before that
 fix, a second submit of the same attention train timed out waiting on the
 shifted output ring.
 
+
+## Q4_0/Q6_K compute-tile overlay
+
+Built 2026-12-19 on the attached NPU, mixed Q4_0/Q6_K template with the
+attention geometry (`--groups 8 --computes 4 --max-col-tiles 32
+--output-col-tiles 16 --wave-rows 1024 --format mixed`; cache hash
+`e4d49925addfb2596221fee9`).
+
+| property                          |         value |
+| :-------------------------------- | ------------: |
+| resident compute-tile `.text`     |      10,976 B |
+| resident limit (`0x2c80`)         |      11,392 B |
+| resident headroom                 |         416 B |
+| Q4_0 slot image                   |       4,448 B |
+| Q6_K slot image                   |       2,512 B |
+| slot capacity (`0x1380`)          |       4,992 B |
+| slot headroom (Q4_0 / Q6_K)       | 544 / 2,480 B |
+| control stream (`program` buffer) |   3,750 words |
+
+`SPIRAL_OVERLAY_REPS=25 python tests/next/host/run_overlay_test.py` alternated
+Q4_0 (256x512, 704x512, 2816x512) and Q6_K (512x512) through one Runner for
+100 submissions with 100 overlay transitions; all 100 passed with worst bf16
+ULP <= 1. `run_mixed_smoke.py` (Q4_0 256x512 ULP 0, Q6_K 512x512 ULP 0),
+`run_smoke.py`, and `run_attention_test.py` also pass with the overlay
+templates. The attention layer fixture also passes when compiled against the
+mixed overlay xclbin.
+
+A separate K=2816 Q6_K fixture (`token_embd` head shape) currently differs
+from the strict smoke ULP gate by 23 bf16 ULP at one near-zero element
+(abs 0.0007); it is independent of the overlay (the non-overlay Q6_K template
+shows the same value) and was not adopted as an overlay acceptance case.

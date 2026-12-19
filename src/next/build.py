@@ -19,7 +19,11 @@ Build the default 8x4 design, or a smaller bring-up shape:
 from __future__ import annotations
 
 import argparse
+import glob
+import struct
+import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -51,21 +55,38 @@ if str(NPU_DIR) not in sys.path:
 
 from command import (  # noqa: E402
     assemble,
+    op_words,
     patches,
     split_stream,
     split_stream_attention,
     write_header,
 )
 from design import (  # noqa: E402
+    BCAST_ALL_CTRL_PACKET_ID,
+    BCAST_CTRL_PACKET_ID,
     RING_SLOTS,
     ComputeContext,
     ControlContext,
     Design,
     DesignConfig,
 )
+from pinned import encode_control_packet  # noqa: E402
 
 MAX_WAVES = 16
 CONFIG_LEN = 64
+
+# Compute-tile program memory overlay layout. Only the format tile kernel is
+# resident in the slot; the resident worker below the slot never changes.
+OVERLAY_PM_BASE = 0x20000
+OVERLAY_SLOT_OFFSET = 0x2C80
+OVERLAY_SLOT_ADDR = OVERLAY_PM_BASE + OVERLAY_SLOT_OFFSET
+OVERLAY_SLOT_BYTES = 0x4000 - OVERLAY_SLOT_OFFSET
+OVERLAY_LOCK_ID = 12
+OVERLAY_LOCK_ADDR = 0x1F000 + OVERLAY_LOCK_ID * 0x10
+OVERLAY_PACKET_BYTES = 16
+OVERLAY_SLOT_PACKETS = OVERLAY_SLOT_BYTES // OVERLAY_PACKET_BYTES
+OVERLAY_STREAM_WORDS = OVERLAY_SLOT_PACKETS * 6 + 3
+OVERLAY_PROGRAM_WORDS = 2 * OVERLAY_STREAM_WORDS
 
 # Broadcast config object layout. The common fields occupy the first 16 words
 # in the same order as the per-compute config so next_config_copy can copy
@@ -145,6 +166,7 @@ CFG_ATTN_GROUP = 51
 CFG_ATTN_COMPUTE = 52
 CFG_ATTN_HEAD = 53
 CFG_ATTN_CHAIN = 54
+CFG_OVERLAY_GATE = 47
 SRC_BATCH_ROWS = 88
 SRC_CHAINED_INPUT = 89
 SRC_OUTPUT_COL_TILES = 90
@@ -165,6 +187,7 @@ SRC_WAVE_KIND = 107
 SRC_ATTN_KEYS = 108
 SRC_ATTN_OBJECTS = 109
 SRC_ATTN_TAIL_ROWS = 110
+SRC_OVERLAY_GATE = 111
 # Word 9 of the common block is free and copied verbatim by next_config_copy.
 # Runner patches it per submit from HostBuffers.position for attention waves.
 SRC_TOKEN_POSITION = 9
@@ -257,6 +280,10 @@ FORMATS = {
 JIT_FILES = tuple(
     dict.fromkeys(
         [
+            Path(__file__).resolve(),
+            NPU_DIR / "design.py",
+            NPU_DIR / "pinned.py",
+            NPU_DIR / "dynamic_dma.py",
             STORE_TILE_SOURCE,
             STORE_DISPATCH_SOURCE,
             TILE_DISPATCH_SOURCE,
@@ -377,6 +404,7 @@ def make_layout(
         accum_bytes=RING_SLOTS * accum_tile_row_budget * 64,
         config_bytes=CONFIG_LEN * 4,
         attn_scratch_bytes=attn_scratch_bytes,
+        overlay_ready=format == "mixed",
     )
     return Layout(
         spec=spec,
@@ -456,11 +484,11 @@ def build(
             compile_flags=kernel_flags or None,
         )
 
-    kernels = [make_kernel(kernel) for kernel in spec["kernels"]]
-    if format == "mixed":
+    overlay_enabled = config.overlay_ready
+    if overlay_enabled:
         kernels = [
             iron.ExternalFunction(
-                "next_tile_dispatch",
+                "next_tile_slot_call",
                 arg_types=[
                     np.ndarray[(sp_w,), np.dtype[np.int32]],
                     np.ndarray[(bc_w,), np.dtype[np.int32]],
@@ -475,9 +503,27 @@ def build(
                     np.int32,
                 ],
                 include_dirs=[str(SRC_ROOT)],
-                source_file=str(TILE_DISPATCH_SOURCE),
+                source_string=f"""
+#include <stdint.h>
+typedef void (*next_slot_fn)(const uint8_t*, const uint16_t*,
+                             const int32_t*, float*, int32_t, int32_t,
+                             int32_t, int32_t);
+extern "C" void next_tile_slot_call(const uint8_t* packed,
+                                    const uint16_t* inputs,
+                                    const int32_t* config, float* accum,
+                                    int32_t accum_tile_base,
+                                    int32_t tile_count,
+                                    int32_t k_tile_index,
+                                    int32_t clear_accum) {{
+  reinterpret_cast<next_slot_fn>({OVERLAY_SLOT_ADDR:#x})(
+      packed, inputs, config, accum, accum_tile_base, tile_count,
+      k_tile_index, clear_accum);
+}}
+""",
             )
         ]
+    else:
+        kernels = [make_kernel(kernel) for kernel in spec["kernels"]]
     store_flags = ["-DNEXT_EARLY_RETURN=1"] if early_return else None
     store_kernel = iron.ExternalFunction(
         "next_store_dispatch",
@@ -977,9 +1023,17 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                     copy_scratch_to_ring, kernel1=None):
             emit_config_copy(ctx, config_copy)
             i32 = IntegerType.get_signless(32)
+            zero = arith.constant(i32, 0)
             one = arith.constant(i32, 1)
             two = arith.constant(i32, 2)
             three = arith.constant(i32, 3)
+            if overlay_enabled:
+                with if_(arith.cmpi(
+                    CmpIPredicate.ne,
+                    ctx.config[CFG_OVERLAY_GATE],
+                    zero,
+                )):
+                    ctx.overlay_gate.acquire(1)
             mode = ctx.config[CFG_WAVE_KIND]
             with if_(arith.cmpi(CmpIPredicate.slt, mode, one)):
                 emit_matmul(ctx, split_receive, store_kernel, kernel0, kernel1)
@@ -1010,11 +1064,20 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
         def compute(ctx: ComputeContext, split_receive, config_copy,
                     store_kernel, kernel0, kernel1=None):
             emit_config_copy(ctx, config_copy)
+            if overlay_enabled:
+                i32 = IntegerType.get_signless(32)
+                with if_(arith.cmpi(
+                    CmpIPredicate.ne,
+                    ctx.config[CFG_OVERLAY_GATE],
+                    arith.constant(i32, 0),
+                )):
+                    ctx.overlay_gate.acquire(1)
             emit_matmul(ctx, split_receive, store_kernel, kernel0, kernel1)
 
         compute_args = [config_kernel, store_kernel, *kernels]
 
-    def control(ctx: ControlContext, buf, split, config, cache, position):
+    def control_body(ctx: ControlContext, buf, split, config, cache, position,
+                     program):
         def tap(total: int, offset: int, length: int) -> TensorAccessPattern:
             return TensorAccessPattern([total], offset, [length], [1])
 
@@ -1168,20 +1231,158 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                     att_task,
                 )
             att_task.finish()
+        if overlay_enabled:
+            for stream_offset in (0, OVERLAY_STREAM_WORDS):
+                ov_task = iron.TaskGroup()
+                overlay_tap = TensorAccessPattern(
+                    [OVERLAY_PROGRAM_WORDS],
+                    stream_offset,
+                    [OVERLAY_STREAM_WORDS],
+                    [1],
+                )
+                for g in range(groups):
+                    ctx.groups[g].control_bcast.fill_raw(
+                        program,
+                        tap=overlay_tap,
+                        group=ov_task,
+                        wait=True,
+                    )
+                ov_task.finish()
         split_task.finish()
 
-    return design.build(
-        control,
-        [
+    if overlay_enabled:
+        # Position is patched directly into the per-compute config by Runner,
+        # so the overlay ABI replaces the scalar argument with the program BO.
+        # This also keeps the runtime-sequence host BO count at five.
+        def control(ctx: ControlContext, buf, split, config, cache, program):
+            control_body(ctx, buf, split, config, cache, None, program)
+
+        control_arg_types = [
+            np.ndarray[(buf_words,), np.dtype[np.int32]],
+            np.ndarray[(split_words,), np.dtype[np.int32]],
+            np.ndarray[(config_words,), np.dtype[np.int32]],
+            np.ndarray[(CACHE_WORDS,), np.dtype[np.int32]],
+            np.ndarray[(OVERLAY_PROGRAM_WORDS,), np.dtype[np.int32]],
+        ]
+    else:
+        def control(ctx: ControlContext, buf, split, config, cache, position):
+            control_body(ctx, buf, split, config, cache, position, None)
+
+        control_arg_types = [
             np.ndarray[(buf_words,), np.dtype[np.int32]],
             np.ndarray[(split_words,), np.dtype[np.int32]],
             np.ndarray[(config_words,), np.dtype[np.int32]],
             np.ndarray[(CACHE_WORDS,), np.dtype[np.int32]],
             np.int32,
-        ],
+        ]
+
+    return design.build(
+        control,
+        control_arg_types,
         compute,
         compute_args,
     )
+
+
+def _compile_overlay_image(kernel: KernelSpec, early_return: bool) -> bytes:
+    """Compile and link one format tile at the fixed overlay slot address."""
+    from aie.utils import config as aie_config
+
+    peano = Path(aie_config.peano_install_dir()) / "bin"
+    clang = peano / "clang++"
+    linker = peano / "ld.lld"
+    builtins = sorted(glob.glob(
+        str(Path(aie_config.peano_install_dir()) /
+            "lib/clang/*/lib/aie2p-none-unknown-elf/libclang_rt.builtins.a")
+    ))
+    flags = [
+        "-std=c++20", "-O2", "-DNDEBUG", "-Wno-parentheses",
+        "-Wno-attributes", "-Wno-macro-redefined", "-Wno-empty-body",
+        "--system-header-prefix=aie_api/", "-Werror=undef",
+        "-D__AIE_API_AIE_ADF_HPP__", "--target=aie2p-none-unknown-elf",
+        "-ffunction-sections", "-fdata-sections", "-fstack-size-section",
+        f"-I{aie_config.cxx_header_path()}", f"-I{SRC_ROOT}",
+        f"-I{NPU_DIR}",
+    ]
+    if early_return:
+        flags.append("-DNEXT_EARLY_RETURN=1")
+    flags.extend(kernel.flags)
+    with tempfile.TemporaryDirectory(prefix="spiral_overlay_") as tmp:
+        tmp = Path(tmp)
+        obj = tmp / (kernel.name + ".o")
+        elf = tmp / (kernel.name + ".elf")
+        script = tmp / "slot.ld"
+        script.write_text(
+            f"SECTIONS {{\n"
+            f"  . = {OVERLAY_SLOT_ADDR:#x};\n"
+            f"  .text : {{\n"
+            f"    KEEP(*(.text.{kernel.name}))\n"
+            f"    KEEP(*(.text*))\n"
+            f"  }}\n"
+            f"}}\n"
+        )
+        subprocess.run(
+            [str(clang), *flags, "-c", str(kernel.source), "-o", str(obj)],
+            check=True, capture_output=True, text=True,
+        )
+        link = [str(linker), "-T", str(script), "-e", kernel.name,
+                str(obj), *builtins, "-o", str(elf)]
+        subprocess.run(link, check=True, capture_output=True, text=True)
+        symbols = subprocess.check_output(
+            ["readelf", "-sW", str(elf)], text=True
+        )
+        entry = None
+        for line in symbols.splitlines():
+            fields = line.split()
+            if len(fields) >= 8 and fields[7] == kernel.name:
+                entry = int(fields[1], 16)
+                break
+        if entry != OVERLAY_SLOT_ADDR:
+            raise RuntimeError(
+                f"overlay {kernel.name} entry is {entry!r}, "
+                f"expected {OVERLAY_SLOT_ADDR:#x}"
+            )
+        data = elf.read_bytes()
+        phoff = struct.unpack_from("<I", data, 28)[0]
+        phentsize = struct.unpack_from("<H", data, 42)[0]
+        phnum = struct.unpack_from("<H", data, 44)[0]
+        payload = None
+        for i in range(phnum):
+            ph = struct.unpack_from("<IIIIIIII", data, phoff + i * phentsize)
+            p_type, p_offset, _vaddr, p_paddr, p_filesz = ph[:5]
+            if p_type == 1 and p_paddr == OVERLAY_SLOT_ADDR:
+                payload = data[p_offset : p_offset + p_filesz]
+                break
+        if payload is None:
+            raise RuntimeError(
+                f"overlay {kernel.name} has no load segment at "
+                f"{OVERLAY_SLOT_ADDR:#x}"
+            )
+        if len(payload) > OVERLAY_SLOT_BYTES:
+            raise RuntimeError(
+                f"overlay {kernel.name} is {len(payload)} B, exceeds "
+                f"slot capacity {OVERLAY_SLOT_BYTES} B"
+            )
+        return payload
+
+
+def _encode_overlay_stream(image: bytes, packet_id: int) -> list[int]:
+    if len(image) > OVERLAY_SLOT_BYTES:
+        raise RuntimeError("overlay image exceeds slot capacity")
+    padded = image + b"\0" * (OVERLAY_SLOT_BYTES - len(image))
+    words: list[int] = []
+    for offset in range(0, OVERLAY_SLOT_BYTES, OVERLAY_PACKET_BYTES):
+        data = struct.unpack_from("<4I", padded, offset)
+        words.extend(encode_control_packet(
+            packet_id, OVERLAY_SLOT_ADDR + offset, data
+        ))
+    words.extend(encode_control_packet(packet_id, OVERLAY_LOCK_ADDR, [1]))
+    if len(words) != OVERLAY_STREAM_WORDS:
+        raise RuntimeError(
+            f"overlay stream is {len(words)} words, expected "
+            f"{OVERLAY_STREAM_WORDS}"
+        )
+    return words
 
 
 @iron.jit(source_files=[str(path) for path in JIT_FILES])
@@ -1253,6 +1454,8 @@ def emit(
     xclbin, _ = spec_obj.compile()
     words = train_tile.instructions(**compile_args)
 
+    overlay_enabled = layout.config.overlay_ready
+    gover4 = gover6 = []
     if broadcast_all:
         gh, gp, gw, ge = split_stream(words)
         prelude_entries = patches(gp, "prelude")
@@ -1270,16 +1473,20 @@ def emit(
             ("epilogue", ge),
         )
     else:
-        gh, gp, gw, gpre, gatt, ge = split_stream_attention(words, groups)
+        (gh, gp, gw, gpre, gatt, gover4, gover6,
+         ge) = split_stream_attention(words, groups)
         prelude_entries = patches(gp, "prelude")
         group_entries = patches(gw, "group", ("config", "input", "out"))
         preprocess_entries = patches(gpre, "preprocess")
         attention_entries = patches(gatt, "attention")
-        one = assemble(
-            gh,
-            [gp, gw, gpre, gatt, ge],
-            [len(gp), len(gw), len(gpre), len(gatt), len(ge)],
-        )
+        assembled = [gp, gw, gpre, gatt]
+        counts = [len(gp), len(gw), len(gpre), len(gatt)]
+        if overlay_enabled:
+            assembled.extend([gover4, gover6])
+            counts.extend([len(gover4), len(gover6)])
+        assembled.append(ge)
+        counts.append(len(ge))
+        one = assemble(gh, assembled, counts)
         chunks = (
             ("prelude", gp),
             ("group", gw),
@@ -1289,6 +1496,36 @@ def emit(
         )
     if not np.array_equal(one, words):
         raise RuntimeError("train rebuild is not exact")
+
+    overlay = {
+        "enabled": int(overlay_enabled),
+        "program_words": 1,
+        "stream_words": 0,
+        "streams": [0],
+        "q4_words": [0],
+        "q6_words": [0],
+        "q4_ops": 0,
+        "q6_ops": 0,
+        "q4_patches": [],
+        "q6_patches": [],
+    }
+    if overlay_enabled:
+        q4_image = _compile_overlay_image(Q4_0_KERNEL, early_return)
+        q6_image = _compile_overlay_image(Q6_K_KERNEL, early_return)
+        q4_stream = _encode_overlay_stream(q4_image, BCAST_CTRL_PACKET_ID)
+        q6_stream = _encode_overlay_stream(q6_image, BCAST_CTRL_PACKET_ID)
+        overlay = {
+            "enabled": 1,
+            "program_words": OVERLAY_PROGRAM_WORDS,
+            "stream_words": OVERLAY_STREAM_WORDS,
+            "streams": q4_stream + q6_stream,
+            "q4_words": op_words(gover4),
+            "q6_words": op_words(gover6),
+            "q4_ops": len(gover4),
+            "q6_ops": len(gover6),
+            "q4_patches": patches(gover4, "overlay_q4"),
+            "q6_patches": patches(gover6, "overlay_q6"),
+        }
 
     out.mkdir(parents=True, exist_ok=True)
     table = {
@@ -1348,6 +1585,7 @@ def emit(
         [],
         preprocess_entries,
         attention_entries,
+        overlay=overlay,
     )
     (out / "xclbin.txt").write_text(str(xclbin) + "\n")
     print(f"wrote {out / 'train_template.h'}")

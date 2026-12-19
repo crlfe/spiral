@@ -139,3 +139,31 @@ Host helpers shared by the planner/backend live in `src/next/host/`:
 `attention_config.h` (config word packing), and `rope_table.h` (pair-split
 BF16 cos/sin table generation). Device kernels live in
 `src/next/npu/head_preprocess.aie.cc` and `attention_stream.aie.cc`.
+
+## Compute-tile format overlay
+
+The `mixed` Q4_0/Q6_K template keeps the worker, config copy, store epilogue,
+attention/preprocess code and copy helpers resident and puts only the format
+tile kernel in a fixed slot. The resident `.text` must stay below the slot and
+the slot image at or below the slot capacity; `build.py` checks the slot entry
+address, capacity, and encoded stream length.
+
+- Tile-relative slot base `0x22c80` (`0x2c80` offset), capacity `0x1380`
+  (4992 B), end `0x24000`.
+- Per-compute overlay gate lock id 12 (hardware lock address
+  `0x1F000 + 12*0x10 = 0x1F0C0`), initial value 0.
+- Config flag source word 111 copies into per-compute config word 47 through
+  the attention config vector copy. `Runner` patches source word 111 on each
+  active group config of a matmul wave that receives an overlay chunk.
+- The worker acquires the gate before dispatching a flagged wave; the last
+  control packet in the encoded overlay stream writes 1 to the lock address.
+  The packet stream is sent per active group on the pinned `control_bcast`
+  route (packet ID 2), so inactive groups do not accumulate stale releases.
+- `Runner` tracks the resident format across submits. It inserts the encoded
+  Q4_0 or Q6_K chunk before the first matmul wave whose format differs from the
+  resident one, and emits it only when needed (two switches per E2B/A4B decode
+  token). The `program` runtime buffer is loaded once at `Runner`
+  construction; overlay templates replace the scalar position argument in the
+  kernel ABI with that buffer because position is already patched into config.
+- Non-overlay templates emit `kOverlayEnabled = 0` and retain the original
+  five-argument control ABI.

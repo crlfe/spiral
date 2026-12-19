@@ -90,6 +90,7 @@ class DesignConfig:
     accum_bytes: int = 0
     config_bytes: int = 0
     attn_scratch_bytes: int = 0
+    overlay_ready: bool = False
 
     def __post_init__(self):
         if self.groups < 1:
@@ -167,6 +168,7 @@ class ComputeContext(NamedTuple):
     accum: Buffer | None
     config: Buffer | None
     attn_scratch: Buffer | None = None
+    overlay_gate: Lock | None = None
 
 
 def _make_pinned_streams(config: DesignConfig):
@@ -259,6 +261,20 @@ class Design:
             ]
             for g in range(self.config.groups)
         ]
+        self._ct_overlay = [
+            [
+                Lock(
+                    tile=self._tiles[g].cts[c],
+                    lock_id=12,
+                    init=0,
+                    name=f"g{g}_ct{c}_overlay_gate",
+                )
+                if config.overlay_ready
+                else None
+                for c in range(self.config.computes_per_group)
+            ]
+            for g in range(self.config.groups)
+        ]
 
     def build(self, control_fn, control_args, compute_fn, compute_args) -> Module:
         """Build the fixed design with ``compute_fn`` shared by every group."""
@@ -333,6 +349,7 @@ class Design:
                                 accum=self._ct_accums[g][c],
                                 config=self._ct_configs[g][c],
                                 attn_scratch=attn,
+                                overlay_gate=self._ct_overlay[g][c],
                             ),
                             *compute_args,
                             routing,

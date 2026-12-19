@@ -878,6 +878,8 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     }
 
     train.train.waves.resize(2);
+    train.train.waves[0].format = 2;
+    train.train.waves[1].format = 2;
     train.train.wave_k_tiles = {
         static_cast<int32_t>(k_tiles_geglu),
         static_cast<int32_t>(k_tiles_down)};
@@ -1335,6 +1337,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
         train.train.wave_k_tiles[wave] =
             static_cast<int32_t>(k_tiles_total);
         Wave& out_wave = train.train.waves[wave];
+        out_wave.format = node_format;
         out_wave.groups.resize(cmd::kGroups);
         for (size_t g = 0; g < active.size(); ++g) {
           if (active[g] == 0) continue;
