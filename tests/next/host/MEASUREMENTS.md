@@ -463,3 +463,34 @@ layers:
 The QKV wave dominates, and shared-KV layers pay the same attention wave cost
 as owning layers. The preprocess and attention waves are roughly size
 independent at small key counts; a larger cache grows only the attention wave.
+
+## Dense Q split across two groups
+
+Measured 2026-12-19 on the attached NPU with the same mixed template
+(`7b7c03c9d1db70ccf97f738e`). For D=512 layers whose Q/K/V and O weights
+share a format, Q now splits into two adjacent active-16 group spans on groups
+0 and 1; group 2 carries K/V plus the duplicate-Q-tail overlap trick. Groups
+2..7 still run the O wave, so group 2 carries both K/V and O weight streams
+across waves (its wave-0 final flag is clear and wave 3 consumes the combined
+stream tail). Shared dense layers use groups 0 and 1 for Q and skip K/V.
+
+Fused attention entry medians, 28 SWA and 7 dense layers (`SPIRAL_NEXT_PROFILE=1`,
+call 9 decode):
+
+| layer                       | before |  after |
+| :-------------------------- | -----: | -----: |
+| SWA D=256 attention train   | 426 us | 426 us |
+| dense D=512 attention train | 640 us | 465 us |
+
+Split-wave replay of the shared dense layers puts their QKV wave at ~249 us
+(was ~398 us); owning dense layers are not split-wave replayed because one
+group carries two matmul waves.
+
+End-to-end E2B Q4_0, `-n 64 -p "The capital of France is"`, 64-token greedy
+output byte-identical to CPU:
+
+| device            |      prompt eval, 6 tok |            eval, 63 runs |
+| :---------------- | ----------------------: | -----------------------: |
+| NPU before        | 131.97 ms (45.47 tok/s) | 2864.78 ms (21.99 tok/s) |
+| NPU split dense Q | 121.20 ms (49.50 tok/s) | 2743.37 ms (22.96 tok/s) |
+| CPU               |  26.47 ms (226.7 tok/s) | 1385.40 ms (45.47 tok/s) |

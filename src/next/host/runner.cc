@@ -1002,6 +1002,25 @@ TrainTicket Runner::submit(const Train& train, const TrainWeights& weights,
       }
     }
     profile_waves = attention_train && train.waves.size() > 1;
+    if (profile_waves) {
+      std::vector<int> group_waves(kGroups, 0);
+      for (const Wave& wave : train.waves) {
+        if (wave.kind != WaveKind::matmul) continue;
+        for (size_t g = 0; g < wave.groups.size() && g < kGroups; ++g) {
+          const Group& group = wave.groups[g];
+          if (group.config.bytes >= (18 + g) * 4 &&
+              config_i32(buffers, group, static_cast<int>(16 + g)) > 0) {
+            ++group_waves[g];
+          }
+        }
+      }
+      for (int count : group_waves) {
+        if (count > 1) {
+          profile_waves = false;
+          break;
+        }
+      }
+    }
   }
   if (profile_waves) {
     int format_state = initial_loaded_format;

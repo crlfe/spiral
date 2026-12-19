@@ -1406,15 +1406,20 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     io_cursor += o_input_bytes;
     const size_t o_out_base = io_cursor;
 
-    // Active column tiles for the QKV matmul wave.
+    // Active column tiles for the QKV matmul wave. Dense D=512 Q splits
+    // across groups 0 and 1; both are active-16 half-width dense spans.
+    const bool split_dense_q = (D == 512 && q_format == o_format);
     const size_t q_active = static_cast<size_t>(D) / 16;  // 16 or 32
+    const size_t q_active_g0 = split_dense_q ? 16 : q_active;
+    const size_t q_active_g1 = split_dense_q ? 16 : 0;
     const size_t kv_active = 16;
-    const size_t q_tiles = q_active * ring_slots * computes;
+    const size_t kv_group = split_dense_q ? 2 : 1;
+    const size_t q_tiles = static_cast<size_t>(D) / 2;
     const size_t kv_tiles = static_cast<size_t>(D) / 16;
     const size_t dup_tiles = kv_active * ring_slots * computes -
                              2 * kv_tiles;
     const size_t q_tail_start = q_tiles - dup_tiles;
-    const size_t q_out_bytes = (q_active / output_col_tiles) *
+    const size_t q_out_bytes = (q_active_g0 / output_col_tiles) *
                                output_chunk_bytes;
 
     // Active column tiles for the output projection matmul wave.
@@ -1433,22 +1438,28 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
       if (o_active[g] == 0 || o_active[g] > max_col_tiles) return false;
     }
 
-    const size_t groups_active_qkv = own_kv ? 2 : 1;
-
     // Weight span accounting per physical group.
     std::vector<size_t> group_used_bytes(groups, 0);
     std::vector<uint32_t> group_tail_words(groups, 0);
     std::vector<Span> weight_spans(groups);
     group_used_bytes[0] =
-        k_tiles_qkv * ring_slots * q_active * tile_for_format(q_format);
-    if (own_kv) {
+        k_tiles_qkv * ring_slots * q_active_g0 *
+        tile_for_format(q_format);
+    if (q_active_g1 > 0) {
       group_used_bytes[1] =
-          k_tiles_qkv * ring_slots * kv_active * tile_for_format(q_format);
+          k_tiles_qkv * ring_slots * q_active_g1 *
+          tile_for_format(q_format);
+    }
+    if (own_kv) {
+      group_used_bytes[kv_group] +=
+          k_tiles_qkv * ring_slots * kv_active *
+          tile_for_format(q_format);
     }
     for (size_t lg = 0; lg < o_active_groups; ++lg) {
       const size_t pg = 2 + lg;
-      group_used_bytes[pg] =
-          k_tiles_o * ring_slots * o_active[lg] * tile_for_format(o_format);
+      group_used_bytes[pg] +=
+          k_tiles_o * ring_slots * o_active[lg] *
+          tile_for_format(o_format);
     }
     size_t weight_offset = 0;
     for (size_t g = 0; g < groups; ++g) {
@@ -1544,14 +1555,26 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
       Group& group = waves[0].groups[g];
       group.config = {config_base(0, g) * 4, config_bytes};
       group.input = {act_off, qkv_input_bytes};
-      const size_t active =
-          g == 0 ? q_active : (g == 1 && own_kv ? kv_active : 0);
+      size_t active = 0;
+      if (g == 0) {
+        active = q_active_g0;
+      } else if (g == 1 && q_active_g1 > 0) {
+        active = q_active_g1;
+      } else if (own_kv && g == kv_group) {
+        active = kv_active;
+      }
+      const bool has_later_o =
+          g >= 2 && g < 2 + o_active_groups;
       write_matmul_config(0, g, q_format, static_cast<size_t>(hid),
-                          active, false, true);
+                          active, false, !has_later_o);
     }
     waves[0].groups[0].output = {raw_base, q_out_bytes};
+    if (q_active_g1 > 0) {
+      waves[0].groups[1].output = {raw_base + q_out_bytes, q_out_bytes};
+    }
     if (own_kv) {
-      waves[0].groups[1].output = {raw_base + q_tail_start * 32, 4096};
+      waves[0].groups[kv_group].output = {
+          raw_base + q_tail_start * 32, 4096};
     }
 
     // Wave 1: preprocess and cache append.
@@ -1687,8 +1710,8 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     io_cursor += gains_bytes;
 
     // Q projection weight sources.
-    {
-      const size_t active = q_active;
+    auto add_q_sources = [&](size_t group, size_t active,
+                             size_t tile_base) {
       for (size_t band = 0; band < ring_slots; ++band) {
         for (size_t compute = 0; compute < computes; ++compute) {
           const size_t slot = band * computes + compute;
@@ -1696,6 +1719,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
             const size_t chunk = col_tile / output_col_tiles;
             const size_t chunk_tile = col_tile % output_col_tiles;
             const size_t q_tile =
+                tile_base +
                 chunk * ring_slots * computes * output_col_tiles +
                 slot * output_col_tiles + chunk_tile;
             WeightSource source;
@@ -1705,7 +1729,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
             source.format = q_format;
             source.rows = static_cast<int32_t>(hid);
             source.cols = 16;
-            source.group = 0;
+            source.group = static_cast<int32_t>(group);
             source.slot = static_cast<int32_t>(band);
             source.compute = static_cast<int32_t>(compute);
             source.col_tile = static_cast<int32_t>(col_tile);
@@ -1714,6 +1738,10 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
           }
         }
       }
+    };
+    add_q_sources(0, q_active_g0, 0);
+    if (q_active_g1 > 0) {
+      add_q_sources(1, q_active_g1, q_active_g0 * ring_slots * computes);
     }
     if (own_kv) {
       for (size_t band = 0; band < ring_slots; ++band) {
@@ -1742,7 +1770,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
             source.format = q_format;
             source.rows = static_cast<int32_t>(hid);
             source.cols = 16;
-            source.group = 1;
+            source.group = static_cast<int32_t>(kv_group);
             source.slot = static_cast<int32_t>(band);
             source.compute = static_cast<int32_t>(compute);
             source.col_tile = static_cast<int32_t>(col_tile);
@@ -1784,7 +1812,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     if (!geometry_fits_budgets(geometry)) return false;
     train.geometry = geometry;
     train.wave_chained_input = {0, 1, 1, 1};
-    train.active_col_tiles = {static_cast<int32_t>(q_active),
+    train.active_col_tiles = {static_cast<int32_t>(q_active_g0),
                               static_cast<int32_t>(kv_active)};
     train.train.weights = std::move(weight_spans);
     train.train.waves = std::move(waves);
