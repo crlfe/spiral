@@ -20,7 +20,8 @@ Q_SCRATCH0_WORD = PREPROC_PAYLOAD_WORDS
 Q_SCRATCH1_WORD = Q_SCRATCH0_WORD + Q_OBJ_WORDS
 OUT0_WORD = Q_SCRATCH1_WORD + Q_OBJ_WORDS
 OUT1_WORD = OUT0_WORD + Q_OBJ_WORDS
-IO_WORDS = OUT1_WORD + Q_OBJ_WORDS
+GAINS_WORD = OUT1_WORD + Q_OBJ_WORDS
+IO_WORDS = GAINS_WORD + BC_W
 HEADS = 8
 MAX_DIM = 512
 
@@ -169,6 +170,11 @@ def main() -> int:
     io_bf[raw_off : raw_off + raw_bits.size] = raw_bits
     rope_off = 5 * BC_W * 2  # 5120 bf16
     io_bf[rope_off : rope_off + D] = cs_bits
+    gain_off = GAINS_WORD * 2
+    q_gain_bits = np.full(D, bf16_round([q_gain])[0], dtype=np.uint16)
+    k_gain_bits = np.full(D, bf16_round([k_gain])[0], dtype=np.uint16)
+    io_bf[gain_off : gain_off + D] = q_gain_bits
+    io_bf[gain_off + D : gain_off + 2 * D] = k_gain_bits
     # Q scratch/output regions start zeroed.
 
     # Train plan and configs.
@@ -191,7 +197,7 @@ def main() -> int:
                     config_words[b + 101] = f32_bits(q_gain)
                     config_words[b + 102] = f32_bits(k_gain)
                     config_words[b + 103] = f32_bits(eps)
-                    config_words[b + 104] = 1 if g == 0 else 0
+                    config_words[b + 104] = (1 if g == 0 else 0) | 4
                     config_words[b + 105] = 2 if D == 256 else 1
                     config_words[b + 106] = f32_bits(inv_dim)
             else:
@@ -218,6 +224,7 @@ def main() -> int:
         "q_obj_words": Q_OBJ_WORDS,
         "cache_row_word_offset": (slot % 4) * rows_per_part * D + (slot // 4) * D,
         "cache_region_words": max_keys * D,
+        "gains_word": GAINS_WORD,
     }
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "meta.json").write_text(json.dumps(meta, indent=2) + "\n")

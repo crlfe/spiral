@@ -31,7 +31,7 @@ inline float bf16_bits_to_float(uint16_t bits) {
 // head_dim/2 proportional factors.
 inline void fill_rope_table_bf16(float position, float base, int head_dim,
                                  const float* freq_factors,
-                                 uint16_t* out) {
+                                 uint16_t* out, float freq_scale = 1.0f) {
   if (out == nullptr || head_dim <= 0 || (head_dim & 1)) return;
   const int pairs = head_dim / 2;
   const float theta_scale =
@@ -39,7 +39,7 @@ inline void fill_rope_table_bf16(float position, float base, int head_dim,
   float theta = position;
   for (int j = 0; j < pairs; ++j) {
     const float ff = freq_factors == nullptr ? 1.0f : freq_factors[j];
-    const float angle = theta / ff;
+    const float angle = (theta * freq_scale) / ff;
     out[j] = float_to_bf16_bits(std::cos(angle));
     out[pairs + j] = float_to_bf16_bits(std::sin(angle));
     theta *= theta_scale;

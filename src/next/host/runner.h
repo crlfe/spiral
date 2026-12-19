@@ -98,6 +98,10 @@ struct WeightSource {
   int32_t compute = -1;         // -1: every compute in the group
   int32_t col_tile = -1;        // -1: every column tile for that compute
   int32_t chunk = -1;           // -1: every repeated column chunk
+  // Optional reduction-row permutation for attention output projections.
+  // 0 keeps canonical row-tile order; 1 matches the D=512 attention writer
+  // layout [head halves interleaved by chunk].
+  int32_t row_layout = 0;
 };
 
 class Runner {

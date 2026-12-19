@@ -208,15 +208,18 @@ ATTN_RAW_ELEMS = (ATTN_HEADS + 2) * ATTN_MAX_DIM
 ATTN_ROPE_ELEMS = ATTN_MAX_DIM
 ATTN_Q_ELEMS = ATTN_HEADS * ATTN_MAX_DIM
 ATTN_KV_ELEMS = 2 * ATTN_MAX_DIM
+ATTN_GAIN_ELEMS = 2 * ATTN_MAX_DIM
 ATTN_RAW_OFF = 0
 ATTN_ROPE_OFF = ATTN_RAW_ELEMS
 ATTN_Q_OFF = ATTN_ROPE_OFF + ATTN_ROPE_ELEMS
 ATTN_KV_OFF = ATTN_Q_OFF + ATTN_Q_ELEMS
-ATTN_SCRATCH_ELEMS = ATTN_KV_OFF + ATTN_KV_ELEMS
+ATTN_GAIN_OFF = ATTN_KV_OFF + ATTN_KV_ELEMS
+ATTN_SCRATCH_ELEMS = ATTN_GAIN_OFF + ATTN_GAIN_ELEMS
 ATTN_RAW_OFF_WORDS = ATTN_RAW_OFF // 2
 ATTN_ROPE_OFF_WORDS = ATTN_ROPE_OFF // 2
 ATTN_Q_OFF_WORDS = ATTN_Q_OFF // 2
 ATTN_KV_OFF_WORDS = ATTN_KV_OFF // 2
+ATTN_GAIN_OFF_WORDS = ATTN_GAIN_OFF // 2
 CACHE_WORDS = 8 * 1024 * 1024  # persistent host cache BO capacity (32 MiB)
 TILE_COMMON_HEADER = NPU_DIR / "tile_common.aie.h"
 Q4_0_HEADERS = (
@@ -549,9 +552,10 @@ extern "C" void next_tile_slot_call(const uint8_t* packed,
         ring_ty = np.ndarray[(bc_w,), np.dtype[np.int32]]
         out_ty = np.ndarray[(out_w,), np.dtype[np.int32]]
         preprocess_kernel = iron.ExternalFunction(
-            "decode_head_preprocess",
+            "decode_head_preprocess_gain",
             arg_types=[
                 scratch_ty,
+                np.int32,
                 np.int32,
                 np.int32,
                 np.int32,
@@ -880,14 +884,22 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
             arith.constant(i32, bc_w),
         )
         rope_slot.prod.release(1)
-        pad_slot = slots[1]
-        pad_slot.cons.acquire(1)
-        pad_slot.prod.release(1)
+        gain_slot = slots[1]
+        gain_slot.cons.acquire(1)
+        copy_ring_to_scratch(
+            gain_slot.buf,
+            ctx.attn_scratch,
+            zero,
+            arith.constant(i32, ATTN_GAIN_OFF_WORDS),
+            arith.constant(i32, bc_w),
+        )
+        gain_slot.prod.release(1)
 
         preprocess_kernel(
             ctx.attn_scratch,
             arith.constant(i32, ATTN_RAW_OFF),
             arith.constant(i32, ATTN_ROPE_OFF),
+            arith.constant(i32, ATTN_GAIN_OFF),
             arith.constant(i32, ATTN_Q_OFF),
             arith.constant(i32, ATTN_KV_OFF),
             ctx.config,

@@ -148,28 +148,29 @@ epilogue and logs the device-vs-host GELU error.
 
 ## Environment variables
 
-| variable | effect |
-| :-- | :-- |
-| `SPIRAL_PROGRAM_DIR` | source of the device design; defaults to the sibling `src/program` |
-| `SPIRAL_PROGRAM_BUILD_DIR` | built artefacts; defaults to its `build-production` |
-| `SPIRAL_GOLDEN_DIR` | smoke-test golden cases; defaults to `src/program/build/golden` |
-| `SPIRAL_AIE_INCLUDE_DIR` | `mlir_aie/include`; needed for `aie/Runtime/TxnEncoding.h` |
-| `SPIRAL_NO_SOFTCAP_FUSE=1` | disable the softcap epilogue match |
-| `SPIRAL_NO_FFN_CHAIN=1` | host-mediated GEGLU instead of the chained TXN |
-| `SPIRAL_NO_GEGLU_FUSE=1` | restore the CPU GLU |
-| `SPIRAL_GEGLU_CHECK=1` | log device-vs-host GELU error |
-| `SPIRAL_NO_PAIR=1` | disable parallel-column chaining (A/B) |
-| `SPIRAL_NO_CLAIM_CPU_MATMUL=1` | A/B: leave F16/F32 host matmuls to the scheduler |
-| `SPIRAL_CPU_THREADS=N` | fallback thread count for every graph (overrides the prefill policy) |
-| `SPIRAL_PREFILL_THREADS=N` | fallback threads for prefill graphs (default `min(8, cores)`); decode stays at one |
-| `SPIRAL_PIPELINE_SLOTS=N` | submit/finish depth (default 2) |
-| `SPIRAL_LOOKAHEAD=1` | experimental cross-node look-ahead |
-| `SPIRAL_DMA_LATENCY=1` | hold `/dev/cpu_dma_latency` at 0 |
-| `SPIRAL_DMA_LATENCY_PATH` | override the latency node |
-| `SPIRAL_PROFILE=1` | totals at backend free |
-| `SPIRAL_PROFILE_GRAPH=1` | per-graph wall/gap/CPU/NPU/pack/gather and first node |
-| `SPIRAL_PROFILE_NODES=1` | one line per `MUL_MAT` |
-| `SPIRAL_MATMUL_ONLY=1` | diagnostic: restrict the backend to `MUL_MAT` |
+| variable                       | effect                                                                             |
+| :----------------------------- | :--------------------------------------------------------------------------------- |
+| `SPIRAL_PROGRAM_DIR`           | source of the device design; defaults to the sibling `src/program`                 |
+| `SPIRAL_PROGRAM_BUILD_DIR`     | built artefacts; defaults to its `build-production`                                |
+| `SPIRAL_GOLDEN_DIR`            | smoke-test golden cases; defaults to `src/program/build/golden`                    |
+| `SPIRAL_AIE_INCLUDE_DIR`       | `mlir_aie/include`; needed for `aie/Runtime/TxnEncoding.h`                         |
+| `SPIRAL_NO_SOFTCAP_FUSE=1`     | disable the softcap epilogue match                                                 |
+| `SPIRAL_NO_FFN_CHAIN=1`        | host-mediated GEGLU instead of the chained TXN                                     |
+| `SPIRAL_NO_GEGLU_FUSE=1`       | restore the CPU GLU                                                                |
+| `SPIRAL_GEGLU_CHECK=1`         | log device-vs-host GELU error                                                      |
+| `SPIRAL_NO_PAIR=1`             | disable parallel-column chaining (A/B)                                             |
+| `SPIRAL_NO_CLAIM_CPU_MATMUL=1` | A/B: leave F16/F32 host matmuls to the scheduler                                   |
+| `SPIRAL_CPU_THREADS=N`         | fallback thread count for every graph (overrides the prefill policy)               |
+| `SPIRAL_PREFILL_THREADS=N`     | fallback threads for prefill graphs (default `min(8, cores)`); decode stays at one |
+| `SPIRAL_PIPELINE_SLOTS=N`      | submit/finish depth (default 2)                                                    |
+| `SPIRAL_LOOKAHEAD=1`           | experimental cross-node look-ahead                                                 |
+| `SPIRAL_DMA_LATENCY=1`         | hold `/dev/cpu_dma_latency` at 0                                                   |
+| `SPIRAL_DMA_LATENCY_PATH`      | override the latency node                                                          |
+| `SPIRAL_PROFILE=1`             | totals at backend free                                                             |
+| `SPIRAL_PROFILE_GRAPH=1`       | per-graph wall/gap/CPU/NPU/pack/gather and first node                              |
+| `SPIRAL_PROFILE_NODES=1`       | one line per `MUL_MAT`                                                             |
+| `SPIRAL_MATMUL_ONLY=1`         | diagnostic: restrict the backend to `MUL_MAT`                                      |
+| `SPIRAL_NEXT_NO_ATTN=1`        | disable fused NPU attention waves in the next planner (A/B fallback)               |
 
 ## Layout and seam
 

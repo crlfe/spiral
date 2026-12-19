@@ -219,6 +219,12 @@ struct Runner::Impl {
     cache = std::make_shared<xrt::bo>(
         device, static_cast<size_t>(cmd::kCacheWords) * 4,
         xrt::bo::flags::host_only, kernel->group_id(6));
+    {
+      const size_t cache_bytes =
+          static_cast<size_t>(cmd::kCacheWords) * 4;
+      std::memset(cache->map<void*>(), 0, cache_bytes);
+      cache->sync(XCL_BO_SYNC_BO_TO_DEVICE);
+    }
     if constexpr (cmd::kOverlayEnabled) {
       program = std::make_shared<xrt::bo>(
           device, static_cast<size_t>(cmd::kOverlayProgramWords) * 4,
@@ -434,7 +440,9 @@ struct Runner::Impl {
           dynamic_span.bytes = tr.length_words * 4;
           span = &dynamic_span;
         } else if (patch.kind == kPad) {
-          continue;
+          if (train.attention_gains.bytes == 0) continue;
+          dynamic_span = train.attention_gains;
+          span = &dynamic_span;
         } else {
           continue;
         }
@@ -497,7 +505,7 @@ TrainWeights Runner::prepare(const Train& train, const WeightSource* sources,
   // already-prepared sources keep the old per-group copy path.
   std::vector<std::vector<uint8_t>> tile_blobs(count);
   std::vector<size_t> tile_counts(count, 0);
-  size_t tile_bytes = 0;
+  std::vector<size_t> source_tile_bytes(count, 0);
   bool any_tile = false;
   for (size_t i = 0; i < count; ++i) {
     const WeightSource& source = sources[i];
@@ -522,7 +530,9 @@ TrainWeights Runner::prepare(const Train& train, const WeightSource* sources,
         }
         const int64_t stride =
             source.stride > 0 ? source.stride : (source.rows / 32) * 18;
-        tile_bytes = spiral::next::q4_0_nmajor::kPackedTileBytes;
+        const size_t tile_bytes =
+            spiral::next::q4_0_nmajor::kPackedTileBytes;
+        source_tile_bytes[i] = tile_bytes;
         tile_counts[i] = static_cast<size_t>(source.rows) / 64;
         tile_blobs[i].resize(tile_counts[i] * tile_bytes);
         const int64_t bytes = spiral::next::q4_0_nmajor::repack_weights(
@@ -536,7 +546,9 @@ TrainWeights Runner::prepare(const Train& train, const WeightSource* sources,
           throw std::runtime_error("Q6_K prepare expects 256-row multiples");
         }
         const int64_t stride = source.stride > 0 ? source.stride : 210;
-        tile_bytes = spiral::quants::q6_k::kPackedTransportTileBytes;
+        const size_t tile_bytes =
+            spiral::quants::q6_k::kPackedTransportTileBytes;
+        source_tile_bytes[i] = tile_bytes;
         tile_counts[i] = static_cast<size_t>(source.rows) / 256;
         tile_blobs[i].resize(tile_counts[i] * tile_bytes);
         const int64_t bytes = spiral::quants::q6_k::repack_weights(
@@ -562,22 +574,32 @@ TrainWeights Runner::prepare(const Train& train, const WeightSource* sources,
     if (!span.bytes) continue;
     if (any_tile) {
       const size_t slot_bytes = static_cast<size_t>(kSpW) * 4;
-      if (tile_bytes == 0 || slot_bytes < tile_bytes) {
-        throw std::runtime_error("split object is too small for a tile");
-      }
-      const size_t tiles_per_object = slot_bytes / tile_bytes;
+      size_t tile_bytes = 0;
+      size_t tile_rows = 0;
       size_t group_sources = 0;
       int32_t max_col_tile = -1;
       for (size_t candidate = 0; candidate < count; ++candidate) {
         const WeightSource& source = sources[candidate];
         if (source.group == static_cast<int32_t>(g) ||
             source.group < 0) {
+          if (source_tile_bytes[candidate] == 0) continue;
+          if (tile_bytes == 0) {
+            tile_bytes = source_tile_bytes[candidate];
+            tile_rows = source.format == 2 ? 64 : 256;
+          } else if (tile_bytes != source_tile_bytes[candidate]) {
+            throw std::runtime_error(
+                "mixed weight formats inside one group");
+          }
           ++group_sources;
           if (source.col_tile > max_col_tile) {
             max_col_tile = source.col_tile;
           }
         }
       }
+      if (tile_bytes == 0 || slot_bytes < tile_bytes) {
+        throw std::runtime_error("split object is too small for a tile");
+      }
+      const size_t tiles_per_object = slot_bytes / tile_bytes;
       size_t col_tiles = 0;
       if (max_col_tile >= 0) {
         col_tiles = static_cast<size_t>(max_col_tile + 1);
@@ -645,7 +667,34 @@ TrainWeights Runner::prepare(const Train& train, const WeightSource* sources,
         if (row_tile >= tile_counts[source_index]) {
           throw std::runtime_error("not enough weight tiles for split object");
         }
-        return tile_blobs[source_index].data() + row_tile * tile_bytes;
+        size_t canonical_tile = row_tile;
+        if (sources[source_index].row_layout == 1) {
+          const size_t tr = sources[source_index].format == 2 ? 64 : 256;
+          const size_t rows = static_cast<size_t>(sources[source_index].rows);
+          if (rows != 4096 || 256 % tr != 0) {
+            throw std::runtime_error("invalid attention row layout");
+          }
+          const size_t block_tiles = 256 / tr;
+          const size_t p = row_tile / block_tiles;
+          const size_t j = row_tile % block_tiles;
+          if (p >= 16) {
+            throw std::runtime_error("attention row layout out of range");
+          }
+          const size_t side = p / 8;
+          const size_t ps = p % 8;
+          const size_t half = ps / 4;
+          const size_t head_in_side = ps % 4;
+          const size_t head = side * 4 + head_in_side;
+          const size_t head_tiles = 512 / tr;
+          canonical_tile = head * head_tiles + half * block_tiles + j;
+          if (canonical_tile >= tile_counts[source_index]) {
+            throw std::runtime_error("attention row layout overflow");
+          }
+        } else if (sources[source_index].row_layout != 0) {
+          throw std::runtime_error("unknown weight row layout");
+        }
+        return tile_blobs[source_index].data() +
+               canonical_tile * source_tile_bytes[source_index];
       };
 
       const bool legacy_k = train.wave_k_tiles.empty();
@@ -817,6 +866,9 @@ TrainTicket Runner::submit(const Train& train, const TrainWeights& weights,
       throw std::runtime_error("weight span outside prepared weights");
     }
   }
+  if (train.attention_gains.bytes != 0) {
+    input_spans.push_back(train.attention_gains);
+  }
   for (const Wave& wave : train.waves) {
     if (wave.groups.size() != kGroups) {
       throw std::runtime_error(
@@ -842,6 +894,14 @@ TrainTicket Runner::submit(const Train& train, const TrainWeights& weights,
     throw std::runtime_error("train has no config spans");
   }
   if (!buffers.configs) throw std::runtime_error("missing config buffer");
+  if (train.attention_gains.bytes != 0) {
+    if (train.attention_gains.offset + train.attention_gains.bytes >
+        buffers.io_bytes) {
+      throw std::runtime_error("attention gains span outside io buffer");
+    }
+    io_end = std::max(io_end, train.attention_gains.offset +
+                                  train.attention_gains.bytes);
+  }
   if (io_end == 0) io_end = kBcW * 4;
   if (io_end % 4 != 0) throw std::runtime_error("io buffer not aligned");
   if (!buffers.io) throw std::runtime_error("missing io buffer");

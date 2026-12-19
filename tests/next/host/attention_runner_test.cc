@@ -107,9 +107,12 @@ int main(int argc, char** argv) {
   constexpr int kComputes = 4;
   const int kInputWords = static_cast<int>(io.size());
   const int q_payload_words = 6 * kBcW;
+  const int gains_word = static_cast<int>(meta.at("gains_word"));
   const size_t q_bytes = static_cast<size_t>(q_obj) * 4;
   const size_t config_bytes = static_cast<size_t>(kBcW) * 4;
   Train train;
+  train.attention_gains = Span{static_cast<size_t>(gains_word) * 4,
+                               static_cast<size_t>(kBcW) * 4};
   train.weights.resize(kGroups);
   train.waves.resize(2);
   Wave& pre = train.waves[0];

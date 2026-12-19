@@ -26,6 +26,7 @@ inline constexpr int kSrcAttnTailRows = 110;
 
 inline constexpr uint32_t kAttnFlagHasKvWrite = 1u << 0;
 inline constexpr uint32_t kAttnFlagDense = 1u << 1;
+inline constexpr uint32_t kAttnFlagVectorGain = 1u << 2;
 
 struct AttentionSourceConfig {
   int32_t head_dim = 0;

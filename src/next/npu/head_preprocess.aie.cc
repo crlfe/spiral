@@ -75,6 +75,66 @@ static inline void norm_copy(const bfloat16* src, float scale,
   }
 }
 
+using FVec = aie::vector<float, kLane>;
+
+static inline BfVec scaled_gain(const bfloat16* gain, float scale) {
+  const BfVec gb = aie::load_v<kLane>(gain);
+  const FVec gf = aie::accum<accfloat, kLane>(gb).template to_vector<float>();
+  const FVec sf = aie::broadcast<float, kLane>(scale);
+  const FVec product = aie::mul(gf, sf);
+  return aie::accum<accfloat, kLane>(product).template to_vector<bfloat16>();
+}
+
+static inline void norm_rope_gain(const bfloat16* src, const bfloat16* cs,
+                                  const bfloat16* gain, float scale, int half,
+                                  bfloat16* dst) {
+  #pragma unroll 1
+  for (int j = 0; j < half; j += kLane) {
+    const BfVec ge = scaled_gain(gain + j, scale);
+    const BfVec go = scaled_gain(gain + half + j, scale);
+    const BfVec ev = aie::mul(
+        aie::load_v<kLane>(src + j), ge).template to_vector<bfloat16>();
+    const BfVec od = aie::mul(
+        aie::load_v<kLane>(src + half + j), go)
+        .template to_vector<bfloat16>();
+    const BfVec c = aie::load_v<kLane>(cs + j);
+    const BfVec s = aie::load_v<kLane>(cs + half + j);
+    const BfVec rot_e = aie::sub(aie::mul(ev, c), aie::mul(od, s))
+        .template to_vector<bfloat16>();
+    const BfVec rot_o = aie::add(aie::mul(ev, s), aie::mul(od, c))
+        .template to_vector<bfloat16>();
+    aie::store_v(dst + j, rot_e);
+    aie::store_v(dst + half + j, rot_o);
+  }
+}
+
+static inline void preprocess_rows_gain(const bfloat16* raw_qkv,
+                                        const bfloat16* rope_cs,
+                                        const bfloat16* gain_vec,
+                                        bfloat16* q_out, bfloat16* kv_out,
+                                        int head_dim, float inv_dim,
+                                        float eps) {
+  const auto prev_rounding = aie::swap_rounding(aie::rounding_mode::conv_even);
+  const int half = head_dim >> 1;
+  constexpr int kRows = 10;  // 8 Q heads, shared K, shared V
+  const bfloat16* q_gain = gain_vec;
+  const bfloat16* k_gain = gain_vec + head_dim;
+  #pragma unroll 1
+  for (int h = 0; h < kRows; ++h) {
+    const bfloat16* src = raw_qkv + h * head_dim;
+    const float mean = next_smul(sum_sq_bf16(src, head_dim), inv_dim);
+    const float scale = aie::invsqrt(mean + eps);
+    if (h == 9) {
+      norm_copy(src, scale, head_dim, kv_out + head_dim);
+    } else {
+      const bfloat16* gain = h == 8 ? k_gain : q_gain;
+      bfloat16* dst = h == 8 ? kv_out : q_out + h * head_dim;
+      norm_rope_gain(src, rope_cs, gain, scale, half, dst);
+    }
+  }
+  aie::set_rounding(prev_rounding);
+}
+
 static inline void preprocess_rows(const bfloat16* raw_qkv,
                                    const bfloat16* rope_cs,
                                    bfloat16* q_out, bfloat16* kv_out,
@@ -101,15 +161,19 @@ static inline void preprocess_rows(const bfloat16* raw_qkv,
 }  // namespace
 
 #ifdef ATTN_PROD_SCRATCH
-extern "C" void decode_head_preprocess(bfloat16* scratch, int32_t raw_off,
-                                       int32_t rope_off, int32_t q_off,
-                                       int32_t kv_off, const int32_t* cfg) {
+extern "C" void decode_head_preprocess_gain(bfloat16* scratch,
+                                            int32_t raw_off,
+                                            int32_t rope_off,
+                                            int32_t gain_off,
+                                            int32_t q_off,
+                                            int32_t kv_off,
+                                            const int32_t* cfg) {
   const int head_dim = cfg[ATTN_CFG_HEAD_DIM];
-  preprocess_rows(scratch + raw_off, scratch + rope_off, scratch + q_off,
-                  scratch + kv_off, head_dim,
-                  bits_to_float(cfg[ATTN_CFG_INV_DIM]),
-                  bits_to_float(cfg[ATTN_CFG_Q_GAIN]),
-                  bits_to_float(cfg[ATTN_CFG_K_GAIN]));
+  preprocess_rows_gain(scratch + raw_off, scratch + rope_off,
+                       scratch + gain_off, scratch + q_off,
+                       scratch + kv_off, head_dim,
+                       bits_to_float(cfg[ATTN_CFG_INV_DIM]),
+                       bits_to_float(cfg[39]));
 }
 #else
 // cfg: [head_dim, float_bits(inv_dim), float_bits(q_gain),

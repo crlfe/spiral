@@ -398,3 +398,49 @@ A separate K=2816 Q6_K fixture (`token_embd` head shape) currently differs
 from the strict smoke ULP gate by 23 bf16 ULP at one near-zero element
 (abs 0.0007); it is independent of the overlay (the non-overlay Q6_K template
 shows the same value) and was not adopted as an overlay acceptance case.
+
+## Attention planner/backend integration and vector norm gains
+
+Measured 2026-12-19 on the attached NPU. Gemma 4's per-head Q/K RMS norm
+weights are per-dimension vectors, so the head preprocess kernel now takes a
+`q_gain[D] | k_gain[D]` payload and applies the vector gains in f32 before the
+NEOX half rotation; the scalar-gain path is retained only for the standalone
+probes. The attention template gains one input packet for those vectors. The
+Q/K/V projection, preprocess, cache append, streaming attention, and O
+projection are fused into one four-wave train per layer (wave 0 matmul,
+wave 1 preprocess, wave 2 attention, wave 3 matmul).
+
+Build (`run_attention_test.py` geometry, Q4_0 template, cache hash
+`384932082ec15c1896d0fa1b`):
+
+| property                           |                                                       value |
+| :--------------------------------- | ----------------------------------------------------------: |
+| compute-tile `.text`               |                                        15,584 B of 16,384 B |
+| free program memory                |                                                       800 B |
+| `decode_head_preprocess_gain`      |                                                     1,552 B |
+| preprocess stack frame             |                                                       576 B |
+| max tile stack frame (`q4_0_tile`) |                                                     4,544 B |
+| attention fixture errors           |     SWA 0.0118383 / dense 0.00790373 (unchanged tolerances) |
+
+The mixed overlay template keeps the resident `.text` at 11,232 B against the
+11,392 B resident limit (`0x2c80`), leaving 160 B resident headroom; the Q4_0
+and Q6_K slot images are unchanged (4,448 B / 2,512 B, slot capacity 4,992 B).
+`run_smoke.py`, `run_attention_test.py`, `run_mixed_smoke.py`, and
+`SPIRAL_OVERLAY_REPS=5 python tests/next/host/run_overlay_test.py` pass.
+
+End-to-end Gemma 4 E2B Q4_0 check with the mixed template (cache hash
+`7b7c03c9d1db70ccf97f738e`) and
+`llama-completion -m gemma-4-E2B_q4_0-it.gguf --device Spiral0 -ngl 999
+-no-cnv --ignore-eos --temp 0 -n 64 -p "The capital of France is"`:
+
+| device              | prompt eval, 6 tokens | eval, 63 runs | generated text |
+| :------------------ | --------------------: | ------------: | :------------- |
+| NPU (`Spiral0`)     | 131.97 ms             | 2864.78 ms    | equal          |
+| CPU (`--device none`) | 26.47 ms            | 1385.40 ms    | baseline       |
+
+The 64-token greedy output is byte-identical between NPU and CPU. These are
+measured wall-clock values; no clock conversion is implied.
+
+The matcher fuses all 35 attention layers and skips their norm/RoPE/cache/flash
+nodes on the CPU fallback. `SPIRAL_NEXT_NO_ATTN=1` restores the matmul-only
+planner path for A/B comparison.

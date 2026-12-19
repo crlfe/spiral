@@ -6,6 +6,7 @@
 #include "runner.h"
 #include "spiral_planner.h"
 #include "train_template.h"
+#include "next/host/rope_table.h"
 
 #include <algorithm>
 #include <chrono>
@@ -277,6 +278,7 @@ bool optimize(Cache& cache, ggml_cgraph* cgraph) {
         mix(static_cast<uint64_t>(source.compute));
         mix(static_cast<uint64_t>(source.col_tile));
         mix(static_cast<uint64_t>(source.chunk));
+        mix(static_cast<uint64_t>(source.row_layout));
       }
       for (int32_t node_index : pt.node_indices) {
         if (node_index < 0 || node_index >= cgraph->n_nodes) continue;
@@ -287,7 +289,10 @@ bool optimize(Cache& cache, ggml_cgraph* cgraph) {
       }
       return h;
     };
-    Planner planner;
+    PlannerOptions planner_options;
+    planner_options.allow_npu_attention =
+        std::getenv("SPIRAL_NEXT_NO_ATTN") == nullptr;
+    Planner planner(planner_options);
     PlannedGraph planned = planner.plan(*cgraph);
     const double plan_done = opt_profile ? opt_us() : 0.0;
     if (debug) {
@@ -304,8 +309,13 @@ bool optimize(Cache& cache, ggml_cgraph* cgraph) {
                      static_cast<long long>(n->src[0]->ne[1]),
                      static_cast<int>(n->src[1]->type));
       }
-      std::fprintf(stderr, "spiral next debug: planned trains=%zu\n",
-                   planned.trains.size());
+      size_t attention_trains = 0;
+      for (const auto& t : planned.trains) {
+        if (t.attention.enabled) ++attention_trains;
+      }
+      std::fprintf(stderr,
+                   "spiral next debug: planned trains=%zu attention=%zu\n",
+                   planned.trains.size(), attention_trains);
     }
     if (planned.trains.empty()) return false;
 
@@ -442,6 +452,82 @@ bool run_cpu_range(ggml_backend* cpu, ggml_cgraph* cgraph, int32_t node,
   return ggml_backend_graph_compute(cpu, &sub) == GGML_STATUS_SUCCESS;
 }
 
+bool read_i32_at(const ggml_tensor* tensor, int64_t index, int32_t& out,
+                 int depth = 0) {
+  if (tensor == nullptr || depth > 16 || index < 0) return false;
+  if (tensor->op == GGML_OP_NONE) {
+    if (tensor->type != GGML_TYPE_I32 || tensor->data == nullptr) {
+      return false;
+    }
+    if (index >= tensor->ne[0] * tensor->ne[1] * tensor->ne[2] * tensor->ne[3]) {
+      return false;
+    }
+    out = static_cast<const int32_t*>(tensor->data)[index];
+    return true;
+  }
+  if (tensor->op == GGML_OP_RESHAPE || tensor->op == GGML_OP_VIEW ||
+      tensor->op == GGML_OP_CPY) {
+    return read_i32_at(tensor->src[0], index, out, depth + 1);
+  }
+  if (tensor->op == GGML_OP_GET_ROWS) {
+    const ggml_tensor* src = tensor->src[0];
+    const ggml_tensor* ids = tensor->src[1];
+    if (src == nullptr || ids == nullptr || ids->type != GGML_TYPE_I32 ||
+        ids->data == nullptr) {
+      return false;
+    }
+    const int64_t row_len = src->ne[0] > 0 ? src->ne[0] : 1;
+    const int64_t id_index = index / row_len;
+    const int64_t col = index % row_len;
+    const int64_t ids_count =
+        ids->ne[0] * ids->ne[1] * ids->ne[2] * ids->ne[3];
+    if (id_index >= ids_count) return false;
+    const int32_t row = static_cast<const int32_t*>(ids->data)[id_index];
+    if (row < 0) return false;
+    return read_i32_at(src, static_cast<int64_t>(row) * row_len + col,
+                       out, depth + 1);
+  }
+  return false;
+}
+
+bool resolve_attention_position(const ggml_cgraph* cgraph,
+                                const spiral::next::AttentionTrainInfo& info,
+                                int64_t row, int32_t& out) {
+  if (cgraph == nullptr || info.rope_node_index < 0 ||
+      info.rope_node_index >= cgraph->n_nodes) {
+    return false;
+  }
+  const ggml_tensor* rope = cgraph->nodes[info.rope_node_index];
+  if (rope == nullptr || rope->op != GGML_OP_ROPE ||
+      rope->src[1] == nullptr) {
+    return false;
+  }
+  return read_i32_at(rope->src[1], row, out);
+}
+
+bool write_gain_bf16(const ggml_tensor* gain, uint8_t* dst, int32_t dim) {
+  if (gain == nullptr || gain->data == nullptr || dim <= 0 ||
+      gain->ne[0] != dim) {
+    return false;
+  }
+  if (gain->type == GGML_TYPE_F32) {
+    ggml_fp32_to_bf16_row_ref(
+        static_cast<const float*>(gain->data),
+        reinterpret_cast<ggml_bf16_t*>(dst), dim);
+    return true;
+  }
+  if (gain->type == GGML_TYPE_BF16) {
+    std::memcpy(dst, gain->data, static_cast<size_t>(dim) * 2);
+    return true;
+  }
+  return false;
+}
+
+void fill_ones_bf16(uint8_t* dst, int32_t dim) {
+  auto* out = reinterpret_cast<uint16_t*>(dst);
+  for (int32_t i = 0; i < dim; ++i) out[i] = 0x3f80u;
+}
+
 bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
                    std::vector<std::vector<uint16_t>>& deferred) {
   if (cache.runner == nullptr || entry.chunks.empty() ||
@@ -506,6 +592,7 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
       return false;
     }
     if (chunk.planned.prenorm.enabled != prenorm) return false;
+    if (chunk.planned.attention.enabled && batch_rows != 1) return false;
   }
   if (prenorm && (batch_rows != 1 || total_rows != 1)) return false;
 
@@ -749,12 +836,80 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
                       std::min(input.bytes, wave_input_bytes[wave]));
         }
       }
+      int32_t attention_position = 0;
+      if (chunk.planned.attention.enabled) {
+        const auto& ai = chunk.planned.attention;
+        if (!resolve_attention_position(cgraph, ai, row,
+                                        attention_position)) {
+          return false;
+        }
+        if (ai.rope_node_index < 0 || ai.rope_node_index >= cgraph->n_nodes) {
+          return false;
+        }
+        const ggml_tensor* rope = cgraph->nodes[ai.rope_node_index];
+        if (rope == nullptr || rope->op != GGML_OP_ROPE ||
+            ai.head_dim <= 0) {
+          return false;
+        }
+        const int32_t rope_dims = static_cast<int32_t>(rope->op_params[1]);
+        if (rope_dims != ai.head_dim) return false;
+        float freq_base = 0.0f;
+        float freq_scale = 1.0f;
+        std::memcpy(&freq_base, rope->op_params + 5, sizeof(freq_base));
+        std::memcpy(&freq_scale, rope->op_params + 6, sizeof(freq_scale));
+        const float* factors = nullptr;
+        if (rope->src[2] != nullptr && rope->src[2]->data != nullptr) {
+          if (rope->src[2]->type != GGML_TYPE_F32 ||
+              rope->src[2]->ne[0] < ai.head_dim / 2) {
+            return false;
+          }
+          factors = static_cast<const float*>(rope->src[2]->data);
+        }
+        const size_t rope_bytes =
+            static_cast<size_t>(ai.head_dim) * sizeof(uint16_t);
+        if (ai.rope_offset_bytes + rope_bytes > chunk.io.size()) {
+          return false;
+        }
+        spiral::next::fill_rope_table_bf16(
+            static_cast<float>(attention_position), freq_base, ai.head_dim,
+            factors,
+            reinterpret_cast<uint16_t*>(
+                chunk.io.data() + ai.rope_offset_bytes),
+            freq_scale);
+        const size_t gain_bytes =
+            static_cast<size_t>(ai.head_dim) * 2 * 2;
+        if (ai.gains_offset_bytes + gain_bytes > chunk.io.size()) {
+          return false;
+        }
+        uint8_t* gains = chunk.io.data() + ai.gains_offset_bytes;
+        const ggml_tensor* q_mul =
+            ai.q_norm_mul_node >= 0 && ai.q_norm_mul_node < cgraph->n_nodes
+                ? cgraph->nodes[ai.q_norm_mul_node]
+                : nullptr;
+        const ggml_tensor* k_mul =
+            ai.k_norm_mul_node >= 0 && ai.k_norm_mul_node < cgraph->n_nodes
+                ? cgraph->nodes[ai.k_norm_mul_node]
+                : nullptr;
+        if (q_mul == nullptr ||
+            !write_gain_bf16(q_mul->src[1], gains, ai.head_dim)) {
+          return false;
+        }
+        uint8_t* k_dst = gains + static_cast<size_t>(ai.head_dim) * 2;
+        if (k_mul != nullptr) {
+          if (!write_gain_bf16(k_mul->src[1], k_dst, ai.head_dim)) {
+            return false;
+          }
+        } else {
+          fill_ones_bf16(k_dst, ai.head_dim);
+        }
+      }
       HostBuffers buffers;
       buffers.configs = chunk.planned.config_words.data();
       buffers.configs_bytes =
           chunk.planned.config_words.size() * sizeof(uint32_t);
       buffers.io = chunk.io.data();
       buffers.io_bytes = chunk.io.size();
+      buffers.position = attention_position;
       tickets.push_back(cache.runner->submit(chunk.planned.train,
                                              *chunk.weights, buffers));
     }

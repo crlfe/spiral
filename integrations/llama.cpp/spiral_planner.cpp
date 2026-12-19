@@ -4,6 +4,8 @@
 
 #include "ggml-impl.h"
 #include "train_template.h"
+#include "next/host/attention_config.h"
+#include "next/host/cache_layout.h"
 
 #include <algorithm>
 #include <cmath>
@@ -11,6 +13,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 
 namespace spiral::next {
 namespace {
@@ -405,6 +408,38 @@ void merge_sequential(PlannedTrain& a, PlannedTrain& b) {
   }
   for (int32_t node : b.node_indices) a.node_indices.push_back(node);
   a.io_bytes += share_input ? b.io_bytes - b_input_end : b.io_bytes;
+}
+
+}  // namespace
+
+namespace {
+
+bool tensor_reaches(const ggml_tensor* tensor, const ggml_tensor* target,
+                    int depth) {
+  if (tensor == nullptr || target == nullptr) return false;
+  if (tensor == target) return true;
+  if (depth <= 0) return false;
+  for (int s = 0; s < GGML_MAX_SRC; ++s) {
+    const ggml_tensor* src = tensor->src[s];
+    if (src == nullptr) continue;
+    if (tensor_reaches(src, target, depth - 1)) return true;
+  }
+  return false;
+}
+
+const ggml_tensor* tensor_leaf(const ggml_tensor* tensor) {
+  const ggml_tensor* t = tensor;
+  for (int depth = 0; t != nullptr && depth < 32; ++depth) {
+    if (t->op == GGML_OP_NONE || t->src[0] == nullptr) return t;
+    if (t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE ||
+        t->op == GGML_OP_RESHAPE || t->op == GGML_OP_TRANSPOSE ||
+        t->op == GGML_OP_CPY) {
+      t = t->src[0];
+      continue;
+    }
+    return t;
+  }
+  return nullptr;
 }
 
 }  // namespace
@@ -1024,11 +1059,782 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     return true;
   };
 
+  std::unordered_map<const ggml_tensor*, int32_t> node_index_map;
+  for (int32_t j = 0; j < graph.n_nodes; ++j) {
+    if (graph.nodes[j] != nullptr) {
+      node_index_map.emplace(graph.nodes[j], j);
+    }
+  }
+
+  // Fuse a Gemma 4 attention block (Q/K/V projections, norm/RoPE, KV cache
+  // append, streaming attention, and the output projection) into one train.
+  struct AttentionCacheInfo {
+    int32_t head_dim = 0;
+    int32_t window = 0;
+    int32_t max_keys = 0;
+    int32_t base_words = 0;
+  };
+  std::vector<AttentionCacheInfo> attention_caches;
+  std::unordered_map<std::string, int32_t> attention_cache_by_name;
+  size_t next_cache_word = 0;
+
+  auto build_attention_train = [&](int32_t q_index,
+                                   PlannedTrain& train) -> bool {
+    if (q_index < 0 || q_index >= graph.n_nodes) return false;
+    const ggml_tensor* q_node = graph.nodes[q_index];
+    if (q_node == nullptr || q_node->op != GGML_OP_MUL_MAT) return false;
+    const ggml_tensor* wq = q_node->src[0];
+    const ggml_tensor* q_in = q_node->src[1];
+    auto supported_weight = [&](const ggml_tensor* w) {
+      return w != nullptr && w->data != nullptr && w->nb[1] > 0 &&
+             (w->type == GGML_TYPE_Q4_0 || w->type == GGML_TYPE_Q6_K);
+    };
+    if (!supported_weight(wq) || q_in == nullptr) return false;
+    const int64_t hid = wq->ne[0];
+    const int64_t q_cols = wq->ne[1];
+    if (hid <= 0 || q_cols <= 0 || q_cols % 8 != 0 ||
+        hid % 128 != 0) {
+      return false;
+    }
+    const int64_t head_dim = q_cols / 8;
+    if (head_dim != 256 && head_dim != 512) return false;
+    const int32_t D = static_cast<int32_t>(head_dim);
+
+    // Locate the flash attention node for this Q projection.
+    int32_t fa_index = -1;
+    const ggml_tensor* fa_node = nullptr;
+    for (int32_t j = q_index + 1;
+         j < graph.n_nodes && j < q_index + 120; ++j) {
+      const ggml_tensor* n = graph.nodes[j];
+      if (n == nullptr || n->op != GGML_OP_FLASH_ATTN_EXT) continue;
+      if (tensor_reaches(n->src[0], q_node, 10)) {
+        fa_index = j;
+        fa_node = n;
+        break;
+      }
+    }
+    if (fa_node == nullptr || fa_node->ne[0] != head_dim) return false;
+
+    // Locate the output projection consuming the attention result.
+    int32_t o_index = -1;
+    const ggml_tensor* o_node = nullptr;
+    for (int32_t j = fa_index + 1;
+         j < graph.n_nodes && j < fa_index + 40; ++j) {
+      const ggml_tensor* n = graph.nodes[j];
+      if (n == nullptr || n->op != GGML_OP_MUL_MAT) continue;
+      const ggml_tensor* wo = n->src[0];
+      if (!supported_weight(wo) || wo->ne[0] != q_cols ||
+          wo->ne[1] != hid || n->src[1] == nullptr) {
+        continue;
+      }
+      if (tensor_reaches(n->src[1], fa_node, 6)) {
+        o_index = j;
+        o_node = n;
+        break;
+      }
+    }
+    if (o_node == nullptr) return false;
+
+    // Find the Q RoPE node and the Q norm gain multiply.
+    int32_t q_rope_index = -1;
+    int32_t q_norm_mul_index = -1;
+    for (int32_t j = q_index + 1; j < o_index; ++j) {
+      const ggml_tensor* n = graph.nodes[j];
+      if (n == nullptr || n->op != GGML_OP_ROPE) continue;
+      if (!tensor_reaches(n->src[0], q_node, 8)) continue;
+      q_rope_index = j;
+      const ggml_tensor* mul = n->src[0];
+      if (mul != nullptr && mul->op == GGML_OP_MUL &&
+          mul->src[0] != nullptr && mul->src[0]->op == GGML_OP_RMS_NORM &&
+          mul->src[1] != nullptr) {
+        for (int32_t k = q_index; k < o_index; ++k) {
+          if (graph.nodes[k] == mul) {
+            q_norm_mul_index = k;
+            break;
+          }
+        }
+      }
+      break;
+    }
+    if (q_rope_index < 0 || q_norm_mul_index < 0) return false;
+
+    // Discover K/V projections if this layer owns its KV cache.
+    struct Projection {
+      int32_t index = -1;
+      const ggml_tensor* node = nullptr;
+      const ggml_tensor* weight = nullptr;
+    };
+    std::vector<Projection> kv_projections;
+    for (int32_t j = q_index + 1; j < o_index; ++j) {
+      const ggml_tensor* n = graph.nodes[j];
+      if (n == nullptr || n->op != GGML_OP_MUL_MAT || n == q_node) continue;
+      const ggml_tensor* w = n->src[0];
+      if (w == nullptr || n->src[1] != q_in) continue;
+      if (w->ne[0] != hid || w->ne[1] != head_dim) continue;
+      if (!supported_weight(w)) return false;
+      kv_projections.push_back({j, n, w});
+    }
+    int32_t k_index = -1, v_index = -1, k_rope_index = -1;
+    const ggml_tensor* wk = nullptr;
+    const ggml_tensor* wv = nullptr;
+    int k_norm_mul_index = -1;
+    if (!kv_projections.empty()) {
+      if (kv_projections.size() != 2) return false;
+      for (int32_t j = q_index + 1; j < o_index && k_index < 0; ++j) {
+        const ggml_tensor* n = graph.nodes[j];
+        if (n == nullptr || n->op != GGML_OP_ROPE) continue;
+        for (const Projection& p : kv_projections) {
+          if (tensor_reaches(n->src[0], p.node, 8)) {
+            k_index = p.index;
+            wk = p.weight;
+            k_rope_index = j;
+            const ggml_tensor* mul = n->src[0];
+            if (mul != nullptr && mul->op == GGML_OP_MUL &&
+                mul->src[0] != nullptr &&
+                mul->src[0]->op == GGML_OP_RMS_NORM &&
+                mul->src[1] != nullptr) {
+              for (int32_t k = q_index; k < o_index; ++k) {
+                if (graph.nodes[k] == mul) {
+                  k_norm_mul_index = k;
+                  break;
+                }
+              }
+            }
+            break;
+          }
+        }
+      }
+      if (k_index < 0 || wk == nullptr || k_rope_index < 0) return false;
+      for (const Projection& p : kv_projections) {
+        if (p.index == k_index) continue;
+        v_index = p.index;
+        wv = p.weight;
+      }
+      if (v_index < 0 || wv == nullptr) return false;
+    }
+    const bool own_kv = k_index >= 0;
+    const int32_t q_format = wq->type == GGML_TYPE_Q4_0 ? 2 : 14;
+
+    // Locate the persistent cache source used by flash attention.
+    const ggml_tensor* cache_k_leaf = tensor_leaf(fa_node->src[1]);
+    const ggml_tensor* cache_v_leaf = tensor_leaf(fa_node->src[2]);
+    if (cache_k_leaf == nullptr || cache_v_leaf == nullptr ||
+        cache_k_leaf->name[0] == '\0') {
+      return false;
+    }
+    const std::string cache_key(cache_k_leaf->name);
+    int32_t cache_index = -1;
+    if (own_kv) {
+      bool found_set_rows = false;
+      for (int32_t j = q_index; j <= o_index; ++j) {
+        const ggml_tensor* n = graph.nodes[j];
+        if (n != nullptr && n->op == GGML_OP_SET_ROWS &&
+            (n->src[2] == cache_k_leaf || n->src[2] == cache_v_leaf)) {
+          found_set_rows = true;
+          break;
+        }
+      }
+      if (!found_set_rows || attention_cache_by_name.count(cache_key) != 0) {
+        if (!found_set_rows) return false;
+      }
+      AttentionCacheInfo ci;
+      ci.head_dim = D;
+      if (D == 256) {
+        ci.window = 512;
+        ci.max_keys = 512;
+      } else {
+        ci.window = 0;
+        int64_t capacity = cache_k_leaf->ne[1] > 0 ? cache_k_leaf->ne[1] : 4096;
+        if (capacity > 4096) capacity = 4096;
+        if (capacity <= 0) return false;
+        ci.max_keys = static_cast<int32_t>(capacity);
+      }
+      CacheLayerGeometry geom{ci.head_dim, ci.window, ci.max_keys};
+      const size_t words = cache_layer_words(geom);
+      if (words == 0 || next_cache_word + words > cmd::kCacheWords) {
+        return false;
+      }
+      ci.base_words = static_cast<int32_t>(next_cache_word);
+      next_cache_word += words;
+      cache_index = static_cast<int32_t>(attention_caches.size());
+      attention_caches.push_back(ci);
+      attention_cache_by_name.emplace(cache_key, cache_index);
+    } else {
+      auto it = attention_cache_by_name.find(cache_key);
+      if (it == attention_cache_by_name.end()) return false;
+      cache_index = it->second;
+      if (cache_index < 0 ||
+          cache_index >= static_cast<int32_t>(attention_caches.size()) ||
+          attention_caches[cache_index].head_dim != D) {
+        return false;
+      }
+    }
+    const AttentionCacheInfo cache_info = attention_caches[cache_index];
+
+    // Reject if any tensor produced in the fused node range has an external
+    // consumer (apart from the output projection result).
+    for (int32_t j = 0; j < graph.n_nodes; ++j) {
+      const ggml_tensor* n = graph.nodes[j];
+      if (n == nullptr) continue;
+      for (int32_t s = 0; s < GGML_MAX_SRC; ++s) {
+        const ggml_tensor* src = n->src[s];
+        if (src == nullptr) continue;
+        auto found = node_index_map.find(src);
+        if (found == node_index_map.end()) continue;
+        const int32_t producer = found->second;
+        if (producer < q_index || producer > o_index) continue;
+        if (src == o_node) continue;
+        if (j < q_index || j > o_index) {
+          const ggml_op producer_op = graph.nodes[producer]->op;
+          const ggml_op consumer_op = n->op;
+          const bool aux_producer =
+              producer_op == GGML_OP_RESHAPE ||
+              producer_op == GGML_OP_VIEW ||
+              producer_op == GGML_OP_CPY ||
+              producer_op == GGML_OP_GET_ROWS ||
+              producer_op == GGML_OP_PERMUTE;
+          const bool glue_consumer =
+              consumer_op == GGML_OP_ROPE ||
+              consumer_op == GGML_OP_FLASH_ATTN_EXT ||
+              consumer_op == GGML_OP_VIEW ||
+              consumer_op == GGML_OP_PERMUTE ||
+              consumer_op == GGML_OP_RESHAPE ||
+              consumer_op == GGML_OP_CPY ||
+              consumer_op == GGML_OP_GET_ROWS;
+          if (aux_producer && glue_consumer) continue;
+          return false;
+        }
+      }
+    }
+
+    // Attention scale and norm epsilon come from the graph nodes.
+    float scale = 1.0f;
+    if (fa_node->op_params[0] != 0) {
+      std::memcpy(&scale, fa_node->op_params, sizeof(scale));
+    }
+    float eps = 1.0e-6f;
+    const ggml_tensor* q_rope = graph.nodes[q_rope_index];
+    const ggml_tensor* q_norm_mul = graph.nodes[q_norm_mul_index];
+    if (q_norm_mul->src[0] != nullptr) {
+      const ggml_tensor* norm = q_norm_mul->src[0];
+      if (norm->op != GGML_OP_RMS_NORM) return false;
+      std::memcpy(&eps, norm->op_params, sizeof(eps));
+    }
+    const ggml_tensor* k_norm_mul =
+        k_norm_mul_index >= 0 ? graph.nodes[k_norm_mul_index] : nullptr;
+    if (own_kv && k_norm_mul == nullptr) return false;
+
+    const ggml_tensor* wo = o_node->src[0];
+    if (!supported_weight(wo)) return false;
+    const int32_t o_format = wo->type == GGML_TYPE_Q4_0 ? 2 : 14;
+    if (own_kv) {
+      const int32_t kv_format = wk->type == GGML_TYPE_Q4_0 ? 2 : 14;
+      if (wk->type != wq->type || wv->type != wq->type ||
+          kv_format != q_format) {
+        return false;
+      }
+    }
+
+    struct CacheGeometryOut {
+      int32_t head_dim = 0;
+      int32_t window = 0;
+      int32_t max_keys = 0;
+      int32_t cache_base_words = 0;
+    };
+    CacheGeometryOut cg{cache_info.head_dim, cache_info.window,
+                        cache_info.max_keys, cache_info.base_words};
+
+    const size_t groups = static_cast<size_t>(cmd::kGroups);
+    const size_t computes = static_cast<size_t>(cmd::kComputes);
+    const size_t ring_slots = static_cast<size_t>(cmd::kRingSlots);
+    const size_t sp_w = static_cast<size_t>(cmd::kSpW);
+    const size_t bc_w = static_cast<size_t>(cmd::kBcW);
+    const size_t out_w = static_cast<size_t>(cmd::kOutW);
+    const size_t slot_bytes = sp_w * 4;
+    const size_t config_bytes = bc_w * 4;
+    const size_t input_object_bytes = bc_w * 4;
+    const size_t output_col_tiles = static_cast<size_t>(cmd::kOutputColTiles);
+    const size_t max_col_tiles = static_cast<size_t>(cmd::kColTiles);
+    const size_t wave_rows = static_cast<size_t>(cmd::kWaveRows);
+    const size_t output_chunk_bytes =
+        ring_slots * computes * static_cast<size_t>(cmd::kOutW) * 4;
+
+    auto tile_for_format = [](int32_t fmt) -> size_t {
+      return fmt == 2 ? size_t{576} : size_t{3392};
+    };
+    auto rows_for_format = [](int32_t fmt) -> size_t {
+      return fmt == 2 ? size_t{64} : size_t{256};
+    };
+    if (rows_for_format(q_format) == 0 ||
+        wave_rows % rows_for_format(q_format) != 0 ||
+        hid % static_cast<int64_t>(rows_for_format(q_format)) != 0 ||
+        wave_rows % rows_for_format(o_format) != 0 ||
+        q_cols % static_cast<int64_t>(rows_for_format(o_format)) != 0) {
+      return false;
+    }
+
+    const size_t k_tiles_qkv =
+        static_cast<size_t>(hid) / rows_for_format(q_format);
+    const size_t k_tiles_o =
+        static_cast<size_t>(q_cols) / rows_for_format(o_format);
+    const size_t wave_k_tiles_qkv = wave_rows / rows_for_format(q_format);
+    const size_t wave_k_tiles_o = wave_rows / rows_for_format(o_format);
+    const size_t k_objects_qkv =
+        (k_tiles_qkv + wave_k_tiles_qkv - 1) / wave_k_tiles_qkv;
+    const size_t padded_qkv =
+        k_objects_qkv + (k_objects_qkv % 2);
+    const size_t qkv_input_bytes = (padded_qkv + 1) * input_object_bytes;
+    const size_t k_objects_o =
+        (k_tiles_o + wave_k_tiles_o - 1) / wave_k_tiles_o;
+    const size_t padded_o = k_objects_o + (k_objects_o % 2);
+    const size_t o_input_bytes = (padded_o + 1) * input_object_bytes;
+
+    // IO buffer regions.
+    size_t io_cursor = 0;
+    const size_t act_off = io_cursor;
+    io_cursor += qkv_input_bytes;
+    const size_t raw_base = io_cursor;
+    const size_t raw_input_bytes = 6 * bc_w * 4;
+    io_cursor += raw_input_bytes;
+    const size_t q_obj_words = 2 * computes * out_w;
+    const size_t q_obj_bytes = q_obj_words * 4;
+    const size_t q0_off = io_cursor;
+    io_cursor += q_obj_bytes;
+    const size_t q1_off = io_cursor;
+    io_cursor += q_obj_bytes;
+    const size_t hidden_base = io_cursor;
+    io_cursor += o_input_bytes;
+    const size_t o_out_base = io_cursor;
+
+    // Active column tiles for the QKV matmul wave.
+    const size_t q_active = static_cast<size_t>(D) / 16;  // 16 or 32
+    const size_t kv_active = 16;
+    const size_t q_tiles = q_active * ring_slots * computes;
+    const size_t kv_tiles = static_cast<size_t>(D) / 16;
+    const size_t dup_tiles = kv_active * ring_slots * computes -
+                             2 * kv_tiles;
+    const size_t q_tail_start = q_tiles - dup_tiles;
+    const size_t q_out_bytes = (q_active / output_col_tiles) *
+                               output_chunk_bytes;
+
+    // Active column tiles for the output projection matmul wave.
+    const size_t o_total_units =
+        static_cast<size_t>(hid) / (computes * ring_slots * 16);
+    if (o_total_units == 0 || o_total_units > 6 * max_col_tiles) {
+      return false;
+    }
+    const size_t o_active_groups =
+        std::min<size_t>(6, o_total_units);
+    std::vector<size_t> o_active(o_active_groups, 0);
+    const size_t o_base_units = o_total_units / o_active_groups;
+    const size_t o_extra_units = o_total_units % o_active_groups;
+    for (size_t g = 0; g < o_active_groups; ++g) {
+      o_active[g] = o_base_units + (g < o_extra_units ? 1 : 0);
+      if (o_active[g] == 0 || o_active[g] > max_col_tiles) return false;
+    }
+
+    const size_t groups_active_qkv = own_kv ? 2 : 1;
+
+    // Weight span accounting per physical group.
+    std::vector<size_t> group_used_bytes(groups, 0);
+    std::vector<uint32_t> group_tail_words(groups, 0);
+    std::vector<Span> weight_spans(groups);
+    group_used_bytes[0] =
+        k_tiles_qkv * ring_slots * q_active * tile_for_format(q_format);
+    if (own_kv) {
+      group_used_bytes[1] =
+          k_tiles_qkv * ring_slots * kv_active * tile_for_format(q_format);
+    }
+    for (size_t lg = 0; lg < o_active_groups; ++lg) {
+      const size_t pg = 2 + lg;
+      group_used_bytes[pg] =
+          k_tiles_o * ring_slots * o_active[lg] * tile_for_format(o_format);
+    }
+    size_t weight_offset = 0;
+    for (size_t g = 0; g < groups; ++g) {
+      if (group_used_bytes[g] == 0) continue;
+      const size_t slots =
+          (group_used_bytes[g] + slot_bytes - 1) / slot_bytes;
+      const size_t group_bytes = computes * slots * slot_bytes;
+      group_tail_words[g] = static_cast<uint32_t>(
+          slots * sp_w - group_used_bytes[g] / 4);
+      weight_spans[g] = {weight_offset, group_bytes};
+      weight_offset += group_bytes;
+    }
+
+    const size_t waves_count = 4;
+    std::vector<Wave> waves(waves_count);
+    for (Wave& w : waves) w.groups.resize(groups);
+    waves[0].kind = WaveKind::matmul;
+    waves[0].format = q_format;
+    waves[1].kind = WaveKind::preprocess;
+    waves[2].kind = WaveKind::attention;
+    waves[3].kind = WaveKind::matmul;
+    waves[3].format = o_format;
+
+    std::vector<uint32_t> config_words(
+        waves_count * groups * bc_w, 0);
+    auto config_base = [&](size_t wave, size_t g) -> size_t {
+      return (wave * groups + g) * bc_w;
+    };
+    auto write_matmul_config = [&](size_t wave, size_t g, int32_t fmt,
+                                   size_t k_rows, size_t active,
+                                   bool chained, bool final_wave) {
+      const size_t tile_bytes = tile_for_format(fmt);
+      const size_t tile_words = tile_bytes / 4;
+      const size_t tile_rows = rows_for_format(fmt);
+      const size_t k_tiles_total = k_rows / tile_rows;
+      const size_t wave_k = wave_rows / tile_rows;
+      const size_t k_objects = (k_tiles_total + wave_k - 1) / wave_k;
+      const size_t padded = k_objects + (k_objects % 2);
+      const size_t block_pairs = padded / 2;
+      const size_t last_block_k =
+          k_tiles_total - (k_objects - 1) * wave_k;
+      const size_t object_tiles = slot_bytes / tile_bytes;
+      const size_t full_object_words = object_tiles * tile_words;
+      const size_t object_count =
+          active == 0 ? 0 : (active + object_tiles - 1) / object_tiles;
+      const size_t tail_first =
+          object_count == 0 ? 0 : (object_count - 1) * object_tiles;
+      const size_t tail_tiles =
+          object_count == 0 ? 0 : active - tail_first;
+      const uint32_t tail_words =
+          static_cast<uint32_t>(tail_tiles * tile_words);
+      const size_t active_chunks =
+          active == 0 ? 0
+                      : (active + output_col_tiles - 1) / output_col_tiles;
+      const size_t base = config_base(wave, g);
+      config_words[base + 0] = static_cast<uint32_t>(fmt);
+      config_words[base + 1] = 1;
+      config_words[base + 2] = final_wave ? 1 : 0;
+      config_words[base + 3] = 1;
+      config_words[base + 4] = static_cast<uint32_t>(object_tiles);
+      config_words[base + 5] = static_cast<uint32_t>(full_object_words);
+      config_words[base + 6] = static_cast<uint32_t>(wave_k);
+      config_words[base + 7] = static_cast<uint32_t>(k_objects);
+      config_words[base + 8] = static_cast<uint32_t>(block_pairs);
+      config_words[base + 10] = static_cast<uint32_t>(last_block_k);
+      config_words[base + 11] = static_cast<uint32_t>(k_tiles_total - 1);
+      config_words[base + 12] = static_cast<uint32_t>(k_tiles_total);
+      config_words[base + 13] = 0;
+      config_words[base + 16 + g] = static_cast<uint32_t>(active);
+      config_words[base + 24 + g] = group_tail_words[g];
+      config_words[base + 32 + g] = static_cast<uint32_t>(object_count);
+      config_words[base + 40 + g] = static_cast<uint32_t>(object_count / 2);
+      config_words[base + 48 + g] = static_cast<uint32_t>(object_count % 2);
+      config_words[base + 56 + g] = static_cast<uint32_t>(tail_first);
+      config_words[base + 64 + g] = static_cast<uint32_t>(tail_tiles);
+      config_words[base + 72 + g] = tail_words;
+      config_words[base + 80 + g] = static_cast<uint32_t>(active_chunks);
+      config_words[base + kSourceBatchRows] = 1;
+      config_words[base + kSourceChainedInput] = chained ? 1 : 0;
+      config_words[base + kSourceOutputColTiles] =
+          static_cast<uint32_t>(output_col_tiles);
+      config_words[base + kSourceWaveRows] =
+          static_cast<uint32_t>(wave_rows);
+      config_words[base + kSourceMaxColTiles] =
+          static_cast<uint32_t>(max_col_tiles);
+    };
+
+    // Wave 0: Q (and K/V for owning layers) projections into raw layout.
+    // Every physical group receives a config object and the shared activation
+    // input so the overlay image and gate are synchronized on all groups,
+    // even though only groups 0/1 produce columns in this layer.
+    for (size_t g = 0; g < groups; ++g) {
+      Group& group = waves[0].groups[g];
+      group.config = {config_base(0, g) * 4, config_bytes};
+      group.input = {act_off, qkv_input_bytes};
+      const size_t active =
+          g == 0 ? q_active : (g == 1 && own_kv ? kv_active : 0);
+      write_matmul_config(0, g, q_format, static_cast<size_t>(hid),
+                          active, false, true);
+    }
+    waves[0].groups[0].output = {raw_base, q_out_bytes};
+    if (own_kv) {
+      waves[0].groups[1].output = {raw_base + q_tail_start * 32, 4096};
+    }
+
+    // Wave 1: preprocess and cache append.
+    const uint32_t attn_flags =
+        (own_kv ? kAttnFlagHasKvWrite : 0u) |
+        (cg.window == 0 ? kAttnFlagDense : 0u) |
+        kAttnFlagVectorGain;
+    const float inv_dim = 1.0f / static_cast<float>(D);
+    const int32_t rows_per_object = static_cast<int32_t>(bc_w) / D;
+    auto write_attention_source = [&](size_t wave, size_t g,
+                                      uint32_t wave_kind,
+                                      uint32_t flags) {
+      const size_t base = config_base(wave, g);
+      config_words[base + 96] = static_cast<uint32_t>(D);
+      config_words[base + 97] = static_cast<uint32_t>(cg.window);
+      config_words[base + 98] = static_cast<uint32_t>(cg.max_keys);
+      config_words[base + 99] = static_cast<uint32_t>(cg.cache_base_words);
+      config_words[base + 100] =
+          static_cast<uint32_t>(float_bits_i32(scale));
+      config_words[base + 101] =
+          static_cast<uint32_t>(float_bits_i32(1.0f));
+      config_words[base + 102] =
+          static_cast<uint32_t>(float_bits_i32(1.0f));
+      config_words[base + 103] =
+          static_cast<uint32_t>(float_bits_i32(eps));
+      config_words[base + 104] = flags;
+      config_words[base + 105] =
+          static_cast<uint32_t>(rows_per_object);
+      config_words[base + 106] =
+          static_cast<uint32_t>(float_bits_i32(inv_dim));
+      config_words[base + 107] = wave_kind;
+    };
+    for (size_t g = 0; g < groups; ++g) {
+      Group& group = waves[1].groups[g];
+      group.config = {config_base(1, g) * 4, config_bytes};
+      if (g == 0 || g == 4) {
+        group.input = {raw_base, raw_input_bytes};
+        group.output = {(g == 0 ? q0_off : q1_off), q_obj_bytes};
+        const uint32_t pre_flags = attn_flags &
+            ~(kAttnFlagHasKvWrite);
+        write_attention_source(1, g, 1,
+            (g == 0) ? (pre_flags | (own_kv ? kAttnFlagHasKvWrite : 0u))
+                     : pre_flags);
+      } else {
+        config_words[config_base(1, g) + 107] = 3;
+      }
+    }
+
+    // Wave 2: streaming attention over the persistent cache.
+    for (size_t g = 0; g < groups; ++g) {
+      Group& group = waves[2].groups[g];
+      group.config = {config_base(2, g) * 4, config_bytes};
+      group.input = {(g < 4 ? q0_off : q1_off), q_obj_bytes};
+      write_attention_source(2, g, 2, attn_flags);
+    }
+    const size_t hidden_span = (D == 256) ? size_t{6144} : size_t{8192};
+    waves[2].groups[3].output = {hidden_base, 4096};
+    if (D == 256) {
+      waves[2].groups[7].output = {hidden_base + 2048, 4096};
+    } else {
+      waves[2].groups[7].output = {hidden_base + 4096, 4096};
+    }
+    (void)hidden_span;
+
+    // Wave 3: output projection over the merged attention output.
+    std::vector<Span> o_output_spans;
+    size_t o_group_cursor = o_out_base;
+    size_t o_col_tile_cursor = 0;
+    for (size_t lg = 0; lg < o_active_groups; ++lg) {
+      const size_t pg = 2 + lg;
+      const size_t active = o_active[lg];
+      const size_t chunks =
+          (active + output_col_tiles - 1) / output_col_tiles;
+      const size_t span_bytes = chunks * output_chunk_bytes;
+      Group& group = waves[3].groups[pg];
+      group.config = {config_base(3, pg) * 4, config_bytes};
+      group.input = {hidden_base, o_input_bytes};
+      group.output = {o_group_cursor, span_bytes};
+      o_output_spans.push_back(group.output);
+      write_matmul_config(3, pg, o_format, static_cast<size_t>(q_cols),
+                          active, true, true);
+
+      for (size_t band = 0; band < ring_slots; ++band) {
+        for (size_t compute = 0; compute < computes; ++compute) {
+          const size_t slot = band * computes + compute;
+          for (size_t col_tile = 0; col_tile < active; ++col_tile) {
+            const size_t out_tile =
+                o_col_tile_cursor + slot * active + col_tile;
+            WeightSource source;
+            source.data = static_cast<const uint8_t*>(wo->data) +
+                          out_tile * 16 * static_cast<size_t>(wo->nb[1]);
+            source.stride = wo->nb[1];
+            source.format = o_format;
+            source.rows = static_cast<int32_t>(q_cols);
+            source.cols = 16;
+            source.group = static_cast<int32_t>(pg);
+            source.slot = static_cast<int32_t>(band);
+            source.compute = static_cast<int32_t>(compute);
+            source.col_tile = static_cast<int32_t>(col_tile);
+            source.chunk = 3;
+            source.row_layout = (D == 512) ? 1 : 0;
+            train.weights.push_back(source);
+
+            PlannedOutput out;
+            out.node_index = o_index;
+            out.group = static_cast<int32_t>(pg);
+            out.band = static_cast<int32_t>(band);
+            out.compute = static_cast<int32_t>(compute);
+            out.col_tile = static_cast<int32_t>(col_tile);
+            const size_t chunk = col_tile / output_col_tiles;
+            const size_t chunk_tile = col_tile % output_col_tiles;
+            out.io_offset =
+                group.output.offset + chunk * output_chunk_bytes +
+                slot * (static_cast<size_t>(cmd::kOutW) * 4) +
+                chunk_tile * 32;
+            out.column_offset = static_cast<int64_t>(out_tile) * 16;
+            train.outputs.push_back(out);
+          }
+        }
+      }
+      o_col_tile_cursor += ring_slots * computes * active;
+      o_group_cursor += span_bytes;
+    }
+    // Fill O group output spans were set before source loop; o_group_cursor
+    // advanced in the same order.
+    (void)o_group_cursor;
+    io_cursor = o_out_base;
+    for (const Span& span : o_output_spans) {
+      io_cursor = std::max(io_cursor, span.offset + span.bytes);
+    }
+    const size_t gains_off = io_cursor;
+    const size_t gains_bytes = bc_w * 4;
+    io_cursor += gains_bytes;
+
+    // Q projection weight sources.
+    {
+      const size_t active = q_active;
+      for (size_t band = 0; band < ring_slots; ++band) {
+        for (size_t compute = 0; compute < computes; ++compute) {
+          const size_t slot = band * computes + compute;
+          for (size_t col_tile = 0; col_tile < active; ++col_tile) {
+            const size_t chunk = col_tile / output_col_tiles;
+            const size_t chunk_tile = col_tile % output_col_tiles;
+            const size_t q_tile =
+                chunk * ring_slots * computes * output_col_tiles +
+                slot * output_col_tiles + chunk_tile;
+            WeightSource source;
+            source.data = static_cast<const uint8_t*>(wq->data) +
+                          q_tile * 16 * static_cast<size_t>(wq->nb[1]);
+            source.stride = wq->nb[1];
+            source.format = q_format;
+            source.rows = static_cast<int32_t>(hid);
+            source.cols = 16;
+            source.group = 0;
+            source.slot = static_cast<int32_t>(band);
+            source.compute = static_cast<int32_t>(compute);
+            source.col_tile = static_cast<int32_t>(col_tile);
+            source.chunk = 0;
+            train.weights.push_back(source);
+          }
+        }
+      }
+    }
+    if (own_kv) {
+      for (size_t band = 0; band < ring_slots; ++band) {
+        for (size_t compute = 0; compute < computes; ++compute) {
+          const size_t slot = band * computes + compute;
+          for (size_t col_tile = 0; col_tile < kv_active; ++col_tile) {
+            const size_t lout = slot * output_col_tiles + col_tile;
+            const ggml_tensor* src_weight = nullptr;
+            size_t src_tile = 0;
+            if (lout < dup_tiles) {
+              src_weight = wq;
+              src_tile = q_tail_start + lout;
+            } else if (lout < dup_tiles + kv_tiles) {
+              src_weight = wk;
+              src_tile = lout - dup_tiles;
+            } else {
+              src_weight = wv;
+              src_tile = lout - dup_tiles - kv_tiles;
+              if (src_tile >= kv_tiles) src_tile %= kv_tiles;
+            }
+            WeightSource source;
+            source.data = static_cast<const uint8_t*>(src_weight->data) +
+                          src_tile * 16 *
+                              static_cast<size_t>(src_weight->nb[1]);
+            source.stride = src_weight->nb[1];
+            source.format = q_format;
+            source.rows = static_cast<int32_t>(hid);
+            source.cols = 16;
+            source.group = 1;
+            source.slot = static_cast<int32_t>(band);
+            source.compute = static_cast<int32_t>(compute);
+            source.col_tile = static_cast<int32_t>(col_tile);
+            source.chunk = 0;
+            train.weights.push_back(source);
+          }
+        }
+      }
+    }
+
+    train.node_index = q_index;
+    for (int32_t j = q_index; j <= o_index; ++j) {
+      train.node_indices.push_back(j);
+    }
+    if (!train.node_indices.empty()) {
+      // Preserve the matched contiguous attention range.
+    }
+    PrenormMatch prenorm_match;
+    if (match_prenorm_input(q_in, hid, prenorm_match)) {
+      train.prenorm.enabled = true;
+      train.prenorm.raw_input = prenorm_match.raw_input;
+      train.prenorm.gain = prenorm_match.gain;
+      train.prenorm.norm_node = prenorm_match.norm;
+      train.prenorm.mul_node = prenorm_match.mul;
+      train.prenorm.eps = prenorm_match.eps;
+      for (int32_t j = 0; j < graph.n_nodes; ++j) {
+        if (graph.nodes[j] == prenorm_match.norm ||
+            graph.nodes[j] == prenorm_match.mul) {
+          train.skipped_nodes.push_back(j);
+        }
+      }
+    }
+    train.input_tensor = q_in;
+    TrainGeometry geometry;
+    geometry.batch_rows = 1;
+    geometry.wave_rows = static_cast<int32_t>(wave_rows);
+    geometry.output_col_tiles = static_cast<int32_t>(output_col_tiles);
+    geometry.max_col_tiles = static_cast<int32_t>(max_col_tiles);
+    if (!geometry_fits_budgets(geometry)) return false;
+    train.geometry = geometry;
+    train.wave_chained_input = {0, 1, 1, 1};
+    train.active_col_tiles = {static_cast<int32_t>(q_active),
+                              static_cast<int32_t>(kv_active)};
+    train.train.weights = std::move(weight_spans);
+    train.train.waves = std::move(waves);
+    train.train.wave_k_tiles = {
+        static_cast<int32_t>(k_tiles_qkv), 0, 0,
+        static_cast<int32_t>(k_tiles_o)};
+    train.train.output_spans = o_output_spans;
+    train.train.attention_gains = {gains_off, gains_bytes};
+    train.config_words = std::move(config_words);
+    train.io_bytes = io_cursor;
+    train.attention.enabled = true;
+    train.attention.head_dim = D;
+    train.attention.rope_node_index = q_rope_index;
+    train.attention.q_norm_mul_node = q_norm_mul_index;
+    train.attention.k_norm_mul_node = k_norm_mul_index;
+    train.attention.vector_gain = true;
+    train.attention.rope_offset_bytes =
+        raw_base + 5 * bc_w * 4;
+    train.attention.gains_offset_bytes = gains_off;
+    (void)q_rope;
+    (void)o_node;
+    (void)cache_v_leaf;
+    (void)fa_index;
+    (void)k_index;
+    (void)v_index;
+    return true;
+  };
+
+
   std::vector<bool> consumed(static_cast<size_t>(graph.n_nodes), false);
   for (int32_t node_index = 0; node_index < graph.n_nodes; ++node_index) {
     if (consumed[static_cast<size_t>(node_index)]) continue;
     const ggml_tensor* node = graph.nodes[node_index];
     if (node == nullptr || node->op != GGML_OP_MUL_MAT) continue;
+    if (options_.allow_npu_attention && !cmd::kBroadcastAll) {
+      PlannedTrain attention_train;
+      if (build_attention_train(node_index, attention_train)) {
+        const int32_t last = attention_train.node_indices.back();
+        planned.trains.push_back(std::move(attention_train));
+        for (int32_t j = node_index; j <= last; ++j) {
+          consumed[static_cast<size_t>(j)] = true;
+        }
+        for (int32_t skipped : planned.trains.back().skipped_nodes) {
+          if (skipped >= 0 && skipped < graph.n_nodes) {
+            consumed[static_cast<size_t>(skipped)] = true;
+          }
+        }
+        continue;
+      }
+    }
     if (!cmd::kBroadcastAll) {
       PlannedTrain chain;
       if (build_ffn_chain(node_index, chain)) {
@@ -1661,6 +2467,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
   }
   planned.trains = std::move(packed);
   for (PlannedTrain& train : planned.trains) {
+    if (train.attention.enabled) continue;
     if (!train.prenorm.enabled) continue;
     bool ok = true;
     int32_t norm_index = -1;

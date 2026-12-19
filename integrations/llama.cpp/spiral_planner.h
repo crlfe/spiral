@@ -26,7 +26,7 @@ namespace spiral::next {
 struct PlannerOptions {
   bool fuse_prologues = true;    // norm/prelude into the consuming matmul
   bool fuse_epilogues = true;    // softcap/GEGLU/store into the producer
-  bool allow_npu_attention = false;
+  bool allow_npu_attention = true;
   bool allow_npu_norm = false;
   bool allow_npu_rope = false;
   bool allow_npu_softmax = false;
@@ -63,6 +63,19 @@ struct PrenormInfo {
   float eps = 0.0f;
 };
 
+// Runtime attention host data for a fused attention train. All offsets are
+// byte offsets in the train's IO buffer.
+struct AttentionTrainInfo {
+  bool enabled = false;
+  int32_t head_dim = 0;
+  int32_t rope_node_index = -1;
+  int32_t q_norm_mul_node = -1;
+  int32_t k_norm_mul_node = -1;
+  bool vector_gain = false;
+  size_t rope_offset_bytes = 0;
+  size_t gains_offset_bytes = 0;
+};
+
 // One host-ready train: passive plan data, canonical weight sources, the
 // config buffer contents, and the IO buffer size.
 struct PlannedTrain {
@@ -73,6 +86,7 @@ struct PlannedTrain {
   // instead of the host activation input.
   std::vector<uint8_t> wave_chained_input;
   PrenormInfo prenorm;
+  AttentionTrainInfo attention;
   const ggml_tensor* input_tensor = nullptr;
   TrainGeometry geometry;
   int64_t column_offset = 0;
