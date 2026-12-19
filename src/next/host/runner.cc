@@ -852,8 +852,9 @@ TrainTicket Runner::submit(const Train& train, const TrainWeights& weights,
   auto ticket_impl = std::make_unique<TrainTicket::Impl>();
   ticket_impl->start = Clock::now();
 
+  const int initial_loaded_format = impl_->loaded_format;
   Runner::Impl::BuiltCommand built =
-      impl_->build_command(train, buffers, impl_->loaded_format);
+      impl_->build_command(train, buffers, initial_loaded_format);
   std::vector<uint32_t>& command = built.words;
   ticket_impl->timings.build_us = elapsed_us(ticket_impl->start);
 
@@ -912,18 +913,22 @@ TrainTicket Runner::submit(const Train& train, const TrainWeights& weights,
   const std::vector<Span> input_ranges = merge_ranges(input_spans);
   const auto upload_start = Clock::now();
   auto* io_mapped = slot.io->map<uint8_t*>();
-  for (const Span& range : input_ranges) {
-    const size_t end = std::min(range.offset + range.bytes, buffers.io_bytes);
-    if (end > range.offset) {
-      std::memcpy(io_mapped + range.offset,
-                  static_cast<const uint8_t*>(buffers.io) + range.offset,
-                  end - range.offset);
+  auto upload_inputs = [&]() {
+    for (const Span& range : input_ranges) {
+      const size_t end =
+          std::min(range.offset + range.bytes, buffers.io_bytes);
+      if (end > range.offset) {
+        std::memcpy(io_mapped + range.offset,
+                    static_cast<const uint8_t*>(buffers.io) + range.offset,
+                    end - range.offset);
+      }
+      if (end < range.offset + range.bytes) {
+        std::memset(io_mapped + end, 0, range.offset + range.bytes - end);
+      }
+      slot.io->sync(XCL_BO_SYNC_BO_TO_DEVICE, range.bytes, range.offset);
     }
-    if (end < range.offset + range.bytes) {
-      std::memset(io_mapped + end, 0, range.offset + range.bytes - end);
-    }
-    slot.io->sync(XCL_BO_SYNC_BO_TO_DEVICE, range.bytes, range.offset);
-  }
+  };
+  upload_inputs();
 
   std::memset(slot.config->map<void*>(), 0, config_end);
   std::memcpy(slot.config->map<void*>(), buffers.configs,
@@ -985,6 +990,71 @@ TrainTicket Runner::submit(const Train& train, const TrainWeights& weights,
     }
   }
   slot.config->sync(XCL_BO_SYNC_BO_TO_DEVICE);
+
+  bool profile_waves = std::getenv("SPIRAL_NEXT_PROFILE_WAVES") != nullptr;
+  if (profile_waves) {
+    bool attention_train = false;
+    for (const Wave& wave : train.waves) {
+      if (wave.kind == WaveKind::preprocess ||
+          wave.kind == WaveKind::attention) {
+        attention_train = true;
+        break;
+      }
+    }
+    profile_waves = attention_train && train.waves.size() > 1;
+  }
+  if (profile_waves) {
+    int format_state = initial_loaded_format;
+    for (size_t wi = 0; wi < train.waves.size(); ++wi) {
+      const Wave& wave = train.waves[wi];
+      Train partial = train;
+      partial.waves.assign(1, wave);
+      for (size_t g = 0; g < partial.weights.size(); ++g) {
+        bool active = false;
+        if (wave.kind == WaveKind::matmul && g < wave.groups.size()) {
+          const Group& group = wave.groups[g];
+          if (group.config.bytes >= (18 + g) * 4) {
+            active = config_i32(buffers, group, static_cast<int>(16 + g)) > 0;
+          }
+        }
+        if (!active) partial.weights[g] = Span{};
+      }
+      Runner::Impl::BuiltCommand wave_built =
+          impl_->build_command(partial, buffers, format_state);
+      format_state = wave_built.loaded_format;
+      const size_t wave_bytes = wave_built.words.size() * 4;
+      if (wave_bytes > slot.insts_bytes) {
+        throw std::runtime_error("wave command exceeds instruction buffer");
+      }
+      std::memcpy(slot.insts->map<void*>(), wave_built.words.data(),
+                  wave_bytes);
+      slot.insts->sync(XCL_BO_SYNC_BO_TO_DEVICE);
+      auto wave_run = std::make_unique<xrt::run>(*impl_->kernel);
+      wave_run->set_arg(0, kRunOpcode);
+      wave_run->set_arg(1, *slot.insts);
+      wave_run->set_arg(2, static_cast<uint32_t>(wave_bytes));
+      wave_run->set_arg(3, *slot.io);
+      wave_run->set_arg(4, *weights.impl_->bo);
+      wave_run->set_arg(5, *slot.config);
+      wave_run->set_arg(6, *impl_->cache);
+      if constexpr (kOverlayEnabled) {
+        wave_run->set_arg(7, *impl_->program);
+      } else {
+        wave_run->set_arg(7, buffers.position);
+      }
+      const auto wave_start = Clock::now();
+      wave_run->start();
+      wave_run->wait2(std::chrono::milliseconds(kTimeoutMs));
+      const double wave_us = elapsed_us(wave_start);
+      std::fprintf(stderr,
+                   "SPIRAL_PROFILE WAVE wi=%zu kind=%d fmt=%d words=%zu "
+                   "us=%.1f\n",
+                   wi, static_cast<int>(wave.kind), wave.format,
+                   wave_built.words.size(), wave_us);
+    }
+    // Restore initial IO contents before the normal fused train run.
+    upload_inputs();
+  }
 
   std::memcpy(slot.insts->map<void*>(), command.data(), command.size() * 4);
   slot.insts->sync(XCL_BO_SYNC_BO_TO_DEVICE);

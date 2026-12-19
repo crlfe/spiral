@@ -444,3 +444,22 @@ measured wall-clock values; no clock conversion is implied.
 The matcher fuses all 35 attention layers and skips their norm/RoPE/cache/flash
 nodes on the CPU fallback. `SPIRAL_NEXT_NO_ATTN=1` restores the matmul-only
 planner path for A/B comparison.
+
+## Attention train wave breakdown
+
+Measured 2026-12-19 with the mixed template (`7b7c03c9d1db70ccf97f738e`) via
+`SPIRAL_NEXT_PROFILE_WAVES=1 SPIRAL_NEXT_PROFILE=1` on Gemma 4 E2B Q4_0
+(`-n 1 -p "Hi"`). Each attention wave is replayed as its own XRT run on the
+same IO/config/weights buffers, so the per-wave values include roughly 40 us of
+extra launch/prelude/upload work per wave; the fused entry totals are about
+430 us (SWA) and 640 us (D512) per row. Median values across 28 SWA and 7 dense
+layers:
+
+| layer class | QKV wave | preprocess wave | attention wave | O wave |
+| :---------- | -------: | --------------: | -------------: | -----: |
+| SWA D=256   |   240 us |          132 us |         108 us | 118 us |
+| dense D=512 |   398 us |          132 us |         107 us | 152 us |
+
+The QKV wave dominates, and shared-KV layers pay the same attention wave cost
+as owning layers. The preprocess and attention waves are roughly size
+independent at small key counts; a larger cache grows only the attention wave.
