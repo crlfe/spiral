@@ -159,8 +159,11 @@ int main(int argc, char** argv) {
   }
   runner.write_cache(cache_in.data(), cache_in.size(), 0);
   TrainWeights prepared = runner.prepare(train, &source, 1);
-  TrainTicket ticket = runner.submit(train, prepared, buffers);
-  runner.wait(ticket);
+  // Submit twice to cover the ring-parity closure across repeated trains.
+  for (int pass = 0; pass < 2; ++pass) {
+    TrainTicket ticket = runner.submit(train, prepared, buffers);
+    runner.wait(ticket);
+  }
 
   // Verify persistent cache row written by preprocess.
   const size_t row_words = static_cast<size_t>(D);

@@ -327,3 +327,43 @@ gave 22.19/21.51 t/s; moving normalization into activation packing gives
 22.51/23.17 t/s, matching the clean baseline at 22.42/22.84 t/s. The host pack
 removes the repeated per-compute-tile gain multiply/square sum and the
 half-budget weight repack penalty.
+
+## Attention layer wall time and build size
+
+Measured 2026-12-18 on the attached NPU, short runs (no soak), Q4_0
+attention-capable template built with `run_attention_test.py` geometry
+(`--format q4_0`, 8 groups, 4 computes, 32 col tiles, 16 output col tiles,
+1024 wave rows; cache directory hash `f5596d263fce15e4e97f187c`). The
+hand-built layer train contains one preprocess wave and one attention wave;
+each value is the median of 20 steady submits after 3 warm-up submits, with
+the cache BO preloaded and no host cache sync in the loop.
+
+| case                   | wait (us) | total (us) |
+| :--------------------- | --------: | ---------: |
+| SWA D=256, 512 keys    |     219.0 |      229.2 |
+| dense D=512, 2048 keys |     571.0 |      608.3 |
+
+`wait` is the XRT kernel wait after submit; `total` adds start and output sync.
+The fixture is the same as `run_attention_test.py`; correctness errors are in
+that script's output. These are wall-clock timings, not clock-converted cycles.
+
+Q4_0 attention template program size after the shrink:
+
+| property                           |                                                      value |
+| :--------------------------------- | ---------------------------------------------------------: |
+| compute-tile `.text`               |                                       15,328 B of 16,384 B |
+| free program memory                |                                                    1,056 B |
+| worker (`core_0_2`)                |                                                    3,296 B |
+| `next_config_copy`                 |                                                      480 B |
+| `decode_head_preprocess`           |                                                    1,344 B |
+| `decode_stream_attention_state_op` | 2,864 B body + 432 B `fast_exp` + 224 B shared `next_smul` |
+| `decode_stream_attention_write`    |                                                      400 B |
+| `q4_0_tile`                        |                                                    4,288 B |
+
+The preprocess wave's KV append now writes its chunk to both output slots on
+all four computes and drains the same cache row 2 times (D=512) or 4 times
+(D=256), consuming all eight output slots so the compute output ring and the
+memtile output ring return to their starting slot after the wave. Before that
+fix, a second submit of the same attention train timed out waiting on the
+shifted output ring.
+

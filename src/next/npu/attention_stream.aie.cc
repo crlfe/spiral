@@ -24,18 +24,43 @@ static inline float bits_to_float(int32_t bits) {
 
 static __attribute__((noinline)) float fast_exp(float x) {
   if (next_flt(x, -20.0f)) return 0.0f;
-  const float y = next_smul(x, 1.4426950408889634f);
-  int32_t n = next_ftoi(y);
-  float f = y - next_itof(n);
-  if (next_fneg(f)) { f += 1.0f; --n; }
-  const float p = 1.0f + next_smul(f, 0.6931471805599453f +
-      next_smul(f, 0.2402265069591007f +
-      next_smul(f, 0.05550410866482158f +
-      next_smul(f, 0.009618129107628477f +
-      next_smul(f, 0.0013333558146428443f)))));
-  union { float f32; uint32_t u32; } scale;
-  scale.u32 = static_cast<uint32_t>(n + 127) << 23;
-  return next_smul(p, scale.f32);
+  using acc_t = aie::accum<accfloat, 32>;
+  using bf_t = aie::vector<bfloat16, 32>;
+  auto bf = [](int16_t bits) {
+    return aie::broadcast<int16_t, 32>(bits).cast_to<bfloat16>();
+  };
+  auto acc = [](float c) {
+    return acc_t(aie::broadcast<float, 32>(c));
+  };
+  const bf_t one = bf(0x3f80);
+  acc_t xa;
+  xa.from_vector(aie::broadcast<float, 32>(x));
+  const bf_t xh = xa.to_vector<bfloat16>();
+  const bf_t xl = aie::msc(xa, xh, one).to_vector<bfloat16>();
+  acc_t t = aie::mul(xh, bf(0x36ec));
+  t = aie::mac(t, xh, bf(0xbb2c));
+  t = aie::mac(t, xh, bf(0x3fb9));
+  t = aie::mac(t, xl, bf(0x3fb9));
+  const auto magic = aie::broadcast<float, 32>(12582912.0f);
+  const auto tv = t.to_vector<float>();
+  const auto tm = aie::add(tv, magic);
+  const acc_t f(aie::sub(tv, aie::sub(tm, magic)));
+  const bf_t f_hi = f.to_vector<bfloat16>();
+  const bf_t f_lo = aie::msc(f, f_hi, one).to_vector<bfloat16>();
+  acc_t p = aie::mac(acc(0.05590642f), f_hi, bf(0x3c1d));
+  auto step = [&](float c) {
+    const bf_t hi = p.to_vector<bfloat16>();
+    const bf_t lo = aie::msc(p, hi, one).to_vector<bfloat16>();
+    acc_t q = aie::mac(acc(c), hi, f_hi);
+    q = aie::mac(q, hi, f_lo);
+    p = aie::mac(q, lo, f_hi);
+  };
+  p = aie::mac(acc(0.24024099f), p.to_vector<bfloat16>(), f_hi);
+  step(0.69312419f);
+  step(1.0f);
+  const auto bits = p.to_vector<float>().cast_to<int32_t>();
+  const auto scaled = aie::add(bits, aie::upshift(tm.cast_to<int32_t>(), 23));
+  return scaled.template cast_to<float>().get(0);
 }
 
 static inline void scale_acc(float* acc, float corr, int head_dim) {

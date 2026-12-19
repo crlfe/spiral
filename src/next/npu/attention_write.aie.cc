@@ -17,8 +17,7 @@ extern "C" void decode_stream_attention_write(const float* state,
                                               const int32_t* cfg) {
   bfloat16* out = scratch + q_off;
   const int head_dim = cfg[ATTN_CFG_HEAD_DIM];
-  const float inv = next_fdiv(1.0f, state[1]);
-  const FVec iv = aie::broadcast<float, kLane>(inv);
+  const FVec iv = aie::inv(aie::broadcast<float, kLane>(state[1]));
   #pragma unroll 1
   for (int d = 0; d < head_dim; d += kLane) {
     const FVec v = aie::mul(

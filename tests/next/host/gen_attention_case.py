@@ -181,7 +181,7 @@ def main() -> int:
             b = cfg_base(wave, g)
             if wave == 0:
                 active = g in (0, 4)
-                config_words[b + 93] = 1 if active else 3
+                config_words[b + 107] = 1 if active else 3
                 if active:
                     config_words[b + 96] = D
                     config_words[b + 97] = window
@@ -195,7 +195,7 @@ def main() -> int:
                     config_words[b + 105] = 2 if D == 256 else 1
                     config_words[b + 106] = f32_bits(inv_dim)
             else:
-                config_words[b + 93] = 2
+                config_words[b + 107] = 2
                 config_words[b + 96] = D
                 config_words[b + 97] = window
                 config_words[b + 98] = max_keys

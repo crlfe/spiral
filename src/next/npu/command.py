@@ -23,6 +23,9 @@ PATCH_KINDS = (
     ("all_input", "kAllInput"),
     ("cache_input", "kCacheInput"),
     ("cache_output", "kCacheOutput"),
+    ("cache_output1", "kCacheOutput1"),
+    ("cache_output2", "kCacheOutput2"),
+    ("cache_output3", "kCacheOutput3"),
     ("cache_pad", "kCachePad"),
     ("pad", "kPad"),
 )
@@ -100,14 +103,23 @@ def split_stream_attention(words, groups: int):
 
     def take_transfers(count: int):
         nonlocal pos
-        out = body[pos : pos + count * 4]
-        if len(out) != count * 4:
-            raise RuntimeError("truncated transfer block")
-        for i in range(count):
-            kinds = [op.kind for op in out[i * 4 : i * 4 + 4]]
-            if kinds != ["blockwrite", "patch", "maskwrite32", "write32"]:
+        out = []
+        for _ in range(count):
+            start = pos
+            kinds = [op.kind for op in body[start : start + 5]]
+            if (len(kinds) < 4 or kinds[0] != "blockwrite" or
+                    kinds[1] != "patch"):
                 raise RuntimeError("unexpected transfer op sequence")
-        pos += count * 4
+            end = start + 2
+            if body[end].kind == "maskpoll32":
+                end += 1
+            if [op.kind for op in body[end : end + 2]] != [
+                "maskwrite32", "write32"
+            ]:
+                raise RuntimeError("unexpected transfer op sequence")
+            end += 2
+            out.extend(body[start:end])
+            pos = end
         return out
 
     def take_waits(count: int):
@@ -123,8 +135,8 @@ def split_stream_attention(words, groups: int):
     group = take_transfers(groups * 3)
     wait = take_waits(groups * 3)
     group.extend(wait)
-    preprocess = take_transfers(groups * 5)
-    wait = take_waits(groups * 5)
+    preprocess = take_transfers(groups * 8)
+    wait = take_waits(groups * 8)
     preprocess.extend(wait)
     attention = take_transfers(groups * 5)
     wait = take_waits(groups * 5)
@@ -162,7 +174,11 @@ def patches(ops, chunk: str, kinds=None):
         elif chunk in ("group", "preprocess", "attention"):
             if kinds is None:
                 if chunk == "preprocess":
-                    kinds = ("config", "input", "out", "cache_output", "pad")
+                    kinds = (
+                        "config", "input", "out",
+                        "cache_output", "cache_output1",
+                        "cache_output2", "cache_output3", "pad",
+                    )
                 elif chunk == "attention":
                     kinds = (
                         "config", "input", "cache_input", "cache_pad", "out"

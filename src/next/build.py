@@ -138,13 +138,13 @@ CFG_ATTN_FLAGS = 40
 CFG_ATTN_ROWS_PER_OBJ = 41
 CFG_ATTN_INV_DIM_BITS = 42
 CFG_WAVE_KIND = 43
-CFG_ATTN_GROUP = 44
-CFG_ATTN_COMPUTE = 45
-CFG_ATTN_HEAD = 46
-CFG_ATTN_CHAIN = 47
-CFG_ATTN_KEYS = 48
-CFG_ATTN_OBJECTS = 49
-CFG_ATTN_TAIL_ROWS = 50
+CFG_ATTN_KEYS = 44
+CFG_ATTN_OBJECTS = 45
+CFG_ATTN_TAIL_ROWS = 46
+CFG_ATTN_GROUP = 51
+CFG_ATTN_COMPUTE = 52
+CFG_ATTN_HEAD = 53
+CFG_ATTN_CHAIN = 54
 SRC_BATCH_ROWS = 88
 SRC_CHAINED_INPUT = 89
 SRC_OUTPUT_COL_TILES = 90
@@ -161,10 +161,10 @@ SRC_ATTN_EPS_BITS = 103
 SRC_ATTN_FLAGS = 104
 SRC_ATTN_ROWS_PER_OBJ = 105
 SRC_ATTN_INV_DIM_BITS = 106
-SRC_ATTN_KEYS = 107
-SRC_ATTN_OBJECTS = 108
-SRC_ATTN_TAIL_ROWS = 109
-SRC_WAVE_KIND = 93
+SRC_WAVE_KIND = 107
+SRC_ATTN_KEYS = 108
+SRC_ATTN_OBJECTS = 109
+SRC_ATTN_TAIL_ROWS = 110
 # Word 9 of the common block is free and copied verbatim by next_config_copy.
 # Runner patches it per submit from HostBuffers.position for attention waves.
 SRC_TOKEN_POSITION = 9
@@ -608,25 +608,11 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
   dst[{CFG_WAVE_ROWS}] = src[{SRC_WAVE_ROWS}];
   dst[{CFG_MAX_COL_TILES}] = src[{SRC_MAX_COL_TILES}];
   dst[{CFG_OUTPUT_SLOT_TILES}] = {output_tile_budget};
-  dst[{CFG_ATTN_HEAD_DIM}] = src[{SRC_ATTN_HEAD_DIM}];
-  dst[{CFG_ATTN_WINDOW}] = src[{SRC_ATTN_WINDOW}];
-  dst[{CFG_ATTN_MAX_KEYS}] = src[{SRC_ATTN_MAX_KEYS}];
-  dst[{CFG_ATTN_CACHE_BASE}] = src[{SRC_ATTN_CACHE_BASE}];
-  dst[{CFG_ATTN_SCALE_BITS}] = src[{SRC_ATTN_SCALE_BITS}];
-  dst[{CFG_ATTN_Q_GAIN_BITS}] = src[{SRC_ATTN_Q_GAIN_BITS}];
-  dst[{CFG_ATTN_K_GAIN_BITS}] = src[{SRC_ATTN_K_GAIN_BITS}];
-  dst[{CFG_ATTN_EPS_BITS}] = src[{SRC_ATTN_EPS_BITS}];
-  dst[{CFG_ATTN_FLAGS}] = src[{SRC_ATTN_FLAGS}];
-  dst[{CFG_ATTN_ROWS_PER_OBJ}] = src[{SRC_ATTN_ROWS_PER_OBJ}];
-  dst[{CFG_ATTN_INV_DIM_BITS}] = src[{SRC_ATTN_INV_DIM_BITS}];
-  dst[{CFG_WAVE_KIND}] = src[{SRC_WAVE_KIND}];
+  aie::store_v(dst + 32, aie::load_v<16>(src + 96));
   dst[{CFG_ATTN_GROUP}] = group;
   dst[{CFG_ATTN_COMPUTE}] = row;
   dst[{CFG_ATTN_HEAD}] = ((group >> 2) << 2) | row;
   dst[{CFG_ATTN_CHAIN}] = group & 3;
-  dst[{CFG_ATTN_KEYS}] = src[{SRC_ATTN_KEYS}];
-  dst[{CFG_ATTN_OBJECTS}] = src[{SRC_ATTN_OBJECTS}];
-  dst[{CFG_ATTN_TAIL_ROWS}] = src[{SRC_ATTN_TAIL_ROWS}];
 }}
 """,
     )
@@ -882,11 +868,20 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
         with if_(arith.cmpi(CmpIPredicate.ne,
                             arith.andi(flags, one), zero)):
             compute_index = ctx.config[CFG_ATTN_COMPUTE]
-            kv_rel = arith.muli(compute_index, arith.constant(i32, out_w))
-            with if_(arith.cmpi(CmpIPredicate.slt, kv_rel, head_dim)):
-                kv_word = arith.addi(
-                    arith.constant(i32, ATTN_KV_OFF_WORDS), kv_rel)
-                out_slot = ctx.output[0]
+            # The KV row is head_dim words, split into out_w-word chunks. Every
+            # compute writes its chunk to both output slots so the compute
+            # output ring and the memtile output ring close an even cycle.
+            # Runner patches the same number of cache drains to consume all
+            # eight output slots, overwriting the same cache row repeatedly.
+            # out_w is fixed at 128 words by attention_ready.
+            kv_chunks = arith.shrui(head_dim, arith.constant(i32, 7))
+            kv_mask = arith.subi(kv_chunks, one)
+            kv_chunk = arith.andi(compute_index, kv_mask)
+            kv_rel = arith.muli(kv_chunk, arith.constant(i32, out_w))
+            kv_word = arith.addi(
+                arith.constant(i32, ATTN_KV_OFF_WORDS), kv_rel)
+            for out_index in (0, 1):
+                out_slot = ctx.output[out_index]
                 out_slot.prod.acquire(1)
                 copy_scratch_to_ring(
                     ctx.attn_scratch, out_slot.buf, kv_word, zero,
@@ -1112,14 +1107,15 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                     attn_io_words,
                     pre_task,
                 )
-                drain(
-                    ctx.groups[g].output,
-                    cache,
-                    CACHE_WORDS,
-                    g * bc_w,
-                    bc_w,
-                    pre_task,
-                )
+                for _ in range(4):
+                    drain(
+                        ctx.groups[g].output,
+                        cache,
+                        CACHE_WORDS,
+                        g * bc_w,
+                        bc_w,
+                        pre_task,
+                    )
                 fill(
                     ctx.groups[g].input_bcast,
                     buf,

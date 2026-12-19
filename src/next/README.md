@@ -128,7 +128,9 @@ config/command hooks to the fixed template:
 - `Runner::submit` patches source config word 9 (`SRC/CFG_TOKEN_POSITION`)
   into every group config block before upload.
 - per-compute config words 32..41 carry attention head dim, window, max keys,
-  cache base, scale/gain/eps bits, flags, and rows per cache object.
+  cache base, scale/gain/eps bits, flags, and rows per cache object; source
+  words 96..110 copy into config 32..46 with one 16-word vector store, and
+  worker-derived group/compute/head/chain fields live at 51..54.
 - `WaveKind` distinguishes matmul, preprocess, and attention waves; matmul
   waves are unchanged and cache patch kinds are reserved for the new chunks.
 

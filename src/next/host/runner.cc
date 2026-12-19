@@ -317,10 +317,28 @@ struct Runner::Impl {
           span = &group_at(wave, 0).input;
         } else if (patch.kind == kOut) {
           span = &group.output;
-        } else if (patch.kind == kCacheOutput) {
+        } else if (patch.kind == kCacheOutput ||
+                   patch.kind == kCacheOutput1 ||
+                   patch.kind == kCacheOutput2 ||
+                   patch.kind == kCacheOutput3) {
+          const int cache_drain =
+              patch.kind == kCacheOutput ? 0 :
+              (patch.kind == kCacheOutput1 ? 1 :
+               (patch.kind == kCacheOutput2 ? 2 : 3));
           const CacheTransfer tr = cache_preprocess_append(buffers, group);
-          dynamic_span.offset = tr.offset_words * 4;
-          dynamic_span.bytes = tr.length_words * 4;
+          const size_t extra_words =
+              tr.length_words ? (8u * static_cast<size_t>(kOutW)) /
+                                    tr.length_words
+                              : 0;
+          if (tr.length_words && (8u * static_cast<size_t>(kOutW)) %
+                                         tr.length_words != 0) {
+            throw std::runtime_error(
+                "attention head_dim does not divide the KV drain window");
+          }
+          if (static_cast<size_t>(cache_drain) < extra_words) {
+            dynamic_span.offset = tr.offset_words * 4;
+            dynamic_span.bytes = tr.length_words * 4;
+          }
           span = &dynamic_span;
         } else if (patch.kind == kCacheInput) {
           const int partition = patch.group % 4;
@@ -786,8 +804,8 @@ TrainTicket Runner::submit(const Train& train, const TrainWeights& weights,
       if (wave.kind == WaveKind::attention) {
         for (size_t g = 0; g < wave.groups.size(); ++g) {
           const Group& group = wave.groups[g];
-          if (group.config.bytes < 110 * 4 ||
-              group.config.offset + 110 * 4 > config_end ||
+          if (group.config.bytes < 111 * 4 ||
+              group.config.offset + 111 * 4 > config_end ||
               (group.config.offset & 3u) != 0) {
             throw std::runtime_error("attention config span is too small");
           }
