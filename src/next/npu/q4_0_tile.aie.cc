@@ -91,13 +91,16 @@ static inline __attribute__((always_inline)) const bfloat16* activation_base(
   const auto* base = reinterpret_cast<const bfloat16*>(inputs);
   if (config[kCfgChainedInput] != 0) {
     const int32_t slot_tiles = config[kCfgOutputSlotTiles];
-#ifdef NEXT_TILES_PER_SLOT
-    constexpr int32_t tiles_per_slot = NEXT_TILES_PER_SLOT;
-#else
-    const int32_t tiles_per_slot = config[kCfgOutputColTiles] / 4;
-#endif
-    const int32_t slot = k_tile_index / tiles_per_slot;
-    const int32_t in_slot = k_tile_index % tiles_per_slot;
+    // output_col_tiles is always a positive multiple of four; avoid a signed
+    // divide and __divsi3 while keeping runtime geometry support.
+    int32_t tiles_per_slot = config[kCfgOutputColTiles] >> 2;
+    if (tiles_per_slot <= 0) tiles_per_slot = 1;
+    int32_t slot = 0;
+    int32_t in_slot = k_tile_index;
+    while (in_slot >= tiles_per_slot) {
+      in_slot -= tiles_per_slot;
+      ++slot;
+    }
     return base + slot * slot_tiles * 16 +
            in_slot * spiral::next::q4_0_mv::kTileRows;
   }

@@ -141,6 +141,12 @@ config/command hooks to the fixed template:
 - The preprocess control block addresses only `g0` (config/input/output/cache/
   gain), `g4` (config/input/output/gain), and config+pad for the other six
   groups: 24 transfers instead of 64 per wave.
+- Attention O and FFN down split output column tiles across all eight groups
+  and both ring bands. The common geometry uses band 0 with two 16-column tiles
+  and band 1 with one; optional band-1 overrides occupy config words 48..50
+  (source words 112..114), and zero keeps the band-0 schedule. Q4_0 chained
+  input computes `output_col_tiles / 4` at runtime via a shift and subtract
+  loop so per-wave planner geometry remains dynamic without `__divsi3`.
 
 Host helpers shared by the planner/backend live in `src/next/host/`:
 `cache_layout.h` (partitioned row-interleaved cache geometry),

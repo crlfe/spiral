@@ -762,13 +762,50 @@ TrainWeights Runner::prepare(const Train& train, const WeightSource* sources,
           if (col_tiles > static_cast<size_t>(kAccumTileRowBudget)) {
             throw std::runtime_error("split sources have invalid col_tiles");
           }
-          const size_t row_entries =
-              (col_tiles + tiles_per_object - 1) / tiles_per_object;
           for (size_t slot = 0; slot < kRingSlots; ++slot) {
+            size_t slot_sources = 0;
+            int32_t slot_max_col_tile = -1;
+            for (size_t candidate = 0; candidate < count; ++candidate) {
+              const WeightSource& src = sources[candidate];
+              if (src.group >= 0 &&
+                  src.group != static_cast<int32_t>(g)) {
+                continue;
+              }
+              if (src.chunk >= 0 &&
+                  src.chunk != static_cast<int32_t>(chunk)) {
+                continue;
+              }
+              if (src.slot >= 0 &&
+                  src.slot != static_cast<int32_t>(slot)) {
+                continue;
+              }
+              ++slot_sources;
+              if (src.col_tile > slot_max_col_tile) {
+                slot_max_col_tile = src.col_tile;
+              }
+            }
+            if (slot_sources == 0) {
+              throw std::runtime_error(
+                  "missing weight tiles for ring slot");
+            }
+            size_t slot_col_tiles = static_cast<size_t>(
+                slot_max_col_tile + 1);
+            if (slot_max_col_tile < 0) {
+              const size_t ring_computes =
+                  kRingSlots * kComputes;
+              if (slot_sources % ring_computes != 0) {
+                throw std::runtime_error(
+                    "slot sources are not ring aligned");
+              }
+              slot_col_tiles = slot_sources / ring_computes;
+            }
+            const size_t row_entries =
+                (slot_col_tiles + tiles_per_object - 1) /
+                tiles_per_object;
             for (size_t obj = 0; obj < row_entries; ++obj) {
               const size_t col_start = obj * tiles_per_object;
               const size_t live = std::min(
-                  tiles_per_object, col_tiles - col_start);
+                  tiles_per_object, slot_col_tiles - col_start);
               for (size_t compute = 0; compute < kComputes; ++compute) {
                 std::vector<uint8_t>& stream = streams[compute];
                 for (size_t t = 0; t < live; ++t) {

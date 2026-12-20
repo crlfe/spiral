@@ -702,3 +702,41 @@ End-to-end E2B Q4_0, `-n 64 -p "The capital of France is"`, three runs, all
 | eval, 63 runs (ms)         | 2566.68 | 2508.21 | 2489.01 | 2508.21 |
 
 Median eval is 39.81 ms/token, 25.12 tok/s.
+
+## Asymmetric two-band O/down column split
+
+Measured 2026-12-20 on the attached NPU. Attention O and FFN down output
+column tiles now split across all eight groups with band 0 taking two 16-column
+tiles and band 1 taking one (per compute), using optional band-1 config
+overrides in words 48..50 (source words 112..114). Planner sources are packed
+per ring slot by `Runner::prepare`, and `emit_matmul` selects band-1 tail words
+and store column counts. `SPIRAL_NEXT_NO_BAND_ASYM=1` restores the uniform
+schedule.
+
+This also fixes a Q4_0 chained-input regression from the program-memory trim:
+the compile-time `NEXT_TILES_PER_SLOT` ignored the planner's per-wave
+`output_col_tiles`, corrupting E2B decode. The kernel now computes
+`output_col_tiles >> 2` and derives slot/remainder with a subtract loop (no
+`__divsi3`) while retaining runtime geometry.
+
+Build: mixed template cache hash `3703e62ac34987c594c7ae94`; attention template
+cache hash `16dc0afbc27f438f2ca939af`. Same-boot profile medians
+(`SPIRAL_NEXT_PROFILE=1`, decode calls 4 and 5):
+
+| layer                       |  uniform | asymmetric |
+| :-------------------------- | -------: | ---------: |
+| SWA D=256 attention train   | 227.3 us |   225.5 us |
+| dense D=512 attention train | 296.6 us |   294.4 us |
+| 35 FFN train waits, sum     | 17.89 ms |   17.75 ms |
+
+The per-group weight stream shrinks ~22-25%, but the measured wave reduction
+is only ~0.2 ms/token overall; O/down are limited by total weight bandwidth,
+compute, and fixed wave work rather than per-group stream length. End-to-end
+E2B `-n 64` three runs (all outputs byte-identical to CPU): median prompt eval
+96.28 ms (62.32 tok/s), median eval 2338.33 ms (37.12 ms/token, 26.94 tok/s);
+the uniform control run measured 2338.42 ms.
+
+Passed: `run_attention_test.py`, `run_mixed_smoke.py`, `run_smoke.py`,
+`run_planner.py`, `SPIRAL_OVERLAY_REPS=5 python run_overlay_test.py`. The
+standalone `run_ffn_smoke.py` times out with and without the band override and
+is not part of the adopted gate.

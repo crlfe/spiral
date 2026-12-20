@@ -151,6 +151,10 @@ CFG_OUTPUT_COL_TILES = 28
 CFG_WAVE_ROWS = 29
 CFG_MAX_COL_TILES = 30
 CFG_OUTPUT_SLOT_TILES = 31
+# Optional band-1 schedule overrides; zero means reuse band 0.
+CFG_BAND1_COL_TILES = 48
+CFG_BAND1_TAIL_TILES = 49
+CFG_BAND1_TAIL_WORDS = 50
 CFG_ATTN_HEAD_DIM = 32
 CFG_ATTN_WINDOW = 33
 CFG_ATTN_MAX_KEYS = 34
@@ -489,10 +493,6 @@ def build(
         kernel_flags = list(kernel.flags)
         if early_return:
             kernel_flags.append("-DNEXT_EARLY_RETURN=1")
-        if kernel.name == "q4_0_tile":
-            kernel_flags.append(
-                f"-DNEXT_TILES_PER_SLOT={output_col_tiles // 4}"
-            )
         return iron.ExternalFunction(
             kernel.name,
             arg_types=[
@@ -706,6 +706,9 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
   *q++ = row;
   *q++ = ((group >> 2) << 2) | row;
   *q = group & 3;
+  dst[{CFG_BAND1_COL_TILES}] = src[112];
+  dst[{CFG_BAND1_TAIL_TILES}] = src[113];
+  dst[{CFG_BAND1_TAIL_WORDS}] = src[114];
 }}
 """,
     )
@@ -767,11 +770,11 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
         last_obj = arith.subi(object_count, one_i32)
 
 
-        def object_params(object_index):
+        def object_params(object_index, tail_tiles_value, tail_words_value):
             first_col_tile = arith.muli(object_index, full_obj_tiles)
             is_tail = arith.cmpi(CmpIPredicate.eq, object_index, last_obj)
-            live = arith.select(is_tail, tail_obj_tiles, full_obj_tiles)
-            words = arith.select(is_tail, tail_obj_words, full_obj_words)
+            live = arith.select(is_tail, tail_tiles_value, full_obj_tiles)
+            words = arith.select(is_tail, tail_words_value, full_obj_words)
             return first_col_tile, live, words
 
         def process_block(block_i, act_buf):
@@ -795,17 +798,40 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                     zero_i32,
                 )
                 for band_local in iron_range_(RING_SLOTS):
+                    band_i = arith.index_cast(i32, band_local)
                     band_offset = arith.muli(
-                        arith.index_cast(i32, band_local),
+                        band_i,
                         max_col_tiles_value,
+                    )
+                    use_b1 = arith.andi(
+                        arith.cmpi(CmpIPredicate.eq, band_i, one_i32),
+                        arith.cmpi(
+                            CmpIPredicate.ne,
+                            ctx.config[CFG_BAND1_COL_TILES],
+                            zero_i32,
+                        ),
+                    )
+                    band_tail_tiles = arith.select(
+                        use_b1,
+                        ctx.config[CFG_BAND1_TAIL_TILES],
+                        tail_obj_tiles,
+                    )
+                    band_tail_words = arith.select(
+                        use_b1,
+                        ctx.config[CFG_BAND1_TAIL_WORDS],
+                        tail_obj_words,
                     )
                     for pair in iron_range_(object_pairs):
                         p2 = arith.muli(
                             arith.index_cast(i32, pair), two_i32
                         )
-                        first2, live2, words2 = object_params(p2)
+                        first2, live2, words2 = object_params(
+                            p2, band_tail_tiles, band_tail_words
+                        )
                         p3 = arith.addi(p2, one_i32)
-                        first3, live3, words3 = object_params(p3)
+                        first3, live3, words3 = object_params(
+                            p3, band_tail_tiles, band_tail_words
+                        )
                         split_receive.start(0, words2)
                         split_receive.start(1, words3)
                         packed0 = split_receive.take(0)
@@ -821,10 +847,10 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                             CmpIPredicate.ne, object_odd, zero_i32
                         )
                     ):
-                        split_receive.start(0, tail_obj_words)
+                        split_receive.start(0, band_tail_words)
                         packed = split_receive.take(0)
                         invoke_any(packed, act_buf, band_offset,
-                                   tail_obj_first, tail_obj_tiles,
+                                   tail_obj_first, band_tail_tiles,
                                    k_i, clear)
                         split_receive.release(0)
 
@@ -882,13 +908,24 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
         for chunk in iron_range_(active_chunks):
             chunk_i = arith.index_cast(i32, chunk)
             chunk_first = arith.muli(chunk_i, chunk_step)
-            remaining = arith.subi(col_tiles, chunk_first)
-            tiles_this_chunk = arith.select(
-                arith.cmpi(CmpIPredicate.slt, remaining, chunk_step),
-                remaining,
-                chunk_step,
-            )
             for band in range(RING_SLOTS):
+                band_col_tiles = col_tiles
+                if band == 1:
+                    band_col_tiles = arith.select(
+                        arith.cmpi(
+                            CmpIPredicate.ne,
+                            ctx.config[CFG_BAND1_COL_TILES],
+                            zero_i32,
+                        ),
+                        ctx.config[CFG_BAND1_COL_TILES],
+                        col_tiles,
+                    )
+                remaining = arith.subi(band_col_tiles, chunk_first)
+                tiles_this_chunk = arith.select(
+                    arith.cmpi(CmpIPredicate.slt, remaining, chunk_step),
+                    remaining,
+                    chunk_step,
+                )
                 out_slot = ctx.output[band]
                 out_slot.prod.acquire(1)
                 store_kernel(
@@ -1579,9 +1616,7 @@ def emit(
         "q6_patches": [],
     }
     if overlay_enabled:
-        q4_image = _compile_overlay_image(
-            Q4_0_KERNEL, early_return,
-            (f"-DNEXT_TILES_PER_SLOT={output_col_tiles // 4}",))
+        q4_image = _compile_overlay_image(Q4_0_KERNEL, early_return)
         q6_image = _compile_overlay_image(Q6_K_KERNEL, early_return)
         q4_stream = _encode_overlay_stream(q4_image, BCAST_CTRL_PACKET_ID)
         q6_stream = _encode_overlay_stream(q6_image, BCAST_CTRL_PACKET_ID)
