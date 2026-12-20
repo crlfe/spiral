@@ -95,6 +95,10 @@ struct Train {
   // Number of K row tiles carried by each train wave. Empty means one per
   // wave for legacy hand-built trains.
   std::vector<int32_t> wave_k_tiles;
+  // Per-wave flag: 1 means the wave consumes a device-produced intermediate
+  // instead of the host activation input, so its group input span is not
+  // uploaded by the runner. Empty means every wave takes host input.
+  std::vector<uint8_t> wave_chained_input;
 };
 
 // The complete scheduled plan: execution-ordered NPU trains.

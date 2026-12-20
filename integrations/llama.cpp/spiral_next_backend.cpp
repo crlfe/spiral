@@ -36,6 +36,7 @@ struct Entry {
   int32_t node_index = -1;
   std::vector<int32_t> node_indices;
   std::vector<int32_t> skipped_nodes;
+  std::vector<int32_t> output_ids;
   std::vector<Chunk> chunks;
 };
 
@@ -395,6 +396,16 @@ bool optimize(Cache& cache, ggml_cgraph* cgraph) {
     }
 
     if (plan.entries.empty()) return false;
+    for (Entry& entry : plan.entries) {
+      for (const Chunk& chunk : entry.chunks) {
+        for (const PlannedOutput& out : chunk.planned.outputs) {
+          if (std::find(entry.output_ids.begin(), entry.output_ids.end(),
+                        out.node_index) == entry.output_ids.end()) {
+            entry.output_ids.push_back(out.node_index);
+          }
+        }
+      }
+    }
     for (size_t e = 0; e < plan.entries.size(); ++e) {
       for (int32_t node : plan.entries[e].node_indices) {
         if (node >= 0 && node < cgraph->n_nodes) {
@@ -528,6 +539,8 @@ void fill_ones_bf16(uint8_t* dst, int32_t dim) {
   for (int32_t i = 0; i < dim; ++i) out[i] = 0x3f80u;
 }
 
+thread_local std::vector<std::vector<uint16_t>> result_buffers;
+
 bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
                    std::vector<std::vector<uint16_t>>& deferred) {
   if (cache.runner == nullptr || entry.chunks.empty() ||
@@ -596,22 +609,17 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
   }
   if (prenorm && (batch_rows != 1 || total_rows != 1)) return false;
 
-  std::vector<int32_t> output_ids;
-  std::vector<const ggml_tensor*> output_nodes;
-  std::vector<std::vector<uint16_t>> results;
-  for (const Chunk& chunk : entry.chunks) {
-    for (const PlannedOutput& out : chunk.planned.outputs) {
-      bool seen = false;
-      for (int32_t existing : output_ids) {
-        if (existing == out.node_index) { seen = true; break; }
-      }
-      if (!seen) output_ids.push_back(out.node_index);
-    }
-  }
+  const std::vector<int32_t>& output_ids = entry.output_ids;
   if (output_ids.empty()) return false;
+  std::vector<const ggml_tensor*> output_nodes;
+  std::vector<uint16_t*> results;
   output_nodes.reserve(output_ids.size());
   results.reserve(output_ids.size());
-  for (int32_t node_index : output_ids) {
+  if (result_buffers.size() < output_ids.size()) {
+    result_buffers.resize(output_ids.size());
+  }
+  for (size_t p = 0; p < output_ids.size(); ++p) {
+    const int32_t node_index = output_ids[p];
     if (node_index < 0 || node_index >= cgraph->n_nodes) return false;
     const ggml_tensor* node = cgraph->nodes[node_index];
     if (node == nullptr || node->src[0] == nullptr ||
@@ -620,9 +628,15 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
       return false;
     }
     output_nodes.push_back(node);
-    results.emplace_back(
-        static_cast<size_t>(node->ne[0]) * static_cast<size_t>(batch_rows),
-        0);
+    if (node_index == entry.node_index) {
+      const size_t needed =
+          static_cast<size_t>(node->ne[0]) * static_cast<size_t>(batch_rows);
+      auto& buffer = result_buffers[p];
+      if (buffer.size() < needed) buffer.resize(needed);
+      results.push_back(buffer.data());
+    } else {
+      results.push_back(nullptr);
+    }
   }
 
   constexpr size_t kBandCols = 16;
@@ -716,8 +730,6 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
     return false;
   }
 
-  std::vector<uint16_t> activation(
-      static_cast<size_t>(rows) * static_cast<size_t>(batch_rows), 0);
   if (prenorm) {
     if (gain_tensor == nullptr || gain_tensor->data == nullptr ||
         gain_tensor->type != GGML_TYPE_F32 ||
@@ -727,113 +739,108 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
   }
   std::vector<float> normalized_f32;
   if (prenorm) normalized_f32.resize(static_cast<size_t>(rows));
-  std::vector<std::vector<uint8_t>> packed_waves;
-  packed_waves.reserve(waves_count);
-  for (size_t wave = 0; wave < waves_count; ++wave) {
-    packed_waves.emplace_back(wave_input_bytes[wave], 0);
-  }
   std::vector<TrainTicket> tickets;
   tickets.reserve(entry.chunks.size());
 
   for (int64_t row = 0; row < total_rows; row += batch_rows) {
     const int64_t batch_actual =
         std::min<int64_t>(batch_rows, total_rows - row);
-    for (int32_t rb = 0; rb < batch_rows; ++rb) {
-      uint16_t* dst =
-          activation.data() + static_cast<size_t>(rb) * static_cast<size_t>(rows);
-      if (rb >= batch_actual) {
-        std::memset(dst, 0, static_cast<size_t>(rows) * sizeof(uint16_t));
-        continue;
-      }
-      const int64_t source_row = row + rb;
+    if (prenorm) {
       if (primary_src1->type == GGML_TYPE_F32) {
         const auto* base = static_cast<const uint8_t*>(primary_src1->data);
         const auto* src = reinterpret_cast<const float*>(
-            base + source_row * primary_src1->nb[1]);
-        if (prenorm) {
-          const auto* gain =
-              reinterpret_cast<const float*>(gain_tensor->data);
-          double sum = 0.0;
-          for (int64_t i = 0; i < rows; ++i) {
-            sum += static_cast<double>(src[i]) * static_cast<double>(src[i]);
-          }
-          const float mean = static_cast<float>(sum / rows);
-          const float scale =
-              1.0f / std::sqrt(mean + planned0.prenorm.eps);
-          for (int64_t i = 0; i < rows; ++i) {
-            normalized_f32[static_cast<size_t>(i)] =
-                src[i] * scale * gain[i];
-          }
-          ggml_fp32_to_bf16_row_ref(
-              normalized_f32.data(), reinterpret_cast<ggml_bf16_t*>(dst),
-              rows);
-        } else {
-          ggml_fp32_to_bf16_row_ref(
-              src, reinterpret_cast<ggml_bf16_t*>(dst), rows);
+            base + row * primary_src1->nb[1]);
+        const auto* gain =
+            reinterpret_cast<const float*>(gain_tensor->data);
+        double sum = 0.0;
+        for (int64_t i = 0; i < rows; ++i) {
+          sum += static_cast<double>(src[i]) * static_cast<double>(src[i]);
+        }
+        const float mean = static_cast<float>(sum / rows);
+        const float scale = 1.0f / std::sqrt(mean + planned0.prenorm.eps);
+        for (int64_t i = 0; i < rows; ++i) {
+          normalized_f32[static_cast<size_t>(i)] =
+              src[i] * scale * gain[i];
         }
       } else if (primary_src1->type == GGML_TYPE_BF16) {
         const auto* base = static_cast<const uint8_t*>(primary_src1->data);
         const auto* src = reinterpret_cast<const ggml_bf16_t*>(
-            base + source_row * primary_src1->nb[1]);
-        if (prenorm) {
-          const auto* gain =
-              reinterpret_cast<const float*>(gain_tensor->data);
-          double sum = 0.0;
-          for (int64_t i = 0; i < rows; ++i) {
-            const float x = ggml_bf16_to_fp32(src[i]);
-            sum += static_cast<double>(x) * static_cast<double>(x);
-          }
-          const float mean = static_cast<float>(sum / rows);
-          const float scale =
-              1.0f / std::sqrt(mean + planned0.prenorm.eps);
-          for (int64_t i = 0; i < rows; ++i) {
-            normalized_f32[static_cast<size_t>(i)] =
-                ggml_bf16_to_fp32(src[i]) * scale * gain[i];
-          }
-          ggml_fp32_to_bf16_row_ref(
-              normalized_f32.data(), reinterpret_cast<ggml_bf16_t*>(dst),
-              rows);
-        } else {
-          std::memcpy(dst, src, static_cast<size_t>(rows) * 2);
+            base + row * primary_src1->nb[1]);
+        const auto* gain =
+            reinterpret_cast<const float*>(gain_tensor->data);
+        double sum = 0.0;
+        for (int64_t i = 0; i < rows; ++i) {
+          const float x = ggml_bf16_to_fp32(src[i]);
+          sum += static_cast<double>(x) * static_cast<double>(x);
+        }
+        const float mean = static_cast<float>(sum / rows);
+        const float scale = 1.0f / std::sqrt(mean + planned0.prenorm.eps);
+        for (int64_t i = 0; i < rows; ++i) {
+          normalized_f32[static_cast<size_t>(i)] =
+              ggml_bf16_to_fp32(src[i]) * scale * gain[i];
         }
       } else {
         return false;
       }
     }
 
-    for (size_t wave = 0; wave < waves_count; ++wave) {
-      std::fill(packed_waves[wave].begin(), packed_waves[wave].end(), 0);
-      if (chained[wave]) continue;
-      const size_t k_objects = wave_input_bytes[wave] / input_object_bytes;
-      for (size_t obj = 0; obj < k_objects; ++obj) {
-        const size_t k_start = obj * step_rows_per_object;
-        if (k_start >= k_tiles_total) break;
-        const size_t k_count =
-            std::min(step_rows_per_object, k_tiles_total - k_start);
-        const size_t rows_this = k_count * step_rows;
-        if (rows_this * 2 > wave_rows * 2) return false;
-        auto* object = reinterpret_cast<uint16_t*>(
-            packed_waves[wave].data() + obj * input_object_bytes);
-        for (int32_t rb = 0; rb < batch_rows; ++rb) {
-          const uint16_t* src =
-              activation.data() +
-              static_cast<size_t>(rb) * static_cast<size_t>(rows);
-          uint16_t* dst = object + static_cast<size_t>(rb) * wave_rows;
-          pack_input(src, static_cast<size_t>(rows),
-                     k_start * step_rows, rows_this, dst);
-        }
-      }
-    }
-
     tickets.clear();
     for (Chunk& chunk : entry.chunks) {
       for (size_t wave = 0; wave < waves_count; ++wave) {
-        for (const Span& input : wave_input_spans[wave]) {
+        const auto& spans = wave_input_spans[wave];
+        if (spans.empty() || chained[wave]) continue;
+        for (const Span& input : spans) {
           if (input.offset + input.bytes > chunk.io.size()) return false;
           std::memset(chunk.io.data() + input.offset, 0, input.bytes);
-          std::memcpy(chunk.io.data() + input.offset,
-                      packed_waves[wave].data(),
-                      std::min(input.bytes, wave_input_bytes[wave]));
+        }
+        const Span& first = spans[0];
+        const size_t pack_bytes =
+            std::min(first.bytes, wave_input_bytes[wave]);
+        const size_t k_objects =
+            wave_input_bytes[wave] / input_object_bytes;
+        for (size_t obj = 0; obj < k_objects; ++obj) {
+          const size_t k_start = obj * step_rows_per_object;
+          if (k_start >= k_tiles_total) break;
+          const size_t k_count =
+              std::min(step_rows_per_object, k_tiles_total - k_start);
+          const size_t rows_this = k_count * step_rows;
+          if (rows_this * 2 > wave_rows * 2) return false;
+          if (obj * input_object_bytes + rows_this * 2 > pack_bytes) {
+            return false;
+          }
+          auto* object = chunk.io.data() + first.offset +
+                         obj * input_object_bytes;
+          const size_t k_offset = k_start * step_rows;
+          for (int32_t rb = 0; rb < batch_rows; ++rb) {
+            if (rb >= batch_actual) break;
+            auto* dst = reinterpret_cast<ggml_bf16_t*>(
+                object + static_cast<size_t>(rb) * wave_rows * 2);
+            if (prenorm) {
+              if (rb != 0) return false;
+              ggml_fp32_to_bf16_row_ref(
+                  normalized_f32.data() + k_offset, dst, rows_this);
+            } else if (primary_src1->type == GGML_TYPE_F32) {
+              const auto* base =
+                  static_cast<const uint8_t*>(primary_src1->data);
+              const auto* src = reinterpret_cast<const float*>(
+                  base + (row + rb) * primary_src1->nb[1]);
+              ggml_fp32_to_bf16_row_ref(src + k_offset, dst, rows_this);
+            } else if (primary_src1->type == GGML_TYPE_BF16) {
+              const auto* base =
+                  static_cast<const uint8_t*>(primary_src1->data);
+              const auto* src = reinterpret_cast<const ggml_bf16_t*>(
+                  base + (row + rb) * primary_src1->nb[1]);
+              std::memcpy(dst, src + k_offset,
+                          static_cast<size_t>(rows_this) * 2);
+            } else {
+              return false;
+            }
+          }
+        }
+        for (size_t si = 1; si < spans.size(); ++si) {
+          std::memcpy(chunk.io.data() + spans[si].offset,
+                      chunk.io.data() + first.offset,
+                      std::min(spans[si].bytes, wave_input_bytes[wave]));
         }
       }
       int32_t attention_position = 0;
@@ -936,10 +943,15 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
       }
       for (const PlannedOutput& out : chunk.planned.outputs) {
         size_t pos = output_nodes.size();
-        for (size_t p = 0; p < output_nodes.size(); ++p) {
-          if (output_ids[p] == out.node_index) {
-            pos = p;
-            break;
+        if (output_nodes.size() == 1) {
+          if (output_ids[0] != out.node_index) return false;
+          pos = 0;
+        } else {
+          for (size_t p = 0; p < output_nodes.size(); ++p) {
+            if (output_ids[p] == out.node_index) {
+              pos = p;
+              break;
+            }
           }
         }
         if (pos == output_nodes.size()) return false;
@@ -956,12 +968,19 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
           if (tile_offset + kTileOutBytes > chunk.io.size()) return false;
           const auto* tile = reinterpret_cast<const uint16_t*>(
               chunk.io.data() + tile_offset);
-          unpack_band_tile(
-              tile, kBandCols,
-              results[pos].data() +
-                  static_cast<size_t>(rb) * static_cast<size_t>(cols),
-              static_cast<size_t>(cols),
-              static_cast<size_t>(out.column_offset));
+          uint16_t* dst_row = nullptr;
+          if (results[pos] != nullptr) {
+            dst_row = results[pos] +
+                      static_cast<size_t>(rb) * static_cast<size_t>(cols);
+          } else {
+            auto& bits = deferred[static_cast<size_t>(output_ids[pos])];
+            const int64_t dst_row_index = row + rb;
+            dst_row = bits.data() +
+                      static_cast<size_t>(dst_row_index * cols);
+          }
+          unpack_band_tile(tile, kBandCols, dst_row,
+                           static_cast<size_t>(cols),
+                           static_cast<size_t>(out.column_offset));
         }
       }
     }
@@ -969,18 +988,7 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
     for (size_t p = 0; p < output_nodes.size(); ++p) {
       const ggml_tensor* node = output_nodes[p];
       const int64_t cols = node->ne[0];
-      if (output_ids[p] != entry.node_index) {
-        auto& bits = deferred[static_cast<size_t>(output_ids[p])];
-        for (int64_t rb = 0; rb < batch_actual; ++rb) {
-          const int64_t dst_row = row + rb;
-          std::memcpy(
-              bits.data() + static_cast<size_t>(dst_row * cols),
-              results[p].data() +
-                  static_cast<size_t>(rb) * static_cast<size_t>(cols),
-              static_cast<size_t>(cols) * sizeof(uint16_t));
-        }
-        continue;
-      }
+      if (output_ids[p] != entry.node_index) continue;
       auto* dst_base = static_cast<uint8_t*>(node->data);
       for (int64_t rb = 0; rb < batch_actual; ++rb) {
         const int64_t dst_row = row + rb;
@@ -988,7 +996,7 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
             dst_base + dst_row * node->nb[1]);
         ggml_bf16_to_fp32_row(
             reinterpret_cast<const ggml_bf16_t*>(
-                results[p].data() +
+                results[p] +
                 static_cast<size_t>(rb) * static_cast<size_t>(cols)),
             dst, cols);
       }

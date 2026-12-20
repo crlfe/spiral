@@ -148,6 +148,12 @@ config/command hooks to the fixed template:
   input computes `output_col_tiles / 4` at runtime via a shift and subtract
   loop so per-wave planner geometry remains dynamic without `__divsi3`.
 
+Host overhead: the backend packs BF16 activations directly into train IO
+spans and writes deferred outputs into their deferred buffers. `Train`
+marks device-produced wave inputs with `wave_chained_input`, so the runner
+skips host upload for those spans. The runner copies only the live 128-word
+prefix of each group config object (source words 0..114).
+
 Host helpers shared by the planner/backend live in `src/next/host/`:
 `cache_layout.h` (partitioned row-interleaved cache geometry),
 `attention_config.h` (config word packing), and `rope_table.h` (pair-split

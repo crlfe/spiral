@@ -923,11 +923,15 @@ TrainTicket Runner::submit(const Train& train, const TrainWeights& weights,
   if (train.attention_host_upload.bytes != 0) {
     input_spans.push_back(train.attention_host_upload);
   }
-  for (const Wave& wave : train.waves) {
+  for (size_t wi = 0; wi < train.waves.size(); ++wi) {
+    const Wave& wave = train.waves[wi];
     if (wave.groups.size() != kGroups) {
       throw std::runtime_error(
           "wave does not have one group per physical group");
     }
+    const bool chained =
+        wi < train.wave_chained_input.size() &&
+        train.wave_chained_input[wi] != 0;
     for (const Group& group : wave.groups) {
       const size_t config_end_g = group.config.offset + group.config.bytes;
       const size_t input_end = group.input.offset + group.input.bytes;
@@ -941,7 +945,7 @@ TrainTicket Runner::submit(const Train& train, const TrainWeights& weights,
       config_end = std::max(config_end, config_end_g);
       io_end = std::max(io_end, input_end);
       io_end = std::max(io_end, output_end);
-      if (group.input.bytes) input_spans.push_back(group.input);
+      if (group.input.bytes && !chained) input_spans.push_back(group.input);
     }
   }
   if (config_end == 0) {
@@ -992,9 +996,25 @@ TrainTicket Runner::submit(const Train& train, const TrainWeights& weights,
   };
   upload_inputs();
 
-  std::memset(slot.config->map<void*>(), 0, config_end);
-  std::memcpy(slot.config->map<void*>(), buffers.configs,
-              std::min(buffers.configs_bytes, config_end));
+  // next_config_copy reads source words 0..114; the remaining words in each
+  // 512-word config object are unused padding. Copy only the live prefix so
+  // short matmul/attention configs do not rewrite tens of KiB of zeros.
+  constexpr size_t kLiveConfigWords = 128;
+  auto* cfg_map = static_cast<uint8_t*>(slot.config->map<void*>());
+  const auto* cfg_src = static_cast<const uint8_t*>(buffers.configs);
+  for (const Wave& wave : train.waves) {
+    for (const Group& group : wave.groups) {
+      if (group.config.bytes == 0) continue;
+      if (group.config.offset + group.config.bytes > config_end ||
+          group.config.offset + group.config.bytes > buffers.configs_bytes) {
+        throw std::runtime_error("config span outside source buffer");
+      }
+      const size_t copy_bytes =
+          std::min(group.config.bytes, kLiveConfigWords * 4);
+      std::memcpy(cfg_map + group.config.offset,
+                  cfg_src + group.config.offset, copy_bytes);
+    }
+  }
   // Patch the token position into every group's common config block after
   // the static plan is copied; next_config_copy selects it per compute tile.
   // Source word 9 is reserved for SRC_TOKEN_POSITION.

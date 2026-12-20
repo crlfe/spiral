@@ -2684,6 +2684,11 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
       train.skipped_nodes.clear();
     }
   }
+  for (PlannedTrain& train : planned.trains) {
+    if (!train.wave_chained_input.empty()) {
+      train.train.wave_chained_input = train.wave_chained_input;
+    }
+  }
   return planned;
 }
 

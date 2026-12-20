@@ -743,3 +743,41 @@ was an overlay synchronization bug: FFN wave 0 left groups outside the active
 GEGLU set without config/activation input, so the first-format overlay gate
 never loaded on them. The planner now feeds zero-active configs and the
 activation span to all groups on wave 0.
+
+## Host activation packing and upload overhead
+
+Measured 2026-12-20 on the attached NPU with mixed template cache hash
+`3703e62ac34987c594c7ae94`. Values are averages of `SPIRAL_NEXT_PROFILE=1`
+decode calls 4 and 5, excluding NPU wait:
+
+| component                 |  before |   after |
+| :------------------------ | ------: | ------: |
+| build_command             | 0.15 ms | 0.14 ms |
+| upload inputs/config/inst | 0.65 ms | 0.39 ms |
+| kernel start              | 0.37 ms | 0.34 ms |
+| output sync               | 0.18 ms | 0.18 ms |
+| host pack/unpack          | 1.30 ms | 0.59 ms |
+| total non-wait            | 2.64 ms | 1.63 ms |
+
+The before column is the asymmetric-band build; the after column adds host
+path changes:
+
+- Skip packing and host upload for waves marked `Train::wave_chained_input`
+  (device-produced intermediates are overwritten before use).
+- Pack BF16 activations directly into the train IO span, without the
+  intermediate activation or per-wave packed buffers.
+- Copy only the live 128-word prefix of each 512-word config object; the worker
+  reads words 0..114.
+- Precompute entry output ids, unpack deferred outputs directly into their
+  deferred bit buffers, and reuse the primary-output scratch buffer.
+
+Weight repack remains a one-time `Runner::prepare` cost on the first plan miss
+(~3.87 s for all E2B weights in this run); steady decode calls are plan hits
+and do not repack weights.
+
+End-to-end E2B Q4_0 `-n 64 -p "The capital of France is"`, three runs, all
+outputs byte-identical to CPU: median prompt eval 98.84 ms (60.70 tok/s),
+median eval 2297.27 ms (36.46 ms/token, 27.42 tok/s), versus the earlier
+2338.33 ms median. Passed `run_planner.py`, `run_smoke.py`,
+`run_mixed_smoke.py`, `run_ffn_smoke.py`, `run_attention_test.py`, and
+`SPIRAL_OVERLAY_REPS=5 python run_overlay_test.py`.
