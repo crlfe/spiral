@@ -883,10 +883,15 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
       config_words[base + 11] = static_cast<uint32_t>(k_tiles - 1);
       config_words[base + 12] = static_cast<uint32_t>(k_tiles);
       config_words[base + 13] = epilogue;
-      const size_t obj_count =
-          (active_col_tiles + object_tiles - 1) / object_tiles;
-      const size_t tail_first = (obj_count - 1) * object_tiles;
-      const size_t tail_tiles = active_col_tiles - tail_first;
+      const size_t obj_count = active_col_tiles == 0
+          ? 0
+          : (active_col_tiles + object_tiles - 1) / object_tiles;
+      const size_t tail_first = obj_count == 0
+          ? 0
+          : (obj_count - 1) * object_tiles;
+      const size_t tail_tiles = obj_count == 0
+          ? 0
+          : active_col_tiles - tail_first;
       config_words[base + 16 + g] =
           static_cast<uint32_t>(active_col_tiles);
       config_words[base + 24 + g] = tail_words;
@@ -997,6 +1002,16 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
       write_config(
           0, g, 2 * output_col_tiles * geglu_chunks[g], 2, geglu_chunks[g],
           group_tail_words[g], k_tiles_geglu, k_objects_geglu, padded_geglu);
+    }
+    // Every physical group must see a config and activation in the first
+    // matmul wave so the overlay gate/image is synchronized on all cores.
+    for (size_t g = active_groups_geglu; g < groups; ++g) {
+      Group& group = train.train.waves[0].groups[g];
+      group.config = {g * kConfigBytes, static_cast<size_t>(kConfigBytes)};
+      group.input = {0, input_bytes_geglu};
+      write_config(
+          0, g, 0, 2, 0, group_tail_words[g], k_tiles_geglu,
+          k_objects_geglu, padded_geglu);
     }
     for (size_t g = 0; g < groups; ++g) {
       if (down_band0[g] == 0) continue;

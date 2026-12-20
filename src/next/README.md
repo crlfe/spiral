@@ -171,6 +171,8 @@ address, capacity, and encoded stream length.
   active group config of a matmul wave that receives an overlay chunk.
 - The worker acquires the gate before dispatching a flagged wave; the last
   control packet in the encoded overlay stream writes 1 to the lock address.
+  Every physical group receives a config and activation on the first matmul
+  wave, including zero-active no-op configs on inactive FFN groups.
   The packet stream is sent per active group on the pinned `control_bcast`
   route (packet ID 2), so inactive groups do not accumulate stale releases.
 - `Runner` tracks the resident format across submits. It inserts the encoded

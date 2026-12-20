@@ -737,6 +737,9 @@ E2B `-n 64` three runs (all outputs byte-identical to CPU): median prompt eval
 the uniform control run measured 2338.42 ms.
 
 Passed: `run_attention_test.py`, `run_mixed_smoke.py`, `run_smoke.py`,
-`run_planner.py`, `SPIRAL_OVERLAY_REPS=5 python run_overlay_test.py`. The
-standalone `run_ffn_smoke.py` times out with and without the band override and
-is not part of the adopted gate.
+`run_planner.py`, `run_ffn_smoke.py`,
+`SPIRAL_OVERLAY_REPS=5 python run_overlay_test.py`. The FFN-chain smoke timeout
+was an overlay synchronization bug: FFN wave 0 left groups outside the active
+GEGLU set without config/activation input, so the first-format overlay gate
+never loaded on them. The planner now feeds zero-active configs and the
+activation span to all groups on wave 0.
