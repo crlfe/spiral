@@ -622,3 +622,38 @@ End-to-end E2B Q4_0, `-n 64 -p "The capital of France is"`, three runs, all
 
 Median prompt eval is 58.69 tok/s and median eval is 24.94 tok/s, up from
 112.89 ms prompt eval and 24.28 tok/s in the previous recorded run.
+
+## Preprocess inactive-group transfer trim
+
+Measured 2026-12-19 on the attached NPU. The preprocess control chunk now
+emits transfers only for groups that participate in preprocessing: `g0` gets
+the full owning-KV path, `g4` the shared-KV path without cache drains, and the
+other six groups receive only config plus the pad slot consumed by wave-kind
+3. This cuts the preprocess block from 64 descriptors to 24 per wave.
+
+Build: mixed template cache hash `63342c1d284ce35c8cfe4305`; attention
+template cache hash `61e71524a1cc59e8c9331c7e`. `.text` is unchanged.
+`run_attention_test.py` (SWA 0.0118383 / dense 0.00790373), `run_smoke.py`,
+`run_mixed_smoke.py`, `run_planner.py`, and
+`SPIRAL_OVERLAY_REPS=5 python tests/next/host/run_overlay_test.py` pass.
+
+Fused attention entry wait medians (`SPIRAL_NEXT_PROFILE=1`, decode calls 10
+and 11):
+
+| layer | before | after |
+| :--- | ---: | ---: |
+| SWA D=256 attention train | 279.0 us | 246.7 us |
+| dense D=512 attention train | 357.6 us | 328.8 us |
+
+That is ~32 us/layer on SWA and ~29 us/layer on dense, or **~1.1 ms/token**
+across 35 layers.
+
+End-to-end E2B Q4_0, `-n 64 -p "The capital of France is"`, three runs, all
+64-token greedy outputs byte-identical to CPU:
+
+| metric                     |   run 1 |   run 2 |   run 3 |  median |
+| :------------------------- | ------: | ------: | ------: | ------: |
+| prompt eval, 6 tokens (ms) |  108.99 |  108.50 |  106.67 |  108.50 |
+| eval, 63 runs (ms)         | 2566.68 | 2508.21 | 2489.01 | 2508.21 |
+
+Median eval is 39.81 ms/token, 25.12 tok/s.

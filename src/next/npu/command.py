@@ -89,6 +89,27 @@ def split_stream(words):
     )
 
 
+def preprocess_layout():
+    """Per-transfer (group, kind) order for the preprocess control block.
+
+    Only g0 (owning KV) and g4 (shared KV) perform preprocess work. Other
+    groups receive just a config and the pad slot consumed by wave-kind 3,
+    instead of full input/output/cache/gain descriptors.
+    """
+    layout = []
+    for g in range(8):
+        if g == 0:
+            kinds = ("config", "input", "out", "cache_output",
+                     "cache_output1", "cache_output2",
+                     "cache_output3", "pad")
+        elif g == 4:
+            kinds = ("config", "input", "out", "pad")
+        else:
+            kinds = ("config", "pad")
+        layout.extend((g, kind) for kind in kinds)
+    return layout
+
+
 def split_stream_attention(words, groups: int):
     """Split the production-stream template into all wave-kind chunks.
 
@@ -138,8 +159,9 @@ def split_stream_attention(words, groups: int):
     group = take_transfers(groups * 3)
     wait = take_waits(groups * 3)
     group.extend(wait)
-    preprocess = take_transfers(groups * 8)
-    wait = take_waits(groups * 8)
+    preprocess_count = len(preprocess_layout())
+    preprocess = take_transfers(preprocess_count)
+    wait = take_waits(preprocess_count)
     preprocess.extend(wait)
     attention = take_transfers(groups * 5)
     wait = take_waits(groups * 5)
@@ -184,15 +206,19 @@ def patches(ops, chunk: str, kinds=None):
         if chunk == "prelude":
             kind = "split"
             group = (op.addr >> 25) & 0xFF
-        elif chunk in ("group", "preprocess", "attention"):
+        elif chunk == "preprocess":
+            layout = preprocess_layout()
+            if kinds is not None:
+                group = ordinal // len(kinds)
+                kind = kinds[ordinal % len(kinds)]
+            elif ordinal >= len(layout):
+                raise ValueError("preprocess patch count exceeds layout")
+            else:
+                group, kind = layout[ordinal]
+            ordinal += 1
+        elif chunk in ("group", "attention"):
             if kinds is None:
-                if chunk == "preprocess":
-                    kinds = (
-                        "config", "input", "out",
-                        "cache_output", "cache_output1",
-                        "cache_output2", "cache_output3", "pad",
-                    )
-                elif chunk == "attention":
+                if chunk == "attention":
                     kinds = (
                         "config", "input", "cache_input", "cache_pad", "out"
                     )

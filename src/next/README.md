@@ -138,6 +138,9 @@ config/command hooks to the fixed template:
   words). Both use the same rank-3 preprocess fill TAP with a runtime-patched
   inner wrap (`Train::preprocess_tap_wrap`); `Train::attention_host_upload`
   uploads the strided host-filled RoPE slab.
+- The preprocess control block addresses only `g0` (config/input/output/cache/
+  gain), `g4` (config/input/output/gain), and config+pad for the other six
+  groups: 24 transfers instead of 64 per wave.
 
 Host helpers shared by the planner/backend live in `src/next/host/`:
 `cache_layout.h` (partitioned row-interleaved cache geometry),

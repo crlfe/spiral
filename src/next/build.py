@@ -57,6 +57,7 @@ from command import (  # noqa: E402
     assemble,
     op_words,
     patches,
+    preprocess_layout,
     split_stream,
     split_stream_attention,
     write_header,
@@ -1157,38 +1158,41 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
         if not broadcast_all:
             attn_io_words = 2 * computes * out_w
             pre_task = iron.TaskGroup()
-            for g in range(groups):
-                fill(
-                    ctx.groups[g].input_bcast,
-                    config,
-                    config_words,
-                    g * bc_w,
-                    bc_w,
-                    pre_task,
-                )
-                # Gather the valid 64-word slot prefixes of six 4096 B slabs.
-                slab_words = RING_SLOTS * computes * out_w
-                input_tap = TensorAccessPattern(
-                    [buf_words],
-                    g * 6 * bc_w,
-                    [6, RING_SLOTS * computes, out_w // 2],
-                    [slab_words, out_w, 1],
-                )
-                ctx.groups[g].input_bcast.fill(
-                    buf,
-                    tap=input_tap,
-                    group=pre_task,
-                    wait=True,
-                )
-                drain(
-                    ctx.groups[g].output,
-                    buf,
-                    buf_words,
-                    g * output_chunks * out_stride,
-                    attn_io_words,
-                    pre_task,
-                )
-                for _ in range(4):
+            for g, kind in preprocess_layout():
+                if kind == "config":
+                    fill(
+                        ctx.groups[g].input_bcast,
+                        config,
+                        config_words,
+                        g * bc_w,
+                        bc_w,
+                        pre_task,
+                    )
+                elif kind == "input":
+                    # Gather the valid slot prefixes of the QKV/rope slabs.
+                    slab_words = RING_SLOTS * computes * out_w
+                    input_tap = TensorAccessPattern(
+                        [buf_words],
+                        g * 6 * bc_w,
+                        [6, RING_SLOTS * computes, out_w // 2],
+                        [slab_words, out_w, 1],
+                    )
+                    ctx.groups[g].input_bcast.fill(
+                        buf,
+                        tap=input_tap,
+                        group=pre_task,
+                        wait=True,
+                    )
+                elif kind == "out":
+                    drain(
+                        ctx.groups[g].output,
+                        buf,
+                        buf_words,
+                        g * output_chunks * out_stride,
+                        attn_io_words,
+                        pre_task,
+                    )
+                elif kind.startswith("cache_output"):
                     drain(
                         ctx.groups[g].output,
                         cache,
@@ -1197,14 +1201,17 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
                         bc_w,
                         pre_task,
                     )
-                fill(
-                    ctx.groups[g].input_bcast,
-                    buf,
-                    buf_words,
-                    0,
-                    bc_w,
-                    pre_task,
-                )
+                elif kind == "pad":
+                    fill(
+                        ctx.groups[g].input_bcast,
+                        buf,
+                        buf_words,
+                        0,
+                        bc_w,
+                        pre_task,
+                    )
+                else:
+                    raise ValueError(f"unknown preprocess transfer {kind!r}")
             pre_task.finish()
             att_task = iron.TaskGroup()
             for g in range(groups):
