@@ -171,7 +171,7 @@ epilogue and logs the device-vs-host GELU error.
 | `SPIRAL_PROFILE_NODES=1`       | one line per `MUL_MAT`                                                             |
 | `SPIRAL_MATMUL_ONLY=1`         | diagnostic: restrict the backend to `MUL_MAT`                                      |
 | `SPIRAL_NEXT_NO_ATTN=1`        | disable fused NPU attention waves in the next planner (A/B fallback)               |
-| `SPIRAL_NEXT_PROFILE_WAVES=1`  | replay and log each attention-train wave separately for profiling                  |
+| `SPIRAL_NEXT_PROFILE_WAVES=1`  | replay and log attention waves and standalone chained-matmul (FFN) waves        |
 
 ## Layout and seam
 

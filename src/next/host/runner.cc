@@ -174,6 +174,8 @@ CacheTransfer cache_preprocess_append(const HostBuffers& buffers,
 struct TrainWeights::Impl {
   std::shared_ptr<xrt::bo> bo;
   size_t bytes = 0;
+  // Kept for opt-in per-wave replay profiling.
+  std::vector<WeightSource> sources;
 };
 
 struct TrainTicket::Impl {
@@ -809,6 +811,7 @@ TrainWeights Runner::prepare(const Train& train, const WeightSource* sources,
   weights.impl_ = std::make_unique<TrainWeights::Impl>();
   weights.impl_->bo = std::move(bo);
   weights.impl_->bytes = max_end;
+  weights.impl_->sources.assign(sources, sources + count);
   return weights;
 }
 
@@ -1004,17 +1007,35 @@ TrainTicket Runner::submit(const Train& train, const TrainWeights& weights,
   slot.config->sync(XCL_BO_SYNC_BO_TO_DEVICE);
 
   bool profile_waves = std::getenv("SPIRAL_NEXT_PROFILE_WAVES") != nullptr;
+  bool profile_attention = false;
+  bool profile_matmul_chain = false;
   if (profile_waves) {
     bool attention_train = false;
+    bool all_matmul = true;
     for (const Wave& wave : train.waves) {
       if (wave.kind == WaveKind::preprocess ||
           wave.kind == WaveKind::attention) {
         attention_train = true;
-        break;
+      }
+      if (wave.kind != WaveKind::matmul) all_matmul = false;
+    }
+    profile_attention = attention_train && train.waves.size() > 1;
+    profile_matmul_chain =
+        !attention_train && all_matmul && train.waves.size() > 1;
+    if (profile_matmul_chain) {
+      if (train.wave_k_tiles.size() != train.waves.size()) {
+        profile_matmul_chain = false;
+      } else {
+        for (const WeightSource& src : weights.impl_->sources) {
+          if (src.chunk < 0 ||
+              static_cast<size_t>(src.chunk) >= train.waves.size()) {
+            profile_matmul_chain = false;
+            break;
+          }
+        }
       }
     }
-    profile_waves = attention_train && train.waves.size() > 1;
-    if (profile_waves) {
+    if (profile_attention) {
       std::vector<int> group_waves(kGroups, 0);
       for (const Wave& wave : train.waves) {
         if (wave.kind != WaveKind::matmul) continue;
@@ -1028,44 +1049,29 @@ TrainTicket Runner::submit(const Train& train, const TrainWeights& weights,
       }
       for (int count : group_waves) {
         if (count > 1) {
-          profile_waves = false;
+          profile_attention = false;
           break;
         }
       }
     }
+    profile_waves = profile_attention || profile_matmul_chain;
   }
   if (profile_waves) {
-    int format_state = initial_loaded_format;
-    for (size_t wi = 0; wi < train.waves.size(); ++wi) {
-      const Wave& wave = train.waves[wi];
-      Train partial = train;
-      partial.waves.assign(1, wave);
-      for (size_t g = 0; g < partial.weights.size(); ++g) {
-        bool active = false;
-        if (wave.kind == WaveKind::matmul && g < wave.groups.size()) {
-          const Group& group = wave.groups[g];
-          if (group.config.bytes >= (18 + g) * 4) {
-            active = config_i32(buffers, group, static_cast<int>(16 + g)) > 0;
-          }
-        }
-        if (!active) partial.weights[g] = Span{};
-      }
-      Runner::Impl::BuiltCommand wave_built =
-          impl_->build_command(partial, buffers, format_state);
-      format_state = wave_built.loaded_format;
-      const size_t wave_bytes = wave_built.words.size() * 4;
-      if (wave_bytes > slot.insts_bytes) {
+    auto run_profile_command =
+        [&](const Runner::Impl::BuiltCommand& cmd,
+            const std::shared_ptr<xrt::bo>& weight_bo) -> double {
+      const size_t bytes = cmd.words.size() * 4;
+      if (bytes > slot.insts_bytes) {
         throw std::runtime_error("wave command exceeds instruction buffer");
       }
-      std::memcpy(slot.insts->map<void*>(), wave_built.words.data(),
-                  wave_bytes);
+      std::memcpy(slot.insts->map<void*>(), cmd.words.data(), bytes);
       slot.insts->sync(XCL_BO_SYNC_BO_TO_DEVICE);
       auto wave_run = std::make_unique<xrt::run>(*impl_->kernel);
       wave_run->set_arg(0, kRunOpcode);
       wave_run->set_arg(1, *slot.insts);
-      wave_run->set_arg(2, static_cast<uint32_t>(wave_bytes));
+      wave_run->set_arg(2, static_cast<uint32_t>(bytes));
       wave_run->set_arg(3, *slot.io);
-      wave_run->set_arg(4, *weights.impl_->bo);
+      wave_run->set_arg(4, *weight_bo);
       wave_run->set_arg(5, *slot.config);
       wave_run->set_arg(6, *impl_->cache);
       if constexpr (kOverlayEnabled) {
@@ -1076,12 +1082,230 @@ TrainTicket Runner::submit(const Train& train, const TrainWeights& weights,
       const auto wave_start = Clock::now();
       wave_run->start();
       wave_run->wait2(std::chrono::milliseconds(kTimeoutMs));
-      const double wave_us = elapsed_us(wave_start);
-      std::fprintf(stderr,
-                   "SPIRAL_PROFILE WAVE wi=%zu kind=%d fmt=%d words=%zu "
-                   "us=%.1f\n",
-                   wi, static_cast<int>(wave.kind), wave.format,
-                   wave_built.words.size(), wave_us);
+      return elapsed_us(wave_start);
+    };
+    auto active_in_wave = [&](const Wave& wave, size_t g) -> bool {
+      if (wave.kind != WaveKind::matmul || g >= wave.groups.size()) {
+        return false;
+      }
+      const Group& group = wave.groups[g];
+      if (group.config.bytes < (18 + g) * 4) return false;
+      return config_i32(buffers, group, static_cast<int>(16 + g)) > 0;
+    };
+
+    if (profile_attention) {
+      int format_state = initial_loaded_format;
+      for (size_t wi = 0; wi < train.waves.size(); ++wi) {
+        const Wave& wave = train.waves[wi];
+        Train partial = train;
+        partial.waves.assign(1, wave);
+        for (size_t g = 0; g < partial.weights.size(); ++g) {
+          if (!active_in_wave(wave, g)) partial.weights[g] = Span{};
+        }
+        Runner::Impl::BuiltCommand wave_built =
+            impl_->build_command(partial, buffers, format_state);
+        format_state = wave_built.loaded_format;
+        const double wave_us =
+            run_profile_command(wave_built, weights.impl_->bo);
+        std::fprintf(stderr,
+                     "SPIRAL_PROFILE WAVE wi=%zu kind=%d fmt=%d words=%zu "
+                     "us=%.1f\n",
+                     wi, static_cast<int>(wave.kind), wave.format,
+                     wave_built.words.size(), wave_us);
+      }
+    } else {
+      // A chained matmul train shares each group's prepared weight stream
+      // across waves, so replay each wave with a compact standalone stream
+      // built from the same canonical weight sources.
+      const size_t wave_count = train.waves.size();
+      const std::vector<WeightSource>& all_sources =
+          weights.impl_->sources;
+      const size_t slot_bytes = static_cast<size_t>(cmd::kSpW) * 4;
+      for (size_t wi = 0; wi < wave_count; ++wi) {
+        const Wave& wave = train.waves[wi];
+        const size_t k_tiles =
+            train.wave_k_tiles.size() == wave_count
+                ? static_cast<size_t>(train.wave_k_tiles[wi])
+                : 0;
+        if (k_tiles == 0 || all_sources.empty()) {
+          throw std::runtime_error(
+              "profile wave needs prepared weight sources and k tiles");
+        }
+        size_t tile_bytes = 0;
+        for (const WeightSource& src : all_sources) {
+          if (src.chunk >= 0 &&
+              static_cast<size_t>(src.chunk) != wi) {
+            continue;
+          }
+          size_t tb = 0;
+          if (src.format == 2) {
+            tb = spiral::next::q4_0_nmajor::kPackedTileBytes;
+          } else if (src.format == 14) {
+            tb = spiral::quants::q6_k::kPackedTransportTileBytes;
+          } else {
+            throw std::runtime_error(
+                "profile wave weights are not quantized tiles");
+          }
+          if (tile_bytes == 0) {
+            tile_bytes = tb;
+          } else if (tile_bytes != tb) {
+            throw std::runtime_error(
+                "mixed weight formats in profile wave");
+          }
+        }
+        if (tile_bytes == 0) {
+          throw std::runtime_error("profile wave has no weight tiles");
+        }
+        Train single = train;
+        single.waves.assign(1, wave);
+        single.wave_k_tiles = {train.wave_k_tiles[wi]};
+        single.weights.assign(kGroups, Span{});
+        std::vector<uint32_t> wave_tail_words(kGroups, 0);
+        size_t cursor = 0;
+        for (size_t g = 0; g < kGroups; ++g) {
+          size_t group_sources = 0;
+          int32_t max_col_tile = -1;
+          for (const WeightSource& src : all_sources) {
+            if (src.group >= 0 && src.group != static_cast<int32_t>(g)) {
+              continue;
+            }
+            if (src.chunk >= 0 &&
+                static_cast<size_t>(src.chunk) != wi) {
+              continue;
+            }
+            ++group_sources;
+            if (src.col_tile > max_col_tile) {
+              max_col_tile = src.col_tile;
+            }
+          }
+          if (group_sources == 0) continue;
+          size_t col_tiles = 0;
+          if (max_col_tile >= 0) {
+            col_tiles = static_cast<size_t>(max_col_tile + 1);
+          } else {
+            const size_t ring_computes =
+                static_cast<size_t>(cmd::kRingSlots) *
+                static_cast<size_t>(cmd::kComputes);
+            if (group_sources % ring_computes != 0) {
+              throw std::runtime_error(
+                  "profile wave sources are not ring aligned");
+            }
+            col_tiles = group_sources / ring_computes;
+          }
+          const size_t used_bytes =
+              k_tiles * static_cast<size_t>(cmd::kRingSlots) *
+              col_tiles * tile_bytes;
+          const size_t slots =
+              (used_bytes + slot_bytes - 1) / slot_bytes;
+          const size_t span_bytes =
+              static_cast<size_t>(cmd::kComputes) * slots * slot_bytes;
+          single.weights[g] = {cursor, span_bytes};
+          cursor += span_bytes;
+          wave_tail_words[g] = static_cast<uint32_t>(
+              slots * static_cast<size_t>(cmd::kSpW) - used_bytes / 4);
+        }
+        std::vector<WeightSource> wave_sources;
+        for (const WeightSource& src : all_sources) {
+          if (src.chunk >= 0 && static_cast<size_t>(src.chunk) != wi) {
+            continue;
+          }
+          WeightSource copy = src;
+          if (copy.chunk >= 0) copy.chunk = 0;
+          wave_sources.push_back(copy);
+        }
+        TrainWeights wave_weights =
+            prepare(single, wave_sources.data(), wave_sources.size());
+        // Build a standalone command; borrow an active group config for any
+        // wave-inactive group so its worker receives a zero-active config.
+        int ref_group = -1;
+        for (size_t g = 0; g < wave.groups.size(); ++g) {
+          if (active_in_wave(wave, g)) {
+            ref_group = static_cast<int>(g);
+            break;
+          }
+        }
+        std::vector<std::pair<size_t, size_t>> noop_configs;
+        if (ref_group >= 0) {
+          const size_t ref_bytes =
+              wave.groups[ref_group].config.bytes;
+          for (size_t g = 0; g < wave.groups.size(); ++g) {
+            if (active_in_wave(wave, g)) continue;
+            Group& current = single.waves[0].groups[g];
+            if (current.config.bytes != 0 || current.input.bytes != 0) {
+              continue;
+            }
+            const size_t dst_off = g * ref_bytes;
+            if (wave.groups[ref_group].config.bytes < 3 * 4 ||
+                dst_off + ref_bytes > slot.config_bytes) {
+              continue;
+            }
+            current.config = {dst_off, ref_bytes};
+            current.input = wave.groups[ref_group].input;
+            noop_configs.emplace_back(
+                wave.groups[ref_group].config.offset, dst_off);
+          }
+        }
+        Runner::Impl::BuiltCommand wave_built =
+            impl_->build_command(single, buffers, initial_loaded_format);
+        auto* profile_cfg = slot.config->map<uint32_t*>();
+        bool config_changed = false;
+        std::vector<std::pair<size_t, uint32_t>> saved_config;
+        for (size_t g = 0; g < wave.groups.size(); ++g) {
+          if (!active_in_wave(wave, g)) continue;
+          const Group& group = wave.groups[g];
+          if (group.config.bytes < 25 * 4 ||
+              group.config.offset + 25 * 4 > config_end ||
+              (group.config.offset & 3u) != 0) {
+            throw std::runtime_error(
+                "profile wave config is too small for final/tail words");
+          }
+          const size_t base = group.config.offset / 4;
+          const size_t final_word = base + 2;
+          const size_t tail_word = base + 24 + g;
+          if (profile_cfg[final_word] != 1) {
+            saved_config.emplace_back(final_word, profile_cfg[final_word]);
+            profile_cfg[final_word] = 1;
+            config_changed = true;
+          }
+          if (profile_cfg[tail_word] != wave_tail_words[g]) {
+            saved_config.emplace_back(tail_word, profile_cfg[tail_word]);
+            profile_cfg[tail_word] = wave_tail_words[g];
+            config_changed = true;
+          }
+        }
+        if (!noop_configs.empty()) {
+          const size_t ref_bytes =
+              wave.groups[ref_group].config.bytes;
+          for (const auto& item : noop_configs) {
+            std::memcpy(profile_cfg + item.second / 4,
+                        profile_cfg + item.first / 4, ref_bytes);
+          }
+          config_changed = true;
+        }
+        if (config_changed) {
+          slot.config->sync(XCL_BO_SYNC_BO_TO_DEVICE);
+        }
+        // A fresh weight BO after host repacking leaves the NPU idle; run
+        // once warm-up and report the median of three warm replays.
+        run_profile_command(wave_built, wave_weights.impl_->bo);
+        double warm[3] = {0.0, 0.0, 0.0};
+        for (double& sample : warm) {
+          sample = run_profile_command(wave_built, wave_weights.impl_->bo);
+        }
+        std::sort(warm, warm + 3);
+        const double wave_us = warm[1];
+        std::fprintf(stderr,
+                     "SPIRAL_PROFILE WAVE wi=%zu kind=%d fmt=%d words=%zu "
+                     "us=%.1f standalone=1\n",
+                     wi, static_cast<int>(wave.kind), wave.format,
+                     wave_built.words.size(), wave_us);
+        if (!saved_config.empty()) {
+          for (const auto& entry : saved_config) {
+            profile_cfg[entry.first] = entry.second;
+          }
+          slot.config->sync(XCL_BO_SYNC_BO_TO_DEVICE);
+        }
+      }
     }
     // Restore initial IO contents before the normal fused train run.
     upload_inputs();

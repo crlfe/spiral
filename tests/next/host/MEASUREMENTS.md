@@ -558,3 +558,30 @@ is 24.39 tok/s.
 
 Compared with the previous mixed-template run (121.20 ms prompt eval,
 2743.37 ms eval), the 64-token eval improves from 22.96 to 24.39 tok/s.
+
+## FFN wave profiling
+
+Measured 2026-12-19 on the attached NPU with the mixed template (cache hash
+`05750e27e83fe0908cf904e0`). `SPIRAL_NEXT_PROFILE_WAVES=1
+SPIRAL_NEXT_PROFILE=1` on E2B Q4_0 now profiles multi-wave all-matmul trains as
+well as attention trains. A chained FFN train shares each group's weight stream
+across its two waves, so the replays prepare the two waves separately from the
+same canonical `WeightSource` tiles, patch each standalone wave's final/tail
+config words, and warm up once before taking the median of three replays. The
+numbers below are from single-row decode calls; the warm-up discard matters
+because the host repack between waves otherwise leaves the NPU idle.
+
+E2B FFN layers use input width 1536 with two GEGLU intermediate widths:
+
+| width | layers |   wave 0 |   wave 1 | wave sum | fused wait |
+| ----: | -----: | -------: | -------: | -------: | ---------: |
+|  6144 |     15 | 313.5 us | 191.2 us | 511.9 us |   392.7 us |
+| 12288 |     20 | 503.1 us | 347.8 us | 851.5 us |   669.3 us |
+
+Wave 0 (gate+up+GEGLU) is ~61% of the 6144-width standalone wave time and
+~59% of the 12288-width time; wave 1 is the down projection. The standalone
+replays add per-wave launch/prelude/epilogue overhead (~60-90 us each)
+relative to the fused train. The 35 fused FFN train
+waits sum to `15 * 392.7 + 20 * 669.3 = 19.28 ms` per decode token, matching
+the ~19.8 ms FFN share seen in whole-token profiling. This is the largest
+remaining component of E2B decode (~41 ms/token).
