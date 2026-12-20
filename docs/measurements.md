@@ -1,4 +1,4 @@
-> Role: reference (numbers). Current as of 2026-12-16. History: `git log -- docs/measurements.md`.
+> Role: reference (numbers). Current as of 2026-12-20. History: `git log -- docs/measurements.md`.
 
 # Measurements
 
@@ -94,26 +94,31 @@ gate.
 ## 2. Device and engine comparison
 
 `gemma-4-E2B_q4_0-it.gguf` (Gemma 4 E2B Q4_0, native Q6_K head). 3000-token
-greedy soaks, one submission thread, peaks after the 20 s plateau window.
-Other rows measured 2026-11; the Spiral row was re-measured 2026-12-04 after the
-one-graph and weight-first changes.
+greedy soaks, one submission thread, peaks after the 20 s plateau window. All
+rows were re-measured 2026-12-20 on the same machine baseline: llama.cpp
+`b13548` (`7f0d3dde`) for iGPU and CPU, FastFlowLM 1.0.16 for
+`gemma4-it:e2b`, and the Spiral next backend (`24fbb20`, mixed template cache
+hash `3703e62ac34987c594c7ae94`, `SPIRAL_NEXT=1 SPIRAL_NEXT_XCLBIN=...`,
+`SPIRAL_CPU_THREADS=1`) on the NPU.
 
 | engine                       | tokens |   t/s | peak Tctl | peak iGPU | fan1 | fan2 |       plateau | cool-back |
 | :--------------------------- | -----: | ----: | --------: | --------: | ---: | ---: | ------------: | --------: |
-| iGPU (`ROCm0`, gfx1150)      |   3000 | 52.42 |    54.2 C |    54.0 C | 2793 | 2597 |  none in 59 s |     123 s |
-| FastFlowLM (`gemma4-it:e2b`) |   3000 | 25.75 |    54.0 C |    48.0 C | 2818 | 2626 | none in 117 s |     194 s |
-| CPU (12 threads)             |   3000 | 22.17 |    91.0 C |    56.0 C | 4845 | 4657 | none in 138 s |     126 s |
-| Spiral NPU                   |   3000 | 17.09 |    62.1 C |    48.0 C | 2793 | 2607 | none in 182 s |      87 s |
+| iGPU (`ROCm0`, gfx1150)      |   3000 | 51.59 |    55.4 C |    55.0 C | 2807 | 2610 |  none in 62 s |     165 s |
+| CPU (12 threads)             |   3000 | 27.29 |    79.1 C |    57.0 C | 4823 | 4657 | none in 113 s |     183 s |
+| FastFlowLM (`gemma4-it:e2b`) |   3000 | 25.91 |    55.6 C |    48.0 C | 2775 | 2573 | none in 117 s |     230 s |
+| Spiral NPU                   |   3000 | 24.60 |    70.8 C |    49.0 C | 2789 | 2601 | none in 129 s |     169 s |
 
 FastFlowLM uses its own quantisation and packing, so that row compares engine
-classes; the other three share the GGUF. The CPU row varied 19.6-22.8 t/s
-between runs at the same settings.
+classes; the other three share the GGUF. FastFlowLM's OpenAI-compatible chat
+response reports 3000 completion tokens at 25.91 t/s over 115.8 s decode; the
+endpoint harness counted 2303 visible content chunks because reasoning tokens
+were not in `content`.
 
-The one-graph NPU path now peaks at Tctl 62.1 C, close to the NPU-only busy
-loop (`src/program ./test --head-soak 20000`, 1% CPU busy) at 60.6 C, iGPU
-49.0 C and 2818/2626 RPM over 152 s. Most of the earlier decode heat was
-graph-boundary and host work; the in-graph CPU work adds little. The same head
-loop runs ~4% faster under pmode `turbo` (152.3 s vs 155-159 s).
+The Spiral NPU row is the next backend (`SPIRAL_NEXT=1`), up from the earlier
+production one-graph path at 17.09 t/s and 62.1 C. The NPU-only busy loop
+(`src/program ./test --head-soak 20000`, 1% CPU busy) peaks at 60.6 C, iGPU
+49.0 C and 2818/2626 RPM over 152 s; the same head loop runs ~4% faster under
+pmode `turbo` (152.3 s vs 155-159 s).
 
 ### Per-call path, 300-token answer
 

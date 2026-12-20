@@ -49,15 +49,15 @@ identical weights.
 
 | engine                        |   decode |
 | :---------------------------- | -------: |
-| llama.cpp ROCm (gfx1150 iGPU) | 52.4 t/s |
-| FastFlowLM                    | 25.8 t/s |
-| llama.cpp CPU (12 threads)    | 22.2 t/s |
-| Spiral NPU backend            | 17.1 t/s |
+| llama.cpp ROCm (gfx1150 iGPU) | 51.6 t/s |
+| llama.cpp CPU (12 threads)    | 27.3 t/s |
+| FastFlowLM                    | 25.9 t/s |
+| Spiral NPU backend            | 24.6 t/s |
 
-The Spiral row is the 2026-12-04 3000-token soak; the other rows are from the
-2026-11 baseline. Temperature, fan and clock behaviour is in
-[`docs/measurements.md`](docs/measurements.md) under "Device and engine
-comparison".
+All rows were re-measured on 2026-12-20 with llama.cpp `b13548`, FastFlowLM
+1.0.16 and the Spiral next backend (`24fbb20`). Temperature, fan and clock
+behaviour is in [`docs/measurements.md`](docs/measurements.md) under "Device and
+engine comparison".
 
 ## Layout
 
