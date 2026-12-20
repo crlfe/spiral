@@ -1389,14 +1389,31 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     const size_t padded_o = k_objects_o + (k_objects_o % 2);
     const size_t o_input_bytes = (padded_o + 1) * input_object_bytes;
 
-    // IO buffer regions. Six 4096 B slabs feed the strided preprocess input
-    // tap ([6 slabs, 8 output slots, 64 words] strides [1024, 128, 1]).
+    // QKV wave uses active tile width: D=256 uses active-4 to wake four Q
+    // groups plus one KV group; D=512 uses active-8 with four Q groups plus
+    // one KV group. Each group writes one 4096 B slab.
+    const size_t qkv_active = (D == 256) ? 4 : 8;
+    const size_t q_group_tiles = ring_slots * computes * qkv_active;
+    const size_t total_q_tiles = static_cast<size_t>(D) / 2;
+    if (q_group_tiles == 0 || total_q_tiles % q_group_tiles != 0) {
+      return false;
+    }
+    const size_t q_groups = total_q_tiles / q_group_tiles;
+    const size_t kv_group = q_groups;
+    const size_t kv_tiles = static_cast<size_t>(D) / 16;
+    if (q_groups == 0 || kv_group >= groups) return false;
+    const size_t raw_slab_count = (qkv_active == 4) ? 12 : 6;
+    const size_t rope_slab_index = (qkv_active == 4) ? 10 : 5;
+
+    // IO buffer regions. The strided preprocess fill tap gathers valid slot
+    // prefixes from raw slabs: active-8 uses six slabs x 64 words; active-4
+    // uses twelve half-width slabs x 32 words.
     size_t io_cursor = 0;
     const size_t act_off = io_cursor;
     io_cursor += qkv_input_bytes;
     const size_t slab_words = ring_slots * computes * out_w;
     const size_t slab_bytes = slab_words * 4;
-    const size_t slab_region_bytes = 6 * slab_bytes;
+    const size_t slab_region_bytes = raw_slab_count * slab_bytes;
     const size_t raw_base = io_cursor;
     const size_t raw_input_bytes = 6 * bc_w * 4;
     io_cursor += slab_region_bytes;
@@ -1409,17 +1426,6 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     const size_t hidden_base = io_cursor;
     io_cursor += o_input_bytes;
     const size_t o_out_base = io_cursor;
-
-    // QKV wave uses active-8 groups, each writing one 4096 B slab. Q takes
-    // D/128 groups (2 for D=256, 4 for D=512); the owning KV group follows.
-    // The preprocess input fill tap gathers the 64 valid words per output
-    // slot from six slabs (Q, KV, padding, rope) into a dense stream.
-    const size_t qkv_active = 8;
-    const size_t q_groups = static_cast<size_t>(D) / 128;
-    const size_t q_group_tiles = ring_slots * computes * qkv_active;
-    const size_t kv_group = q_groups;
-    const size_t kv_tiles = static_cast<size_t>(D) / 16;
-    if (q_groups == 0 || kv_group >= groups) return false;
 
     // Active column tiles for the output projection matmul wave.
     const size_t o_total_units =
@@ -1700,7 +1706,7 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     const size_t gains_bytes = bc_w * 4;
     io_cursor += gains_bytes;
 
-    // Q projection weight sources: each active-8 group fills one slab.
+    // Q projection weight sources: each active group fills one slab span.
     for (size_t qg = 0; qg < q_groups; ++qg) {
       for (size_t band = 0; band < ring_slots; ++band) {
         for (size_t compute = 0; compute < computes; ++compute) {
@@ -1800,7 +1806,10 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     train.train.attention_gains = {gains_off, gains_bytes};
     // Only the strided RoPE slab is host-filled; raw projection slabs are
     // produced on device by the QKV wave.
-    train.train.attention_host_upload = {raw_base + 5 * slab_bytes, slab_bytes};
+    train.train.attention_host_upload = {
+        raw_base + rope_slab_index * slab_bytes, slab_bytes};
+    train.train.preprocess_tap_wrap =
+        static_cast<uint32_t>(qkv_active * 8);
     train.config_words = std::move(config_words);
     train.io_bytes = io_cursor;
     train.attention.enabled = true;
@@ -1810,8 +1819,10 @@ PlannedGraph Planner::plan(const ggml_cgraph& graph) const {
     train.attention.k_norm_mul_node = k_norm_mul_index;
     train.attention.vector_gain = true;
     train.attention.rope_offset_bytes =
-        raw_base + 5 * slab_bytes;
+        raw_base + rope_slab_index * slab_bytes;
     train.attention.gains_offset_bytes = gains_off;
+    train.attention.rope_words_per_slot =
+        static_cast<int32_t>(qkv_active * 8);
     (void)q_rope;
     (void)o_node;
     (void)cache_v_leaf;

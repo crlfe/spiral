@@ -451,6 +451,16 @@ struct Runner::Impl {
         if (span->bytes != 0) check_bytes_for_bd(*span, "group span");
         patch_word(words, chunk_offset + patch.length_word, span->bytes / 4);
         patch_word(words, chunk_offset + patch.offset_word, span->offset);
+        if (wave.kind == WaveKind::preprocess && patch.kind == kInput &&
+            train.preprocess_tap_wrap != 0) {
+          const size_t tap_word = chunk_offset + patch.length_word + 3;
+          if (tap_word >= words.size()) {
+            throw std::runtime_error("preprocess tap patch out of range");
+          }
+          const uint32_t wrap = train.preprocess_tap_wrap & 0x3ffu;
+          words[tap_word] =
+              (words[tap_word] & ~(0x3ffu << 20)) | (wrap << 20);
+        }
       }
     }
 

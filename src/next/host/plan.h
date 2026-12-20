@@ -90,6 +90,8 @@ struct Train {
   Span attention_gains;
   // Optional host upload span for attention payload regions (RoPE slab).
   Span attention_host_upload;
+  // Preprocess input fill TAP inner wrap in words; 0 keeps the template value.
+  uint32_t preprocess_tap_wrap = 0;
   // Number of K row tiles carried by each train wave. Empty means one per
   // wave for legacy hand-built trains.
   std::vector<int32_t> wave_k_tiles;

@@ -133,10 +133,11 @@ config/command hooks to the fixed template:
   worker-derived group/compute/head/chain fields live at 51..54.
 - `WaveKind` distinguishes matmul, preprocess, and attention waves; matmul
   waves are unchanged and cache patch kinds are reserved for the new chunks.
-- The QKV matmul wave runs active-8 groups, each writing one 4096 B slab. The
-  preprocess input fill uses a rank-3 TAP (6 slabs x 8 slots x 64 words) to
-  gather the valid slot prefixes; `Train::attention_host_upload` uploads the
-  strided host-filled RoPE slab.
+- The QKV matmul wave runs active-8 groups for D=512 (6 slabs x 8 slots x 64
+  words) and active-4 groups for D=256 (12 half-width slabs x 8 slots x 32
+  words). Both use the same rank-3 preprocess fill TAP with a runtime-patched
+  inner wrap (`Train::preprocess_tap_wrap`); `Train::attention_host_upload`
+  uploads the strided host-filled RoPE slab.
 
 Host helpers shared by the planner/backend live in `src/next/host/`:
 `cache_layout.h` (partitioned row-interleaved cache geometry),

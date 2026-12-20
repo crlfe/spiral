@@ -873,7 +873,9 @@ bool execute_entry(Cache& cache, Entry& entry, ggml_cgraph* cgraph,
         const size_t slot_stride_bytes =
             static_cast<size_t>(spiral::next::cmd::kOutW) * 4;
         const size_t valid_words =
-            static_cast<size_t>(spiral::next::cmd::kOutW) / 2;
+            ai.rope_words_per_slot > 0
+                ? static_cast<size_t>(ai.rope_words_per_slot)
+                : static_cast<size_t>(spiral::next::cmd::kOutW) / 2;
         const size_t rope_words = static_cast<size_t>(ai.head_dim) / 2;
         for (size_t w = 0; w < rope_words; ++w) {
           const size_t slot = w / valid_words;

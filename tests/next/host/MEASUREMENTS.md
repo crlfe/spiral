@@ -585,3 +585,40 @@ relative to the fused train. The 35 fused FFN train
 waits sum to `15 * 392.7 + 20 * 669.3 = 19.28 ms` per decode token, matching
 the ~19.8 ms FFN share seen in whole-token profiling. This is the largest
 remaining component of E2B decode (~41 ms/token).
+
+## Attention active-4 QKV for D=256
+
+Measured 2026-12-19 on the attached NPU. SWA D=256 QKV now uses four Q groups
+at active-4 column tiles plus one KV group (5/8 active groups, previously 2/8
+shared-KV and 3/8 owning-KV). The owning KV group emits exactly the 32 K/V
+column tiles once instead of duplicating them across active-8 slots. The
+preprocess input fill keeps a rank-3 TAP and patches its inner wrap from 64 to
+32 words at runtime; D=256 therefore uses twelve half-width slabs (rope at
+slab 10) while D=512 keeps six slabs at 64 words per slot.
+
+Build: mixed overlay template cache hash `e49e869736c47fa61f0a29bb`, attention
+template cache hash `49cb10ce3905a0a5bf710f89`; kernel sources and `.text`
+sizes are unchanged from the Stage 2 build. `run_attention_test.py` (SWA
+0.0118383 / dense 0.00790373), `run_smoke.py`, `run_mixed_smoke.py`, and
+`run_planner.py` pass.
+
+Fused attention entry wait medians (`SPIRAL_NEXT_PROFILE=1`, decode calls 10
+and 11):
+
+| layer | before | after |
+| :--- | ---: | ---: |
+| SWA D=256 attention train | 316.1 us | 279.1 us |
+| dense D=512 attention train | 356.1 us | 357.0 us |
+
+The SWA drop is ~37 us/layer, or ~1.0 ms/token across 28 SWA layers.
+
+End-to-end E2B Q4_0, `-n 64 -p "The capital of France is"`, three runs, all
+64-token greedy outputs byte-identical to CPU:
+
+| metric                     |   run 1 |   run 2 |   run 3 |  median |
+| :------------------------- | ------: | ------: | ------: | ------: |
+| prompt eval, 6 tokens (ms) |  104.47 |  102.23 |  102.05 |  102.23 |
+| eval, 63 runs (ms)         | 2554.55 | 2500.14 | 2525.56 | 2525.56 |
+
+Median prompt eval is 58.69 tok/s and median eval is 24.94 tok/s, up from
+112.89 ms prompt eval and 24.28 tok/s in the previous recorded run.

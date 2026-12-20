@@ -114,6 +114,8 @@ int main(int argc, char** argv) {
   train.attention_gains = Span{static_cast<size_t>(gains_word) * 4,
                                static_cast<size_t>(kBcW) * 4};
   train.attention_host_upload = Span{0, io.size() * 4};
+  train.preprocess_tap_wrap =
+      static_cast<uint32_t>(meta.at("preprocess_tap_wrap"));
   train.weights.resize(kGroups);
   train.waves.resize(2);
   Wave& pre = train.waves[0];

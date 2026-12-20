@@ -16,15 +16,6 @@ COMPUTES = 4
 OUT_W = 128
 Q_OBJ_WORDS = 2 * COMPUTES * OUT_W
 SLAB_WORDS = 2 * COMPUTES * OUT_W  # one group output slab: 8 slots x 128 words
-SLAB_COUNT = 6
-SLAB_REGION_WORDS = SLAB_COUNT * SLAB_WORDS
-SLAB_STREAM_WORDS = SLAB_COUNT * 8 * (OUT_W // 2)
-Q_SCRATCH0_WORD = SLAB_REGION_WORDS
-Q_SCRATCH1_WORD = Q_SCRATCH0_WORD + Q_OBJ_WORDS
-OUT0_WORD = Q_SCRATCH1_WORD + Q_OBJ_WORDS
-OUT1_WORD = OUT0_WORD + Q_OBJ_WORDS
-GAINS_WORD = OUT1_WORD + Q_OBJ_WORDS
-IO_WORDS = GAINS_WORD + BC_W
 HEADS = 8
 MAX_DIM = 512
 
@@ -165,30 +156,39 @@ def main() -> int:
     w /= w.sum(axis=1, keepdims=True)
     expected_out = (w @ vf).astype(np.float32)
 
-    # IO layout: six slabs. Each slab has 8 output slots of 128 words; the
-    # preprocess tap gathers the first 64 words of every slot into a dense
-    # stream, so raw payload words go to the valid prefix of each slot.
-    io_words = np.zeros(IO_WORDS, dtype=np.uint32)
-    stream_bytes = np.zeros(SLAB_STREAM_WORDS * 4, dtype=np.uint8)
+    # IO layout: D=256 uses twelve half-width slabs gathered as 32 words per
+    # slot (active-4 QKV); D=512 keeps six slabs at 64 words per slot.
+    active = 4 if D == 256 else 8
+    valid_words = active * 8
+    slab_count = 12 if active == 4 else 6
+    slab_region_words = slab_count * SLAB_WORDS
+    q_scratch0_word = slab_region_words
+    q_scratch1_word = q_scratch0_word + Q_OBJ_WORDS
+    out0_word = q_scratch1_word + Q_OBJ_WORDS
+    out1_word = out0_word + Q_OBJ_WORDS
+    gains_word = out1_word + Q_OBJ_WORDS
+    io_words_total = gains_word + BC_W
+    slab_stream_words = 8 * valid_words
+    stream_total_words = slab_count * slab_stream_words
+    io_words = np.zeros(io_words_total, dtype=np.uint32)
+    stream_bytes = np.zeros(stream_total_words * 4, dtype=np.uint8)
     raw_nbytes = raw_bits.size * 2
     raw_u8 = raw_bits.tobytes()
     stream_bytes[:raw_nbytes] = np.frombuffer(raw_u8, dtype=np.uint8)
-    rope_word_off = 5 * 8 * (OUT_W // 2) * 4
+    rope_word_off = 5 * BC_W * 4
     cs_u8 = cs_bits.tobytes()
     stream_bytes[rope_word_off : rope_word_off + cs_bits.size * 2] = (
         np.frombuffer(cs_u8, dtype=np.uint8)
     )
     stream_words = stream_bytes.view(np.uint32)
-    valid_words = OUT_W // 2
-    slab_stream_words = 8 * valid_words
-    for wi in range(SLAB_STREAM_WORDS):
+    for wi in range(stream_total_words):
         slab = wi // slab_stream_words
         in_slab = wi % slab_stream_words
         out_slot = in_slab // valid_words
         word = in_slab % valid_words
         dst_word = slab * SLAB_WORDS + out_slot * OUT_W + word
         io_words[dst_word] = stream_words[wi]
-    gain_off = GAINS_WORD * 2
+    gain_off = gains_word * 2
     io_bf = io_words.view(np.uint16)
     q_gain_bits = np.full(D, bf16_round([q_gain])[0], dtype=np.uint16)
     k_gain_bits = np.full(D, bf16_round([k_gain])[0], dtype=np.uint16)
@@ -235,15 +235,16 @@ def main() -> int:
         "position": position,
         "window": window,
         "max_keys": max_keys,
-        "q_scratch0_word": Q_SCRATCH0_WORD,
-        "q_scratch1_word": Q_SCRATCH1_WORD,
-        "out0_word": OUT0_WORD,
-        "out1_word": OUT1_WORD,
+        "q_scratch0_word": q_scratch0_word,
+        "q_scratch1_word": q_scratch1_word,
+        "out0_word": out0_word,
+        "out1_word": out1_word,
         "out_w": OUT_W,
         "q_obj_words": Q_OBJ_WORDS,
         "cache_row_word_offset": (slot % 4) * rows_per_part * D + (slot // 4) * D,
         "cache_region_words": max_keys * D,
-        "gains_word": GAINS_WORD,
+        "gains_word": gains_word,
+        "preprocess_tap_wrap": valid_words,
     }
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "meta.json").write_text(json.dumps(meta, indent=2) + "\n")

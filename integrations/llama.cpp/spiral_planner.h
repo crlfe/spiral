@@ -74,6 +74,7 @@ struct AttentionTrainInfo {
   bool vector_gain = false;
   size_t rope_offset_bytes = 0;
   size_t gains_offset_bytes = 0;
+  int32_t rope_words_per_slot = 0;
 };
 
 // One host-ready train: passive plan data, canonical weight sources, the
