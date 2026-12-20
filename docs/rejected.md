@@ -1,4 +1,4 @@
-> Role: reference (negative results). Current as of 2026-12-05. History: `git log -S '<keyword>'`.
+> Role: reference (negative results). Current as of 2026-12-20. History: `git log -S '<keyword>'`.
 
 # Rejected experiments
 
@@ -34,6 +34,10 @@ in the commit.
   weight rounding.
 
 ## Kernel loops and Peano
+
+- **`-Os` on the next-design Q4_0 tile.** It cut the kernel from 3712 B to
+  3216 B but slowed the four-row unpack/reuse path from 1056 to 1216 cycles
+  (+15%). Keep `-O2` and the source-level shrink for Q4_0.
 
 - **bfp16 relaxed mmul for prefill.** `AIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16=1`
   compiles the existing Q4_0 kernel unchanged and is 1.21x faster at four

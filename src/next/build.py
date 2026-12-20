@@ -78,8 +78,11 @@ CONFIG_LEN = 64
 
 # Compute-tile program memory overlay layout. Only the format tile kernel is
 # resident in the slot; the resident worker below the slot never changes.
+# The Q4_0 image is 3712 B for power-of-two tiles-per-slot and 4000 B otherwise
+# (constant non-power-of-two division pulls in __divsi3), so keep at least
+# 0x1000 capacity.
 OVERLAY_PM_BASE = 0x20000
-OVERLAY_SLOT_OFFSET = 0x2C80
+OVERLAY_SLOT_OFFSET = 0x3000
 OVERLAY_SLOT_ADDR = OVERLAY_PM_BASE + OVERLAY_SLOT_OFFSET
 OVERLAY_SLOT_BYTES = 0x4000 - OVERLAY_SLOT_OFFSET
 OVERLAY_LOCK_ID = 12
@@ -400,6 +403,21 @@ def make_layout(
     attn_scratch_bytes = (
         ATTN_SCRATCH_ELEMS * 2 if attention_ready else 0
     )
+    copy_offsets = (
+        ATTN_RAW_OFF_WORDS,
+        ATTN_ROPE_OFF_WORDS,
+        ATTN_Q_OFF_WORDS,
+        ATTN_KV_OFF_WORDS,
+        ATTN_GAIN_OFF_WORDS,
+    )
+    if attention_ready and (
+        bc_words % 16 != 0
+        or out_words % 16 != 0
+        or any(offset % 16 != 0 for offset in copy_offsets)
+    ):
+        raise ValueError(
+            "attention copy offsets and lengths must be multiples of 16 words"
+        )
     config = DesignConfig(
         groups=groups,
         computes_per_group=computes,
@@ -471,6 +489,10 @@ def build(
         kernel_flags = list(kernel.flags)
         if early_return:
             kernel_flags.append("-DNEXT_EARLY_RETURN=1")
+        if kernel.name == "q4_0_tile":
+            kernel_flags.append(
+                f"-DNEXT_TILES_PER_SLOT={output_col_tiles // 4}"
+            )
         return iron.ExternalFunction(
             kernel.name,
             arg_types=[
@@ -605,16 +627,23 @@ extern "C" void next_tile_slot_call(const uint8_t* packed,
         )
 
         def make_copy(name, src_type, dst_type):
+            # Callers pass word offsets and lengths that are multiples of 16
+            # (64 bytes), checked by make_layout, so use one vector load/store
+            # per block.
             return iron.ExternalFunction(
                 name,
                 arg_types=[src_type, dst_type, np.int32, np.int32, np.int32],
+                compile_flags=["-Oz"],
                 source_string=f"""
+#include <aie_api/aie.hpp>
 #include <stdint.h>
 extern "C" void {name}(const void* src, void* dst, int32_t src_off,
                        int32_t dst_off, int32_t words) {{
-  const uint32_t* s = reinterpret_cast<const uint32_t*>(src) + src_off;
-  uint32_t* d = reinterpret_cast<uint32_t*>(dst) + dst_off;
-  for (int32_t i = 0; i < words; ++i) d[i] = s[i];
+  const int32_t* s = reinterpret_cast<const int32_t*>(src) + src_off;
+  int32_t* d = reinterpret_cast<int32_t*>(dst) + dst_off;
+  for (int32_t i = 0; i < words; i += 16) {{
+    aie::store_v(d + i, aie::load_v<16>(s + i));
+  }}
 }}
 """,
             )
@@ -643,27 +672,40 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
   const int32_t group = static_cast<int32_t>(aie::tile::current().id().col);
   const int32_t row = static_cast<int32_t>(aie::tile::current().id().row);
   aie::store_v(dst, aie::load_v<16>(src));
-  dst[{CFG_OBJECT_COUNT}] = src[{SRC_GROUP_OBJECT_COUNT} + group];
-  dst[{CFG_OBJECT_PAIRS}] = src[{SRC_GROUP_OBJECT_PAIRS} + group];
-  dst[{CFG_OBJECT_ODD}] = src[{SRC_GROUP_OBJECT_ODD} + group];
-  dst[{CFG_TAIL_OBJECT_FIRST}] = src[{SRC_GROUP_TAIL_OBJECT_FIRST} + group];
-  dst[{CFG_TAIL_OBJECT_TILES}] = src[{SRC_GROUP_TAIL_OBJECT_TILES} + group];
-  dst[{CFG_TAIL_OBJECT_WORDS}] = src[{SRC_GROUP_TAIL_OBJECT_WORDS} + group];
-  dst[{CFG_SPLIT_WORDS}] = src[{SRC_GROUP_TAIL_WORDS} + group];
-  dst[{CFG_COL_TILES}] = src[{SRC_GROUP_COL_TILES} + group];
-  dst[{CFG_ACTIVE_CHUNKS}] = src[{SRC_GROUP_ACTIVE_CHUNKS} + group];
-  dst[{CFG_ROWS}] = src[{SRC_BATCH_ROWS}];
-  dst[{CFG_CHAINED_INPUT}] = src[{SRC_CHAINED_INPUT}];
-  dst[{CFG_MAX_ROWS}] = {max_batch_rows};
-  dst[{CFG_OUTPUT_COL_TILES}] = src[{SRC_OUTPUT_COL_TILES}];
-  dst[{CFG_WAVE_ROWS}] = src[{SRC_WAVE_ROWS}];
-  dst[{CFG_MAX_COL_TILES}] = src[{SRC_MAX_COL_TILES}];
-  dst[{CFG_OUTPUT_SLOT_TILES}] = {output_tile_budget};
+  const int32_t* p = src + 16 + group;
+  const int32_t col_tiles = *p; p += 8;
+  const int32_t split_words = *p; p += 8;
+  const int32_t object_count = *p; p += 8;
+  const int32_t object_pairs = *p; p += 8;
+  const int32_t object_odd = *p; p += 8;
+  const int32_t tail_first = *p; p += 8;
+  const int32_t tail_tiles = *p; p += 8;
+  const int32_t tail_words = *p; p += 8;
+  const int32_t active_chunks = *p;
+  int32_t* q = dst + 16;
+  *q++ = object_count;
+  *q++ = object_pairs;
+  *q++ = object_odd;
+  *q++ = tail_first;
+  *q++ = tail_tiles;
+  *q++ = tail_words;
+  *q++ = split_words;
+  *q++ = col_tiles;
+  *q++ = active_chunks;
+  const int32_t* s = src + 88;
+  *q++ = *s++;
+  *q++ = *s++;
+  *q++ = {max_batch_rows};
+  *q++ = *s++;
+  *q++ = *s++;
+  *q++ = *s++;
+  *q++ = {output_tile_budget};
   aie::store_v(dst + 32, aie::load_v<16>(src + 96));
-  dst[{CFG_ATTN_GROUP}] = group;
-  dst[{CFG_ATTN_COMPUTE}] = row;
-  dst[{CFG_ATTN_HEAD}] = ((group >> 2) << 2) | row;
-  dst[{CFG_ATTN_CHAIN}] = group & 3;
+  q = dst + 51;
+  *q++ = group;
+  *q++ = row;
+  *q++ = ((group >> 2) << 2) | row;
+  *q = group & 3;
 }}
 """,
     )
@@ -1309,7 +1351,8 @@ extern "C" void next_config_copy(const int32_t* src, int32_t* dst) {{
     )
 
 
-def _compile_overlay_image(kernel: KernelSpec, early_return: bool) -> bytes:
+def _compile_overlay_image(kernel: KernelSpec, early_return: bool,
+                           extra_flags: tuple[str, ...] = ()) -> bytes:
     """Compile and link one format tile at the fixed overlay slot address."""
     from aie.utils import config as aie_config
 
@@ -1332,6 +1375,7 @@ def _compile_overlay_image(kernel: KernelSpec, early_return: bool) -> bytes:
     if early_return:
         flags.append("-DNEXT_EARLY_RETURN=1")
     flags.extend(kernel.flags)
+    flags.extend(extra_flags)
     with tempfile.TemporaryDirectory(prefix="spiral_overlay_") as tmp:
         tmp = Path(tmp)
         obj = tmp / (kernel.name + ".o")
@@ -1535,7 +1579,9 @@ def emit(
         "q6_patches": [],
     }
     if overlay_enabled:
-        q4_image = _compile_overlay_image(Q4_0_KERNEL, early_return)
+        q4_image = _compile_overlay_image(
+            Q4_0_KERNEL, early_return,
+            (f"-DNEXT_TILES_PER_SLOT={output_col_tiles // 4}",))
         q6_image = _compile_overlay_image(Q6_K_KERNEL, early_return)
         q4_stream = _encode_overlay_stream(q4_image, BCAST_CTRL_PACKET_ID)
         q6_stream = _encode_overlay_stream(q6_image, BCAST_CTRL_PACKET_ID)

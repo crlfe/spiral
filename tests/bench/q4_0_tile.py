@@ -18,12 +18,15 @@ Runtime parameters are carried in the config buffer (read by the shim):
 
 Each packed tile is one N-major 64-row x 16-column Q4_0 tile (576 bytes):
 32 canonical fp16 scales followed by 64 x 8 bytes of row-major nibbles. The
-kernel processes one activation vector and writes 16 f32 outputs per tile.
+kernel processes `--rows` activation vectors and writes 16 f32 outputs per tile
+per row; the default single row uses the fused dequant/MAC path and four rows
+use the unpacked-tile reuse path.
 
 usage:
   python tests/bench/q4_0_tile.py
   python tests/bench/q4_0_tile.py --tile-count 1 --clear 1
   python tests/bench/q4_0_tile.py --tile-count 6 --wave-rows 256
+  python tests/bench/q4_0_tile.py --rows 4 --max-col-tiles 16
   python tests/bench/q4_0_tile.py --define NEXT_Q4_GROUP=4
   python tests/bench/q4_0_tile.py --define NEXT_EARLY_RETURN=1
 """
@@ -71,6 +74,8 @@ def parse_args(argv=None):
     parser.add_argument("--k-tile-index", type=int, default=0)
     parser.add_argument("--accum-tile-base", type=int, default=0)
     parser.add_argument("--wave-rows", type=int, default=256)
+    parser.add_argument("--rows", type=int, default=1,
+                        help="activation rows per tile (4 uses the unpack/reuse path)")
     parser.add_argument("--max-col-tiles", type=int, default=8)
     parser.add_argument("--iterations", type=int, default=16)
     parser.add_argument("--repeat", type=int, default=3)
@@ -100,6 +105,8 @@ def parse_args(argv=None):
         parser.error(f"--k-tile-index must be in [0, {max_k}]")
     if args.accum_tile_base < 0:
         parser.error("--accum-tile-base must be non-negative")
+    if args.rows < 1:
+        parser.error("--rows must be positive")
     return args
 
 
@@ -298,10 +305,12 @@ def main(argv=None) -> int:
     config[3] = args.clear
     config[4] = args.accum_tile_base
     config[5] = args.iterations
+    config[25] = args.rows
+    config[29] = args.wave_rows
     outputs_elems = cols
     accum_len = max(
         RING_SLOTS * args.max_col_tiles,
-        args.accum_tile_base + args.tile_count,
+        (args.accum_tile_base + args.tile_count) * args.rows,
     ) * outputs_elems
     rng = np.random.default_rng(args.seed + 2000)
     accum = rng.uniform(-0.5, 0.5, accum_len).astype(np.float32)
@@ -316,13 +325,13 @@ def main(argv=None) -> int:
     cycles, intervals = measure(
         args, packed, inputs, config, accum, extra_flags
     )
-    weights = args.tile_count * rows * cols
+    weights = args.tile_count * rows * cols * args.rows
     weights_per_cycle = weights / cycles if cycles else 0.0
     cycles_per_tile = cycles / args.tile_count
     cycles_per_16col = cycles_per_tile * (16 / cols)
     print(
         f"q4_0_tile tile_count={args.tile_count} clear={args.clear} "
-        f"k_tile_index={args.k_tile_index} "
+        f"k_tile_index={args.k_tile_index} rows={args.rows} "
         f"wave_rows={args.wave_rows} max_col_tiles={args.max_col_tiles} "
         f"iterations={args.iterations} intervals={intervals}"
     )
@@ -347,6 +356,7 @@ def main(argv=None) -> int:
                     "tile_count": args.tile_count,
                     "clear": args.clear,
                     "k_tile_index": args.k_tile_index,
+                    "rows": args.rows,
                     "wave_rows": args.wave_rows,
                     "max_col_tiles": args.max_col_tiles,
                     "iterations": args.iterations,

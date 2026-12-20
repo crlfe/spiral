@@ -433,10 +433,10 @@ End-to-end Gemma 4 E2B Q4_0 check with the mixed template (cache hash
 `llama-completion -m gemma-4-E2B_q4_0-it.gguf --device Spiral0 -ngl 999
 -no-cnv --ignore-eos --temp 0 -n 64 -p "The capital of France is"`:
 
-| device              | prompt eval, 6 tokens | eval, 63 runs | generated text |
-| :------------------ | --------------------: | ------------: | :------------- |
-| NPU (`Spiral0`)     | 131.97 ms             | 2864.78 ms    | equal          |
-| CPU (`--device none`) | 26.47 ms            | 1385.40 ms    | baseline       |
+| device                | prompt eval, 6 tokens | eval, 63 runs | generated text |
+| :-------------------- | --------------------: | ------------: | :------------- |
+| NPU (`Spiral0`)       |             131.97 ms |    2864.78 ms | equal          |
+| CPU (`--device none`) |              26.47 ms |    1385.40 ms | baseline       |
 
 The 64-token greedy output is byte-identical between NPU and CPU. These are
 measured wall-clock values; no clock conversion is implied.
@@ -586,6 +586,51 @@ waits sum to `15 * 392.7 + 20 * 669.3 = 19.28 ms` per decode token, matching
 the ~19.8 ms FFN share seen in whole-token profiling. This is the largest
 remaining component of E2B decode (~41 ms/token).
 
+## Compute-tile program-memory trim
+
+Measured 2026-12-20 on the attached NPU. The mixed overlay template uses cache
+hash `53c6918d2d2960b7b6d81c66`; the attention template uses `1e721853b9828898493b4ccb`. Changes: compact
+sequential `next_config_copy`, vectorized 64-byte `next_copy_*` kernels, a
+shared accumulator clear and activation base/stride in `q4_0_tile`,
+compile-time `NEXT_TILES_PER_SLOT` (no `__divsi3` in the Q4_0 image), and a
+slot moved to fit the smaller image.
+
+| property                           |       before |        after |
+| :--------------------------------- | -----------: | -----------: |
+| resident compute-tile `.text`      |      11232 B |      10864 B |
+| resident limit (`slot` offset)     |      11392 B |      12288 B |
+| resident headroom                  |        160 B |       1424 B |
+| Q4_0 slot capacity                 |       4992 B |       4096 B |
+| Q4_0 slot image                    |       4448 B |       3712 B |
+| Q6_K slot image                    |       2512 B |       2512 B |
+| slot headroom (Q4_0 / Q6_K)        | 544 / 2480 B | 384 / 1584 B |
+| control stream (`program` buffer)  |       3750 w |       3078 w |
+| `next_config_copy`                 |        480 B |        304 B |
+| `next_copy_ring_to_scratch`        |        208 B |        112 B |
+| `next_copy_scratch_to_ring`        |        208 B |        112 B |
+| `q4_0_tile` overlay symbol         |       4288 B |       3712 B |
+| max Q4_0 tile stack frame          |       4544 B |       4032 B |
+
+The Q4_0 image is 3712 B when `output_col_tiles / 4` is a power of two and
+4000 B for non-power-of-two values (still inside the 4096 B slot). The Q4_0
+tile cycles and `weights/cycle` are in
+[`../../tests/bench/MEASUREMENTS.md`](../../tests/bench/MEASUREMENTS.md) §
+Next-design Q4_0 tile. Attention layer wait medians (25 steady submits after
+four warmups on the existing `attention_runner_test` fixtures, wall-clock
+`wait_us`):
+
+| layer                         | before (us) | after (us) |
+| :---------------------------- | ----------: | ---------: |
+| SWA D=256, 512 keys           |       186.4 |      170.7 |
+| dense D=512, 2048 keys        |       523.9 |      506.5 |
+
+`run_attention_test.py` (SWA `0.0118383` / dense `0.00790373`),
+`run_mixed_smoke.py` (Q4_0 and Q6_K ULP 0), `run_smoke.py`,
+`run_q6_smoke.py`, `run_softcap_smoke.py`, and
+`SPIRAL_OVERLAY_REPS=5 python tests/next/host/run_overlay_test.py` pass. The
+row smoke passes its single-row and multi-row Q4_0 cases; its FFN case times
+out on both this build and the untouched baseline.
+
 ## Attention active-4 QKV for D=256
 
 Measured 2026-12-19 on the attached NPU. SWA D=256 QKV now uses four Q groups
@@ -605,9 +650,9 @@ sizes are unchanged from the Stage 2 build. `run_attention_test.py` (SWA
 Fused attention entry wait medians (`SPIRAL_NEXT_PROFILE=1`, decode calls 10
 and 11):
 
-| layer | before | after |
-| :--- | ---: | ---: |
-| SWA D=256 attention train | 316.1 us | 279.1 us |
+| layer                       |   before |    after |
+| :-------------------------- | -------: | -------: |
+| SWA D=256 attention train   | 316.1 us | 279.1 us |
 | dense D=512 attention train | 356.1 us | 357.0 us |
 
 The SWA drop is ~37 us/layer, or ~1.0 ms/token across 28 SWA layers.
@@ -640,9 +685,9 @@ template cache hash `61e71524a1cc59e8c9331c7e`. `.text` is unchanged.
 Fused attention entry wait medians (`SPIRAL_NEXT_PROFILE=1`, decode calls 10
 and 11):
 
-| layer | before | after |
-| :--- | ---: | ---: |
-| SWA D=256 attention train | 279.0 us | 246.7 us |
+| layer                       |   before |    after |
+| :-------------------------- | -------: | -------: |
+| SWA D=256 attention train   | 279.0 us | 246.7 us |
 | dense D=512 attention train | 357.6 us | 328.8 us |
 
 That is ~32 us/layer on SWA and ~29 us/layer on dense, or **~1.1 ms/token**

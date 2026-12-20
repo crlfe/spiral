@@ -1,4 +1,4 @@
-> Role: reference. Current as of 2026-12-14. History: `git log -- src/next/README.md`.
+> Role: reference. Current as of 2026-12-20. History: `git log -- src/next/README.md`.
 
 # Next-Generation Swing Architecture
 
@@ -156,8 +156,8 @@ tile kernel in a fixed slot. The resident `.text` must stay below the slot and
 the slot image at or below the slot capacity; `build.py` checks the slot entry
 address, capacity, and encoded stream length.
 
-- Tile-relative slot base `0x22c80` (`0x2c80` offset), capacity `0x1380`
-  (4992 B), end `0x24000`.
+- Tile-relative slot base `0x23000` (`0x3000` offset), capacity `0x1000`
+  (4096 B), end `0x24000`.
 - Per-compute overlay gate lock id 12 (hardware lock address
   `0x1F000 + 12*0x10 = 0x1F0C0`), initial value 0.
 - Config flag source word 111 copies into per-compute config word 47 through

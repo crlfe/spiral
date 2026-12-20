@@ -33,6 +33,26 @@ and was slower on large shapes. A fixed-shape 256x16 Q4_0 experiment reached
 2316 cycles against 2204 for the existing schedule. The full list of neutral
 `aie-*` flags is in [`../../docs/rejected.md`](../../docs/rejected.md).
 
+## Next-design Q4_0 tile (`q4_0_tile.py`)
+
+The next-design Q4_0 tile was refactored to share the accumulator clear and
+compute the activation base once with a row stride, then specialized with a
+compile-time `NEXT_TILES_PER_SLOT` so the chained-input path no longer pulls in
+`__divsi3`. Measured 2026-12-20 on the attached NPU, `--tile-count 1
+--max-col-tiles 16 --iterations 16 --repeat 3 --define=NEXT_TILES_PER_SLOT=4`;
+cycles are from the trace, `.text` and stack from the compiled kernel.
+
+| rows | before cycles | after cycles | before weights/cyc | after weights/cyc |
+| ---: | ------------: | -----------: | -----------------: | ----------------: |
+|    1 |           476 |          454 |              2.151 |             2.256 |
+|    4 |          1173 |         1056 |              3.492 |             3.879 |
+
+The single-row path keeps the fused dequant/MAC recurrence and the four-row
+path reuses one unpacked tile; both got smaller and faster. Kernel stack
+dropped from 4544 B to 4032 B. `-Os` cut the object to 3216 B but slowed the
+four-row path to 1216 cycles, so it was rejected in favor of the source
+refactor.
+
 ## bf16 mmul shapes (`mul/mmul_support.py`)
 
 One compute tile, operands held in registers, 256 `mac` iterations; measured

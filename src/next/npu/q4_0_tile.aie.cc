@@ -86,24 +86,29 @@ static inline __attribute__((always_inline)) void process_unpacked_row(
   aie::store_v(dst, sum);
 }
 
-static inline __attribute__((always_inline)) const bfloat16* activation_ptr(
-    const uint16_t* inputs, const int32_t* config, int32_t k_tile_index,
-    int32_t row, int32_t rows) {
-  (void)rows;
+static inline __attribute__((always_inline)) const bfloat16* activation_base(
+    const uint16_t* inputs, const int32_t* config, int32_t k_tile_index) {
   const auto* base = reinterpret_cast<const bfloat16*>(inputs);
   if (config[kCfgChainedInput] != 0) {
-    const int32_t output_col_tiles = config[kCfgOutputColTiles];
     const int32_t slot_tiles = config[kCfgOutputSlotTiles];
-    const int32_t tiles_per_slot = output_col_tiles / 4;
+#ifdef NEXT_TILES_PER_SLOT
+    constexpr int32_t tiles_per_slot = NEXT_TILES_PER_SLOT;
+#else
+    const int32_t tiles_per_slot = config[kCfgOutputColTiles] / 4;
+#endif
     const int32_t slot = k_tile_index / tiles_per_slot;
     const int32_t in_slot = k_tile_index % tiles_per_slot;
-    const int32_t offset =
-        slot * slot_tiles * 16 + row * output_col_tiles * 16 +
-        in_slot * spiral::next::q4_0_mv::kTileRows;
-    return base + offset;
+    return base + slot * slot_tiles * 16 +
+           in_slot * spiral::next::q4_0_mv::kTileRows;
   }
-  return base + row * config[kCfgWaveRows] +
-         k_tile_index * spiral::next::q4_0_mv::kTileRows;
+  return base + k_tile_index * spiral::next::q4_0_mv::kTileRows;
+}
+
+static inline __attribute__((always_inline)) int32_t activation_row_stride(
+    const int32_t* config) {
+  return config[kCfgChainedInput] != 0
+      ? config[kCfgOutputColTiles] * 16
+      : config[kCfgWaveRows];
 }
 
 }  // namespace
@@ -119,11 +124,16 @@ NEXT_TILE_FN void q4_0_tile(const uint8_t* packed,
   NEXT_TILE_EARLY_RETURN();
   aie::scoped_mode rounding{aie::rounding_mode::conv_even};
   const int32_t rows = config[kCfgRows] > 0 ? config[kCfgRows] : 1;
+  if (clear_accum != 0) {
+    const int32_t clear_tiles = rows == 1 ? tile_count : tile_count * rows;
+    clear_accum_tiles(
+        accum + accum_tile_base * rows * kOutputsElems, clear_tiles);
+  }
+
+  const bfloat16* acts =
+      activation_base(inputs, config, k_tile_index);
   if (rows == 1) {
     float* dst = accum + accum_tile_base * kOutputsElems;
-    if (clear_accum != 0) clear_accum_tiles(dst, tile_count);
-    const bfloat16* acts =
-        activation_ptr(inputs, config, k_tile_index, 0, rows);
     for (int32_t t = 0; t < tile_count; ++t) {
       spiral::next::q4_0_mv::process_single(
           packed + t * spiral::next::q4_0_mv::kPackedTileBytes, acts,
@@ -132,26 +142,17 @@ NEXT_TILE_FN void q4_0_tile(const uint8_t* packed,
     return;
   }
 
-  if (clear_accum != 0) {
-    for (int32_t t = 0; t < tile_count; ++t) {
-      for (int32_t r = 0; r < rows; ++r) {
-        aie::store_v(
-            accum + ((accum_tile_base + t) * rows + r) * kOutputsElems,
-            aie::zeros<float, kOutputsElems>());
-      }
-    }
-  }
+  const int32_t row_stride = activation_row_stride(config);
   alignas(64) bfloat16 unpacked[spiral::next::q4_0_mv::kTileRows *
                                 spiral::next::q4_0_mv::kTileCols];
   for (int32_t t = 0; t < tile_count; ++t) {
     unpack_tile(packed + t * spiral::next::q4_0_mv::kPackedTileBytes,
                 unpacked);
     for (int32_t r = 0; r < rows; ++r) {
-      const bfloat16* acts =
-          activation_ptr(inputs, config, k_tile_index, r, rows);
+      const bfloat16* row_acts = acts + r * row_stride;
       float* dst =
           accum + ((accum_tile_base + t) * rows + r) * kOutputsElems;
-      process_unpacked_row(unpacked, acts, dst);
+      process_unpacked_row(unpacked, row_acts, dst);
     }
   }
 }
